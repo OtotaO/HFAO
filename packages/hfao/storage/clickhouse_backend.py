@@ -11,10 +11,9 @@ semantics documented in §4.2.
 
 from __future__ import annotations
 
-import re
 import threading
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -24,13 +23,32 @@ import msgspec
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage import _sql_guard as guard
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "clickhouse.sql"
 
-_ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe")
-_FORBIDDEN_READONLY = re.compile(
-    r"\b(insert|update|delete|drop|create|alter|attach|detach|truncate|optimize|rename)\b",
-    re.IGNORECASE,
+_ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe", "desc")
+_FORBIDDEN_READONLY = frozenset(
+    {
+        "insert", "update", "delete", "drop", "create", "alter", "attach",
+        "detach", "truncate", "optimize", "rename", "system", "kill", "grant",
+        "revoke", "set", "exchange", "use", "settings", "into", "outfile",
+        "backup", "restore", "undrop", "move", "check",
+    }
+)
+
+# Table functions / engines that reach outside the project-scoped tables
+# (other databases, the filesystem, the network, other servers).
+_FORBIDDEN_FUNCTIONS = frozenset(
+    {
+        "file", "url", "urlcluster", "remote", "remotesecure", "s3", "s3cluster",
+        "gcs", "azureblobstorage", "azureblobstoragecluster", "hdfs",
+        "hdfscluster", "mysql", "postgresql", "mongodb", "redis", "sqlite",
+        "jdbc", "odbc", "executable", "input", "cluster", "clusterallreplicas",
+        "merge", "dictionary", "deltalake", "hudi", "iceberg", "numbers",
+        "numbers_mt", "zeros", "zeros_mt", "generaterandom", "view", "loop",
+        "fuzzjson", "format", "values", "null", "filecluster", "mergetreeindex",
+    }
 )
 
 _EVENT_COLUMNS = [
@@ -190,6 +208,8 @@ class ClickHouseBackend:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         _assert_where_fragment(where_sql)
+        # Project filter in a derived table: the fragment can only narrow the
+        # already-scoped rows, never be OR-ed against the scope (§13.5).
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -200,8 +220,8 @@ class ClickHouseBackend:
                max(status = 'error') AS has_error,
                any(session_id) AS session_id,
                any(user_id) AS user_id
-        FROM events FINAL
-        WHERE project_id = %(p)s AND ({where_sql})
+        FROM (SELECT * FROM events FINAL WHERE project_id = %(p)s) AS events
+        WHERE ({where_sql})
         GROUP BY trace_id
         ORDER BY first_start DESC
         LIMIT {int(limit)} OFFSET {int(offset)}
@@ -297,24 +317,33 @@ class ClickHouseBackend:
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:
-        """ALTER TABLE DELETE — ClickHouse's lightweight mutation path."""
-        import contextlib
+        """Delete rows older than ``before`` (§6.4) via ``ALTER TABLE ...
+        DELETE`` mutations (asynchronous, not the lightweight ``DELETE FROM``).
 
-        before_iso = before.strftime("%Y-%m-%d %H:%M:%S")
-        for table, column in (
-            ("events", "start_time"),
-            ("scores", "timestamp"),
-            ("causal_edges", "computed_at"),
-        ):
-            with contextlib.suppress(Exception):
-                self._client.command(
-                    f"ALTER TABLE {table} DELETE WHERE project_id = "
-                    f"'{project_id}' AND {column} < toDateTime64('{before_iso}', 3)"
+        Returns per-table counts of rows matched when the mutation was
+        submitted; ClickHouse applies the mutation in the background. Errors
+        propagate so the retention worker records them per project.
+        """
+        if before.tzinfo is not None:
+            before = before.astimezone(timezone.utc)
+        params = {"p": project_id, "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}
+        counts: dict[str, int] = {}
+        with self._lock:
+            for table, column in (
+                ("events", "start_time"),
+                ("scores", "timestamp"),
+                ("causal_edges", "computed_at"),
+            ):
+                where = f"project_id = %(p)s AND {column} < toDateTime64(%(b)s, 3, 'UTC')"
+                pre = self._client.query(
+                    f"SELECT count() FROM {table} WHERE {where}", parameters=params
                 )
-        # ClickHouse mutations are async; the row-count response is not
-        # meaningful synchronously. Return zeros to keep the protocol
-        # contract honest: callers should not rely on the count here.
-        return {"events": 0, "scores": 0, "causal_edges": 0}
+                rows = pre.result_rows
+                counts[table] = int(rows[0][0]) if rows else 0
+                self._client.command(
+                    f"ALTER TABLE {table} DELETE WHERE {where}", parameters=params
+                )
+        return counts
 
     def refresh_cost_rollup(self) -> int:
         """No-op: ``cost_daily_mv`` is a ``SummingMergeTree`` materialized view
@@ -363,10 +392,19 @@ class ClickHouseBackend:
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
 
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
-        _assert_read_only(sql)
-        scoped = _scope_project(sql, project_id)
+        """Run one read-only query scoped to ``project_id`` (§6.2, §13.5).
+
+        The lexical guard restricts table references to the bare scoped
+        names (or the query's own CTEs) before the CTE rewrite; the server
+        additionally runs the statement with ``readonly=1``.
+        """
+        tokens = _assert_read_only(sql)
+        if guard.metadata_statement(tokens, _SCOPED_TABLES):
+            scoped = sql
+        else:
+            scoped = _scope_project(sql, tokens, project_id)
         with self._lock:
-            res = self._client.query(scoped)
+            res = self._client.query(scoped, settings={"readonly": 1})
         cols = list(res.column_names)
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
 
@@ -394,29 +432,59 @@ def _split_ddl(text: str) -> list[str]:
 
 
 def _assert_where_fragment(where_sql: str) -> None:
-    if ";" in where_sql:
-        raise PermissionError("Semicolons are not allowed in where_sql")
-    if _FORBIDDEN_READONLY.search(where_sql):
-        raise PermissionError("Write/DDL keywords are not allowed in where_sql")
+    tokens = guard.assert_where_fragment(where_sql, dialect="clickhouse")
+    guard.assert_table_refs(
+        tokens,
+        allowed=set(),
+        forbidden_functions=_FORBIDDEN_FUNCTIONS,
+        clickhouse_in_functions=True,
+    )
 
 
-def _assert_read_only(sql: str) -> None:
-    stripped = sql.strip().lower()
-    if not any(stripped.startswith(p) for p in _ALLOWED_READONLY_PREFIXES):
+def _assert_read_only(sql: str) -> list[guard.Token]:
+    """Statement checks on the literal/comment-stripped token stream.
+
+    Returns the tokens (without trailing ``;``) for the scoping rewrite.
+    """
+    tokens = guard.assert_single_statement(guard.tokenize(sql, dialect="clickhouse"))
+    if guard.leading_keyword(tokens) not in _ALLOWED_READONLY_PREFIXES:
         raise PermissionError("Only SELECT/WITH/SHOW/DESCRIBE queries are allowed")
-    if _FORBIDDEN_READONLY.search(sql):
-        raise PermissionError("Write/DDL statements are not allowed here")
-    if ";" in sql.rstrip(";").rstrip():
-        raise PermissionError("Multiple statements are not allowed")
+    guard.assert_no_forbidden_words(tokens, _FORBIDDEN_READONLY)
+    for i, t in enumerate(tokens):
+        # FORMAT <name> changes the output format; format(...) is a function.
+        if t.kind == "word" and t.text == "format":
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+            if nxt is None or nxt.kind != "punct" or nxt.text != "(":
+                raise PermissionError("FORMAT clauses are not allowed")
+    if guard.metadata_statement(tokens, _SCOPED_TABLES):
+        return tokens
+    # Only CTEs of the leading WITH clause are in scope for every reference;
+    # a CTE declared in a sub-query is not visible outside it, where the same
+    # name would resolve to a real (unscoped) table.
+    user_ctes = guard.top_level_cte_names(tokens)
+    if user_ctes & set(_SCOPED_TABLES):
+        raise PermissionError("CTE names may not reuse the scoped table names")
+    guard.assert_table_refs(
+        tokens,
+        allowed=set(_SCOPED_TABLES) | user_ctes,
+        forbidden_functions=_FORBIDDEN_FUNCTIONS,
+        clickhouse_in_functions=True,
+    )
+    return tokens
 
 
-def _scope_project(sql: str, project_id: str) -> str:
-    safe = project_id.replace("'", "''")
+def _scope_project(sql: str, tokens: list[guard.Token], project_id: str) -> str:
+    safe = project_id.replace("\\", "\\\\").replace("'", "\\'")
     ctes = ",\n".join(
         f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = '{safe}')"
         for t in _SCOPED_TABLES
     )
-    return f"WITH {ctes}\n{sql}"
+    body = sql[: tokens[-1].end]  # drop any trailing ';'
+    if guard.leading_keyword(tokens) == "with":
+        recursive, offset = guard.with_body_offset(tokens)
+        head = "WITH RECURSIVE" if recursive else "WITH"
+        return f"{head} {ctes},\n{body[offset:]}"
+    return f"WITH {ctes}\n{body}"
 
 
 def _event_row(e: Observation) -> list[Any]:

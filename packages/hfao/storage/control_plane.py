@@ -299,7 +299,13 @@ class ControlPlane:
                 "Only sqlite:// DSNs are supported in v1 single-binary shape; "
                 "Postgres support ships with the Docker/K8s shape."
             )
-        path = dsn.removeprefix("sqlite:///")
+        prefix = "sqlite:///"
+        if not dsn.startswith(prefix) or not dsn[len(prefix) :]:
+            raise ValueError(
+                f"Malformed sqlite DSN {dsn!r}; expected sqlite:///relative/path.db, "
+                "sqlite:////absolute/path.db, or sqlite:///:memory:"
+            )
+        path = dsn[len(prefix) :]
         if path == ":memory:":
             self._path: str = ":memory:"
         else:
@@ -888,10 +894,18 @@ class ControlPlane:
         bodies_days: int = 90,
         enabled: bool = True,
     ) -> dict[str, Any]:
-        """Create or update the retention policy for a project."""
+        """Create or update the retention policy for a project.
+
+        Raises ``KeyError`` if ``project_id`` is not a known project.
+        """
         if min(hot_days, warm_days, bodies_days) < 0:
             raise ValueError("retention day-counts must be ≥ 0 (0 disables that tier)")
         with self._lock:
+            known = self._con.execute(
+                "SELECT 1 FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if known is None:
+                raise KeyError(f"unknown project {project_id!r}")
             self._con.execute(
                 "INSERT INTO retention_policies (project_id, hot_days, warm_days, "
                 "bodies_days, enabled, updated_at) "
@@ -914,14 +928,27 @@ class ControlPlane:
         return self.get_retention_policy(project_id=project_id)
 
     def get_retention_policy(self, *, project_id: str) -> dict[str, Any]:
-        """Get the retention policy for a project; create default on miss."""
+        """Get the retention policy for a project.
+
+        Read-only: on a miss this returns the §6.4 defaults **without
+        persisting them** (``updated_at`` is ``None``). The retention worker
+        skips projects with no stored policy, so a read must never create
+        one — that would schedule deletion as a side effect of looking.
+        """
         with self._lock:
             row = self._con.execute(
                 "SELECT * FROM retention_policies WHERE project_id = ?",
                 (project_id,),
             ).fetchone()
         if row is None:
-            return self.upsert_retention_policy(project_id=project_id)
+            return {
+                "project_id": project_id,
+                "hot_days": 30,
+                "warm_days": 365,
+                "bodies_days": 90,
+                "enabled": 1,
+                "updated_at": None,
+            }
         return dict(row)
 
     def list_retention_policies(self) -> list[dict[str, Any]]:
