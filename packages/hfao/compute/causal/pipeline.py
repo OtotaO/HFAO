@@ -19,6 +19,7 @@ update edges rather than duplicate them.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
     from hfao.schema.events import Observation
     from hfao.storage import StorageBackend
 
+
+log = logging.getLogger(__name__)
 
 PHASE: Literal[1, 2] = 2
 
@@ -121,9 +124,12 @@ def attribute_failure(
     try:
         judge_edges = stage3_judge(observations, static_edges, judge=judge_obj)
     except Exception:  # noqa: BLE001 — judge failures must not break the pipeline
-        # We silently skip Stage 3 on any judge error (network, API, JSON
-        # parse). Stage 1 edges still land. The caller can detect this via
-        # ``skipped_judge`` and (re-)run with a different judge.
+        # Skip Stage 3 on any judge error (network, API, context overflow,
+        # JSON parse) but log it. Stage 1 edges still land. The caller can
+        # detect this via ``skipped_judge`` and (re-)run with another judge.
+        log.warning(
+            "stage3 judge failed for trace %s; skipping", trace_id, exc_info=True
+        )
         skipped_judge = True
 
     stage2: Stage2Result = Stage2Result()

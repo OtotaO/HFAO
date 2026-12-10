@@ -8,15 +8,19 @@ behaviour. They sit beside the §8.5 AC subset in ``test_ac_8_causal.py`` /
 from __future__ import annotations
 
 import json
+import logging
 import random
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from hfao.compute.causal import (
     REPLAY_SUPPORTED_FRAMEWORKS,
     DeterministicJudge,
+    JudgeHypothesis,
+    attribute_failure,
     framework_of,
     is_replay_supported,
     stage1_static,
@@ -30,6 +34,14 @@ from hfao.compute.causal.counterfactual import (
     register_driver,
     stage2_counterfactual,
 )
+from hfao.compute.causal.judge import (
+    _EXCERPT_CHARS,  # pyright: ignore[reportPrivateUsage]  # private budget under test
+    _MAX_PROMPT_CHARS,  # pyright: ignore[reportPrivateUsage]  # private budget under test
+    _parse_judge_json,  # pyright: ignore[reportPrivateUsage]  # private parser under test
+    _render_trace,  # pyright: ignore[reportPrivateUsage]  # private renderer under test
+    _select_candidates,  # pyright: ignore[reportPrivateUsage]  # private helper under test
+)
+from hfao.config import HFAOConfig
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import (
     CostBreakdown,
@@ -39,6 +51,7 @@ from hfao.schema.events import (
     TokenUsage,
     ToolCall,
 )
+from hfao.storage.duckdb_backend import DuckDBBackend
 
 _NOW = datetime(2026, 6, 10, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -433,3 +446,201 @@ def test_static_tool_dataflow_json_views_no_false_positive() -> None:
         start_offset_ms=10,
     )
     assert _tool_dep_pairs(stage1_static([o1, o2])) == []
+
+
+# --------------------------------------------------------------------------- #
+# Stage 3 judge: confidence sanity, reply parsing, prompt bound
+# --------------------------------------------------------------------------- #
+
+_HYP = '{"hypotheses": [{"observation_id": "cr", "confidence": 0.7, "reason": "r"}]}'
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _HYP,
+        f"```json\n{_HYP}\n```",
+        f"```json\n{_HYP}\n```\nHope this helps!",
+        f"Here is my answer:\n{_HYP}",
+        f"{_HYP}\nLet me know if you need more.",
+        'Note {not json} then ' + _HYP,
+    ],
+)
+def test_parse_judge_json_tolerates_fences_and_prose(reply: str) -> None:
+    assert _parse_judge_json(reply) == [JudgeHypothesis("cr", 0.7, "r")]
+
+
+@pytest.mark.parametrize(
+    "reply", ["I cannot determine the cause.", "[1]", '"str"', "null", "5", ""]
+)
+def test_parse_judge_json_raises_when_no_object(reply: str) -> None:
+    with pytest.raises(ValueError):
+        _parse_judge_json(reply)
+
+
+@pytest.mark.parametrize(
+    "reply", ['{"hypotheses": []}', "{}", '{"hypotheses": {"a": 1}}']
+)
+def test_parse_judge_json_empty_object_means_no_hypotheses(reply: str) -> None:
+    assert _parse_judge_json(reply) == []
+
+
+@pytest.mark.parametrize("bad", ["NaN", '"nan"', "Infinity", "-Infinity", "true"])
+def test_parse_judge_json_drops_non_finite_or_bool_confidence(bad: str) -> None:
+    reply = (
+        '{"hypotheses": ['
+        f'{{"observation_id": "x", "confidence": {bad}, "reason": "junk"}},'
+        '{"observation_id": "y", "confidence": 0.6, "reason": "real"}]}'
+    )
+    assert _parse_judge_json(reply) == [JudgeHypothesis("y", 0.6, "real")]
+
+
+class _FixedJudge:
+    model = "fixed"
+
+    def __init__(self, hyps: list[JudgeHypothesis]) -> None:
+        self._hyps = hyps
+
+    def attribute(
+        self,
+        observations: Sequence[Observation],
+        candidates: Sequence[Observation],
+    ) -> list[JudgeHypothesis]:
+        del observations, candidates
+        return self._hyps
+
+
+def test_stage3_drops_nan_confidence_hypothesis() -> None:
+    a = _obs(obs_id="a", status="error")
+    b = _obs(obs_id="b", status="error", start_offset_ms=5)
+    judge = _FixedJudge(
+        [JudgeHypothesis("a", float("nan"), "junk"), JudgeHypothesis("b", 0.6, "real")]
+    )
+    edges = stage3_judge([a, b], [], judge=judge)
+    assert [(e.target_observation_id, e.confidence) for e in edges] == [("b", 0.6)]
+    assert all(0.0 <= e.confidence <= 1.0 for e in edges)
+
+
+@pytest.fixture
+def backend(tmp_path: Path) -> Iterator[DuckDBBackend]:
+    b = DuckDBBackend(str(tmp_path / "hfao.duckdb"))
+    b.init_schema()
+    yield b
+    b.close()
+
+
+class _ReplyJudge:
+    """Judge that parses a canned raw reply, like the provider judges do."""
+
+    model = "reply"
+
+    def __init__(self, reply: str) -> None:
+        self._reply = reply
+
+    def attribute(
+        self,
+        observations: Sequence[Observation],
+        candidates: Sequence[Observation],
+    ) -> list[JudgeHypothesis]:
+        del observations, candidates
+        return _parse_judge_json(self._reply)
+
+
+def _error_trace() -> list[Observation]:
+    root = _obs(obs_id="root", obs_type="AGENT")
+    err = _obs(
+        obs_id="err", parent="root", status="error", start_offset_ms=10
+    )
+    return [root, err]
+
+
+def test_pipeline_unparseable_judge_reply_sets_skipped_judge(
+    backend: DuckDBBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    backend.write_events(_error_trace())
+    with caplog.at_level(logging.WARNING, logger="hfao.compute.causal.pipeline"):
+        result = attribute_failure(
+            backend,
+            project_id="p1",
+            trace_id="t1",
+            config=HFAOConfig(),
+            judge=_ReplyJudge("no json here"),
+            persist=False,
+        )
+    assert result.skipped_judge is True
+    assert result.static_edge_count >= 1
+    assert any(
+        r.name == "hfao.compute.causal.pipeline"
+        and r.levelno == logging.WARNING
+        and "t1" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_pipeline_empty_hypotheses_is_not_skipped(backend: DuckDBBackend) -> None:
+    backend.write_events(_error_trace())
+    result = attribute_failure(
+        backend,
+        project_id="p1",
+        trace_id="t1",
+        config=HFAOConfig(),
+        judge=_ReplyJudge('{"hypotheses": []}'),
+        persist=False,
+    )
+    assert result.skipped_judge is False
+    assert result.judge_edge_count == 0
+
+
+def test_render_trace_bounded_for_large_trace() -> None:
+    obs = [_obs(obs_id="root", obs_type="AGENT", name="root")]
+    for i in range(1, 10_000):
+        # A long chain so ancestor trajectories are deep, with bulky names.
+        obs.append(
+            _obs(
+                obs_id=f"o{i:05d}",
+                parent=obs[-1].observation_id,
+                name="step-" + "x" * 150,
+                input="y" * 2000,
+                output="z" * 2000,
+                start_offset_ms=i,
+            )
+        )
+    obs.append(
+        _obs(obs_id="leaf", parent="o09999", status="error", start_offset_ms=20_000)
+    )
+    for i in (100, 2000, 7000):
+        obs[i] = _obs(
+            obs_id=obs[i].observation_id,
+            parent=obs[i].parent_observation_id,
+            status="error",
+            input="w" * 5000,
+            start_offset_ms=i,
+        )
+    cands = _select_candidates(obs, [], k=5)
+    assert len(cands) == 4
+    rendered = _render_trace(obs, cands)
+    assert len(rendered) <= _MAX_PROMPT_CHARS
+    parsed = json.loads(rendered)
+    for c in cands:
+        assert c.observation_id in rendered
+        assert c.observation_id in parsed["candidates"]
+
+
+def test_render_trace_only_candidate_trajectories() -> None:
+    root = _obs(obs_id="root", obs_type="AGENT")
+    mid = _obs(obs_id="mid", parent="root", start_offset_ms=1)
+    leaf = _obs(obs_id="leaf", parent="mid", status="error", start_offset_ms=2)
+    sibling = _obs(obs_id="unrelated-sibling", parent="root", start_offset_ms=3)
+    rendered = _render_trace([root, mid, leaf, sibling], [leaf])
+    assert "unrelated-sibling" not in rendered
+    traj = json.loads(rendered)["trajectories"][0]["trajectory"]
+    assert [s["observation_id"] for s in traj] == ["root", "mid", "leaf"]
+
+
+def test_render_trace_includes_truncated_io() -> None:
+    big = "".join(chr(ord("a") + i % 26) for i in range(10_000))
+    o = _obs(obs_id="o", status="error", input=big, output="short out")
+    step = json.loads(_render_trace([o], [o]))["trajectories"][0]["trajectory"][0]
+    assert big.startswith(step["input"])
+    assert 0 < len(step["input"]) <= _EXCERPT_CHARS
+    assert step["output"] == "short out"

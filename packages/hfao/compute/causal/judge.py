@@ -25,6 +25,7 @@ non-judge code paths.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -275,7 +276,9 @@ def stage3_judge(
         — Stage 3 attributes blame to *the* observation; HANDOFF lineage that
         led to it is already on the Stage 1 edges.
 
-    Confidence is clamped to ``[0.0, 1.0]``.
+    Confidence is clamped to ``[0.0, 1.0]``; a hypothesis whose confidence
+    is not a finite number (NaN, ±inf) is dropped — ``min(1.0, nan)`` would
+    otherwise rank it above every real edge.
     """
     if not observations:
         return []
@@ -294,6 +297,9 @@ def stage3_judge(
             # Judge hallucinated an observation id; skip silently — never
             # invent an edge.
             continue
+        conf = float(hyp.confidence)
+        if not math.isfinite(conf):
+            continue
         # Per-observation replay support only — a trace-wide answer would
         # claim replay for e.g. a CrewAI span in a LangGraph-rooted trace.
         per_obs_replay = is_replay_supported(framework_of(target))
@@ -304,7 +310,7 @@ def stage3_judge(
                 source_observation_id=target.observation_id,
                 target_observation_id=target.observation_id,
                 edge_type="DECISIVE_ERROR",
-                confidence=max(0.0, min(1.0, float(hyp.confidence))),
+                confidence=max(0.0, min(1.0, conf)),
                 method="LLM_JUDGE",
                 evidence=hyp.reason,
                 replay_supported=per_obs_replay,
@@ -354,32 +360,103 @@ def _select_candidates(
     return ranked
 
 
+# Prompt budget (private, not tunables): per-field excerpt length and a hard
+# cap on the rendered prompt so a 10k-span trace cannot overflow the judge's
+# context window.
+_EXCERPT_CHARS = 500
+_MAX_PROMPT_CHARS = 60_000
+_MIN_FIELD_CHARS = 64
+
+
+def _excerpt(text: str | None, limit: int) -> str | None:
+    if text is None:
+        return None
+    return text[:limit]
+
+
+def _ancestry(
+    candidate: Observation, by_id: dict[str, Observation]
+) -> list[Observation]:
+    """``[root, ..., candidate]`` via ``parent_observation_id``; stops at a
+    missing parent and guards against cycles."""
+    chain = [candidate]
+    seen = {candidate.observation_id}
+    parent_id = candidate.parent_observation_id
+    while parent_id and parent_id not in seen:
+        parent = by_id.get(parent_id)
+        if parent is None:
+            break
+        chain.append(parent)
+        seen.add(parent_id)
+        parent_id = parent.parent_observation_id
+    chain.reverse()
+    return chain
+
+
+def _render_observation(o: Observation, limit: int) -> dict[str, object]:
+    """One trajectory step. ``limit`` bounds input/output/argument excerpts;
+    at ``limit == 0`` bodies are dropped and labels cut to a short prefix."""
+    label = max(limit, _MIN_FIELD_CHARS)
+    return {
+        "observation_id": o.observation_id,
+        "parent": o.parent_observation_id,
+        "agent": o.agent_id,
+        "agent_role": o.agent_role,
+        "type": o.type,
+        "name": _excerpt(o.name, label),
+        "status": o.status,
+        "status_message": _excerpt(o.status_message, label),
+        "model": o.model,
+        "input": _excerpt(o.input, limit) if limit else None,
+        "output": _excerpt(o.output, limit) if limit else None,
+        "tool_calls": [
+            {"name": _excerpt(t.name, label), "arguments": _excerpt(t.arguments, limit)}
+            for t in o.tool_calls
+        ],
+        "duration_ms": o.duration_ms,
+    }
+
+
 def _render_trace(
     observations: Sequence[Observation], candidates: Sequence[Observation]
 ) -> str:
-    """Compact JSON view the judge prompt is built around."""
-    candidate_ids = {o.observation_id for o in candidates}
-    rendered_obs = [
-        {
-            "observation_id": o.observation_id,
-            "parent": o.parent_observation_id,
-            "agent": o.agent_id,
-            "agent_role": o.agent_role,
-            "type": o.type,
-            "name": o.name,
-            "status": o.status,
-            "status_message": o.status_message,
-            "model": o.model,
-            "tool_calls": [t.name for t in o.tool_calls],
-            "duration_ms": o.duration_ms,
+    """Compact JSON view of the top-k candidate trajectories (§8.1 Stage 3).
+
+    One trajectory per candidate: its ancestor chain from the root down to
+    the candidate, each step with truncated ``status_message`` / inline
+    ``input`` / ``output`` / tool-call arguments (offloaded ``*_ref`` bodies
+    are not dereferenced — compute does no storage I/O). The result is kept
+    under ``_MAX_PROMPT_CHARS``: ancestors farthest from each candidate are
+    elided first (counted in ``elided``), then excerpts shrink. The
+    candidates themselves always survive.
+    """
+    by_id = {o.observation_id: o for o in observations}
+    chains = [_ancestry(c, by_id) for c in candidates]
+    keep = max((len(c) for c in chains), default=1)
+    limit = _EXCERPT_CHARS
+    while True:
+        payload: dict[str, object] = {
+            "candidates": sorted({c.observation_id for c in candidates}),
+            "trajectories": [
+                {
+                    "candidate": chain[-1].observation_id,
+                    "elided": max(0, len(chain) - keep),
+                    "trajectory": [
+                        _render_observation(o, limit) for o in chain[-keep:]
+                    ],
+                }
+                for chain in chains
+            ],
         }
-        for o in observations
-    ]
-    payload = {
-        "candidates": sorted(candidate_ids),
-        "observations": rendered_obs,
-    }
-    return json.dumps(payload, default=str)
+        text = json.dumps(payload, default=str)
+        if len(text) <= _MAX_PROMPT_CHARS:
+            return text
+        if keep > 1:
+            keep //= 2
+        elif limit > 0:
+            limit //= 2
+        else:
+            return text
 
 
 def _extract_anthropic_text(response: Any) -> str:
@@ -392,40 +469,77 @@ def _extract_anthropic_text(response: Any) -> str:
     return "".join(pieces) if pieces else "{}"
 
 
+def _first_json_object(text: str) -> dict[str, object]:
+    """Return the first JSON object embedded in ``text``.
+
+    Tolerates code fences, a ``json`` marker, a prose preamble and trailing
+    prose by scanning for each ``{`` and attempting a decode there. An object
+    carrying a ``hypotheses`` key is preferred over an earlier object.
+    Raises ``ValueError`` when the reply contains no JSON object at all, so a
+    parse failure is distinguishable from a judge that blamed nothing.
+    """
+    decoder = json.JSONDecoder()
+    first: dict[str, object] | None = None
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            found = cast("dict[str, object]", obj)
+            if "hypotheses" in found:
+                return found
+            if first is None:
+                first = found
+        pos = max(end, idx + 1)
+    if first is None:
+        raise ValueError("judge reply contained no JSON object")
+    return first
+
+
 def _parse_judge_json(raw: str) -> list[JudgeHypothesis]:
-    """Parse the judge JSON envelope; tolerate code fences and stray prose."""
-    text = raw.strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        # Strip leading 'json' marker if present.
-        if text.lower().startswith("json"):
-            text = text[len("json") :]
-        text = text.strip()
-    try:
-        payload = cast("dict[str, Any]", json.loads(text))
-    except json.JSONDecodeError:
+    """Parse the judge JSON envelope; tolerate code fences and stray prose.
+
+    Raises ``ValueError`` when no JSON object can be found (the pipeline then
+    reports ``skipped_judge=True``). Returns ``[]`` for a valid object with
+    no usable hypotheses — the genuine "judge blamed nothing" case. Entries
+    with a missing id, or a confidence that is a bool or not a finite number,
+    are dropped — never invent an edge.
+    """
+    payload = _first_json_object(raw)
+    raw_hypotheses = payload.get("hypotheses")
+    if not isinstance(raw_hypotheses, list):
         return []
-    raw_hypotheses = cast("list[Any]", payload.get("hypotheses") or [])
     out: list[JudgeHypothesis] = []
-    for entry in raw_hypotheses:
+    for entry in cast("list[object]", raw_hypotheses):
         if not isinstance(entry, dict):
             continue
-        item = cast("dict[str, Any]", entry)
+        item = cast("dict[str, object]", entry)
         oid = item.get("observation_id")
         conf = item.get("confidence")
         reason = item.get("reason") or ""
-        if oid is None or conf is None:
+        if oid is None or isinstance(conf, bool):
+            continue
+        if not isinstance(conf, (int, float, str)):
             continue
         try:
-            out.append(
-                JudgeHypothesis(
-                    observation_id=str(oid),
-                    confidence=float(conf),
-                    reason=str(reason),
-                )
-            )
-        except (TypeError, ValueError):
+            conf_f = float(conf)
+        except ValueError:
             continue
+        if not math.isfinite(conf_f):
+            continue
+        out.append(
+            JudgeHypothesis(
+                observation_id=str(oid),
+                confidence=conf_f,
+                reason=str(reason),
+            )
+        )
     return out
 
 
