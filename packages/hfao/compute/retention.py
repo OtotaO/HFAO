@@ -58,16 +58,20 @@ def run_once(
     *,
     now: datetime | None = None,
     bodies_root: Path | str | None = None,
+    project_id: str | None = None,
 ) -> RetentionResult:
     """Run one full retention pass against every project with a policy.
 
     Projects without a stored policy are **skipped**, not auto-defaulted —
     callers create policies via the cockpit Settings tab or the
     ``hfao retention set`` CLI. Per-tier ``*_days`` value of ``0`` disables
-    that tier (no-op).
+    that tier (no-op). When ``project_id`` is given, only that project's
+    policy is applied (hot tier and body pruning alike).
     """
     started = now or datetime.now(timezone.utc)
     policies = control.list_retention_policies()
+    if project_id is not None:
+        policies = [p for p in policies if str(p["project_id"]) == project_id]
     per_project: dict[str, dict[str, int]] = {}
     errors: list[str] = []
 

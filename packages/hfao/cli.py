@@ -866,7 +866,12 @@ def _upload_shards_to_hf(
 def retention_set(
     project: Annotated[str, typer.Argument(help="Project id.")],
     hot_days: Annotated[int, typer.Option(help="Hot-tier retention.")] = 30,
-    warm_days: Annotated[int, typer.Option(help="Warm-tier retention.")] = 365,
+    warm_days: Annotated[
+        int,
+        typer.Option(
+            help="Warm-tier retention (stored; not enforced until v1.1, §16 Q-13)."
+        ),
+    ] = 365,
     bodies_days: Annotated[int, typer.Option(help="Offloaded-body retention.")] = 90,
     enabled: Annotated[bool, typer.Option(help="Enable retention for this project.")] = True,
 ) -> None:
@@ -885,6 +890,9 @@ def retention_set(
             bodies_days=bodies_days,
             enabled=enabled,
         )
+    except KeyError:
+        Console(stderr=True).print(f"[red]unknown project {project!r}[/red]")
+        raise typer.Exit(code=1) from None
     finally:
         cp.close()
     Console().print(
@@ -910,8 +918,17 @@ def retention_run(
         cp = ControlPlane(cfg.control_plane_dsn)
         cp.init_schema()
         try:
-            del project  # the worker uses all enabled policies in one pass
-            result = run_once(backend, cp, bodies_root=bodies_root)
+            if project is not None and not any(
+                str(p["project_id"]) == project for p in cp.list_retention_policies()
+            ):
+                Console(stderr=True).print(
+                    f"[red]no stored retention policy for project {project!r}; "
+                    "nothing was purged[/red]"
+                )
+                raise typer.Exit(code=1)
+            result = run_once(
+                backend, cp, bodies_root=bodies_root, project_id=project
+            )
         finally:
             cp.close()
     console = Console()
@@ -947,7 +964,13 @@ def retention_show(
     console = Console()
     try:
         if project:
-            console.print(cp.get_retention_policy(project_id=project))
+            policy = cp.get_retention_policy(project_id=project)
+            console.print(policy)
+            if policy.get("updated_at") is None:
+                console.print(
+                    "[yellow]no stored policy; §6.4 defaults shown, "
+                    "not enforced[/yellow]"
+                )
         else:
             for p in cp.list_retention_policies():
                 console.print(p)
