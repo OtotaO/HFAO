@@ -382,7 +382,8 @@ def test_clickhouse_where_percent_cannot_splice_project_bind() -> None:
     final = client.final_sql[-1]
     # The project bind appears exactly once, as the escaped project literal;
     # the fragment's literal is untouched.
-    assert "project_id = ' OR 1=1) OR (1=1 OR ' AND (name = '%(p)s')" in final
+    assert "WHERE project_id = ' OR 1=1) OR (1=1 OR ') AS events" in final
+    assert "WHERE (name = '%(p)s')" in final
     assert final.count("OR 1=1") == 1
 
 
@@ -396,4 +397,6 @@ def test_clickhouse_where_percent_filters_are_literal(where: str) -> None:
     backend, client = _ch_backend()
     assert isinstance(backend, ClickHouseBackend)
     backend.list_traces("proj", where_sql=where)
-    assert f"project_id = 'proj' AND ({where})" in client.final_sql[-1]
+    final = client.final_sql[-1]
+    assert "WHERE project_id = 'proj') AS events" in final
+    assert f"WHERE ({where})" in final

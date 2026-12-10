@@ -61,6 +61,9 @@ from hfao.schema.events import Observation
 from hfao.storage.duckdb_backend import DuckDBBackend
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceResponse,
+)
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
@@ -298,7 +301,11 @@ class InProcessOTLPExporter(SpanExporter):
         )
         if response.status_code != 200:
             return SpanExportResult.FAILURE
-        self.accepted += int(response.json()["accepted"])
+        # §5.1: the reply is an ExportTraceServiceResponse in the request's
+        # encoding; spans not listed as rejected were accepted.
+        reply = ExportTraceServiceResponse()
+        reply.ParseFromString(response.content)
+        self.accepted += len(spans) - int(reply.partial_success.rejected_spans)
         return SpanExportResult.SUCCESS
 
     def shutdown(self) -> None:
