@@ -9,11 +9,18 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import re
+import shutil
+import subprocess
 import sys
 from functools import cache
 from importlib.metadata import distributions
 from pathlib import Path
+
+import pytest
+from hfao.cli import app as cli_app
+from typer.testing import CliRunner
 
 REPO = Path(__file__).resolve().parents[2]
 PKG = REPO / "packages" / "hfao"
@@ -100,3 +107,119 @@ def test_every_module_level_import_is_a_declared_dependency() -> None:
         "imported at module level but not in [project.dependencies]:\n  "
         + "\n  ".join(undeclared)
     )
+
+
+# --------------------------------------------------------------------------- #
+# Dockerfiles: the project builds from what each image has copied, and every
+# entrypoint actually runs something
+# --------------------------------------------------------------------------- #
+
+PY_DOCKERFILES = ("cockpit", "ingest", "worker")
+
+
+def _instructions(dockerfile: Path) -> list[tuple[str, str]]:
+    """(INSTRUCTION, args) pairs with line continuations joined."""
+    text = re.sub(r"\\\n", " ", dockerfile.read_text())
+    out: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        op, _, args = line.partition(" ")
+        out.append((op.upper(), args.strip()))
+    return out
+
+
+def _entrypoint(dockerfile: Path) -> list[str]:
+    eps = [args for op, args in _instructions(dockerfile) if op == "ENTRYPOINT"]
+    assert len(eps) == 1, f"{dockerfile.name}: expected exactly one ENTRYPOINT"
+    argv = json.loads(eps[0])
+    assert isinstance(argv, list)
+    return [str(a) for a in argv]
+
+
+@pytest.mark.parametrize("name", PY_DOCKERFILES)
+def test_dockerfile_project_install_has_its_build_inputs(name: str, tmp_path: Path) -> None:
+    """Every image ran `uv sync` (which builds hfao) after copying only
+    pyproject.toml + uv.lock, so hatchling failed with "Readme file does not
+    exist: README.md" and no image could be built (SPEC §6.1, §14.2).
+
+    Replays the build context each project-installing `uv sync` sees and
+    builds the wheel there."""
+    dockerfile = REPO / "docker" / f"{name}.Dockerfile"
+    copied: list[str] = []
+    project_installs = 0
+    for op, args in _instructions(dockerfile):
+        if op == "COPY":
+            *srcs, _dest = args.split()
+            copied.extend(s for s in srcs if not s.startswith("--"))
+        elif op == "RUN" and "uv sync" in args and "--no-install-project" not in args:
+            project_installs += 1
+            ctx = tmp_path / f"ctx{project_installs}"
+            ctx.mkdir()
+            for src in copied:
+                s, d = REPO / src, ctx / src
+                if s.is_dir():
+                    shutil.copytree(
+                        s, d, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+                    )
+                else:
+                    d.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(s, d)
+            res = subprocess.run(
+                ["uv", "build", "--wheel", "--out-dir", str(tmp_path / "dist"), str(ctx)],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            assert res.returncode == 0, (
+                f"{dockerfile.name}: `{args}` cannot build hfao from the files "
+                f"copied so far ({copied}):\n{res.stderr[-2000:]}"
+            )
+    assert project_installs >= 1, f"{dockerfile.name}: never installs the project"
+
+
+@pytest.mark.parametrize("name", PY_DOCKERFILES)
+def test_dockerfile_entrypoint_does_not_resync(name: str) -> None:
+    """A bare `uv run` re-syncs (and rebuilds) the project at container start."""
+    argv = _entrypoint(REPO / "docker" / f"{name}.Dockerfile")
+    if argv[:2] == ["uv", "run"]:
+        assert "--no-sync" in argv, f"{name}: `uv run` without --no-sync: {argv}"
+
+
+def _strip_uv_run(argv: list[str]) -> list[str]:
+    if argv[:2] != ["uv", "run"]:
+        return argv
+    rest = argv[2:]
+    while rest and rest[0].startswith("--"):
+        rest = rest[1:]
+    return rest
+
+
+@pytest.mark.parametrize("name", ["cockpit", "ingest"])
+def test_dockerfile_entrypoint_runs_a_real_command(name: str) -> None:
+    """The cockpit image ran `python -m hfao.cli up`; cli.py has no
+    `__main__` block, so the container printed nothing, exited 0 and
+    restart-looped without ever serving :7860 (SPEC §10.1)."""
+    cmd = _strip_uv_run(_entrypoint(REPO / "docker" / f"{name}.Dockerfile"))
+    if cmd[:2] == ["python", "-m"]:
+        spec = importlib.util.find_spec(cmd[2])
+        assert spec is not None and spec.origin is not None, cmd
+        assert 'if __name__ == "__main__":' in Path(spec.origin).read_text(), (
+            f"{name}: `python -m {cmd[2]}` is a silent no-op (no __main__ block)"
+        )
+    else:
+        assert cmd[0] == "hfao", f"{name}: unexpected entrypoint {cmd}"
+        res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
+        assert res.exit_code == 0, f"{name}: `{' '.join(cmd)}` is not a CLI command"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="`hfao worker` does not exist: SPEC §16 Q-28 (where workers run) is pending",
+)
+def test_worker_dockerfile_entrypoint_is_a_real_command() -> None:
+    cmd = _strip_uv_run(_entrypoint(REPO / "docker" / "worker.Dockerfile"))
+    assert cmd[0] == "hfao"
+    res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
+    assert res.exit_code == 0

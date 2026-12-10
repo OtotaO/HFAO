@@ -193,7 +193,9 @@ def test_helpers_template_defines_required_partials() -> None:
 @pytest.mark.parametrize(
     "name,must_contain",
     [
-        ("docker/cockpit.Dockerfile", "hfao.cli"),
+        # The console script, not `python -m hfao.cli` (a silent no-op: the
+        # module has no __main__ block). See test_regressions_deploy_docs.py.
+        ("docker/cockpit.Dockerfile", '"hfao", "up"'),
         ("docker/ingest.Dockerfile", "hfao.ingest.server"),
     ],
 )
