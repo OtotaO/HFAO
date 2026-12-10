@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
+from hfao.sdk.init import tracer_for
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -56,9 +58,13 @@ def using_code_action(
     Exceptions raised inside the block mark the span as ``ERROR`` and
     record the exception before re-raising.
     """
-    tracer = trace.get_tracer(_TRACER_NAME)
+    tracer = tracer_for(_TRACER_NAME)
+    # record_exception/set_status_on_exception off: the except-block below
+    # records the exception once with HFAO's "Type: msg" status.
     with tracer.start_as_current_span(
         name="smolagents.code_action",
+        record_exception=False,
+        set_status_on_exception=False,
         attributes={
             "openinference.span.kind": "TOOL",
             "tool.name": "python_interpreter",

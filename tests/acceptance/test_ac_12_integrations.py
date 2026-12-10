@@ -194,7 +194,9 @@ def test_framework_quickstart_produces_canonical_trace(
         processor.on_span_end(handoff)
         attrs = _attrs(_finished(exporter)[0])
         assert attrs["openinference.span.kind"] == "AGENT"
-        assert attrs["handoff.target_agent_id"] == "billing-agent"
+        # The target is emitted under the key the §5.3 OpenInference
+        # mapper reads (``handoff.target_agent_id`` was read by nothing).
+        assert attrs["openinference.handoff.target"] == "billing-agent"
 
     elif framework == "claude_agent_sdk":
         hooks = claude_agent_extra.build_hooks()
