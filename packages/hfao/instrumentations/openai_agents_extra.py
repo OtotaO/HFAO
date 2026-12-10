@@ -22,9 +22,14 @@ The Agents SDK fills ``span_data`` in *after* ``on_span_start`` (handoff
 target, guardrail verdict, MCP tool list, generation usage), so fields
 are extracted again at ``on_span_end``. OTel spans are created with an
 explicit parent (the OTel span of the SDK ``parent_id``, else the
-ambient context) and are never attached as the current span: the SDK
-starts and ends spans in different asyncio tasks and out of order, and
-attaching across callbacks corrupted the caller's context.
+ambient context) and attached as the current span so user
+``@hfao.observe`` functions and auto-instrumented LLM clients called
+inside a tool / agent body nest under it. The SDK may end spans in a
+different asyncio task or out of order, so ``on_span_end`` never resets
+a context token: it only restores the ambient context when the ending
+span is still current in the ending context, and it skips over parents
+that have already ended (each attached context carries the context it
+replaced under a private key).
 
 Usage (per §12.2):
 
@@ -48,6 +53,7 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any, cast
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
@@ -61,6 +67,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 _TRACER_NAME = "hfao.instrumentations.openai_agents"
+# Context key under which an attached processor context remembers the
+# context it replaced (see _restore_target).
+_PREV_CTX_KEY = otel_context.create_key("hfao.openai_agents.prev_context")
 
 # agents.tracing span class name → OpenInference span.kind.
 # Mapping is derived from the agents SDK's public span types; unknown
@@ -99,7 +108,7 @@ class HFAOTracingProcessor:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # agents span_id → open OTel span (never attached as current).
+        # agents span_id → open OTel span.
         self._active: dict[str, trace.Span] = {}
 
     # -- agents.tracing.TracingProcessor interface ---------------------------
@@ -115,7 +124,10 @@ class HFAOTracingProcessor:
         parent_key = getattr(span_obj, "parent_id", None)
         with self._lock:
             parent = self._active.get(str(parent_key)) if parent_key else None
-        ctx = trace.set_span_in_context(parent) if parent is not None else None
+        # Skip processor spans that already ended (e.g. ended in another
+        # task) so they never become a parent.
+        ambient = _live_context(otel_context.get_current())
+        ctx = trace.set_span_in_context(parent, ambient) if parent is not None else ambient
         # Resolved per call so the span lands on the HFAO provider even
         # when another global TracerProvider exists or init() ran later.
         otel_span = tracer_for(_TRACER_NAME).start_span(
@@ -124,6 +136,13 @@ class HFAOTracingProcessor:
         otel_span.set_attribute("openinference.span.kind", kind)
         with self._lock:
             self._active[_span_key(span_obj)] = otel_span
+        # Attach so spans opened in the SDK span's body nest under it. The
+        # token is deliberately dropped: on_span_end may run in another
+        # context, where resetting it raises.
+        attached = otel_context.set_value(
+            _PREV_CTX_KEY, ambient, trace.set_span_in_context(otel_span, ambient)
+        )
+        otel_context.attach(attached)
 
     def on_span_end(self, span_obj: Any) -> None:  # noqa: ANN401 — SDK callback
         with self._lock:
@@ -140,6 +159,15 @@ class HFAOTracingProcessor:
             otel_span.set_status(Status(StatusCode.ERROR, str(error)))
             otel_span.set_attribute("hfao.agents.error", str(error))
         otel_span.end()
+        # Restore only if this span is current *here*; an out-of-order or
+        # cross-task end leaves the ending context alone (a later end, or
+        # the next start, skips the ended span).
+        current = otel_context.get_current()
+        if (
+            otel_context.get_value(_PREV_CTX_KEY, current) is not None
+            and trace.get_current_span(current) is otel_span
+        ):
+            otel_context.attach(_live_context(current))
 
     def shutdown(self) -> None:
         with self._lock:
@@ -153,6 +181,19 @@ class HFAOTracingProcessor:
 
     def force_flush(self) -> None:
         return
+
+
+def _live_context(ctx: otel_context.Context) -> otel_context.Context:
+    """Walk back past processor contexts whose span has ended.
+
+    Only contexts this processor attached carry ``_PREV_CTX_KEY``; user
+    contexts (even with a non-recording span) are returned unchanged.
+    """
+    while True:
+        prev = otel_context.get_value(_PREV_CTX_KEY, ctx)
+        if prev is None or trace.get_current_span(ctx).is_recording():
+            return ctx
+        ctx = cast("otel_context.Context", prev)
 
 
 def _span_key(span_obj: Any) -> str:  # noqa: ANN401 — SDK duck type

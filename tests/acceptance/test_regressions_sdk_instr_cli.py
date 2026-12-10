@@ -1084,6 +1084,76 @@ def test_agents_processor_uses_sdk_parent_id(sdk: SDK) -> None:
     assert c.parent.span_id == p.context.span_id
 
 
+def test_agents_processor_user_spans_nest_under_agents_span(sdk: SDK) -> None:
+    # Review finding: spans opened inside an Agents SDK span body (user
+    # @observe functions, auto-instrumented LLM clients) lost their parent.
+    _, exporter = sdk
+    proc = openai_agents_extra.HFAOTracingProcessor()
+    agent = _AgentsSpan("ag", FunctionSpanData("agent_body"))
+    tool = _AgentsSpan("t", FunctionSpanData("lookup"), parent_id="ag")
+
+    @hfao.observe(name="inner")
+    def inner() -> int:
+        return 1
+
+    before = otel_trace.get_current_span()
+    proc.on_span_start(agent)
+    proc.on_span_start(tool)
+    inner()
+    proc.on_span_end(tool)
+    inner()
+    proc.on_span_end(agent)
+    assert otel_trace.get_current_span() is before
+
+    spans = exporter.get_finished_spans()
+    lookup = _by_name(exporter, "lookup")
+    body = _by_name(exporter, "agent_body")
+    inners = [s for s in spans if s.name == "inner"]
+    assert len(inners) == 2
+    assert inners[0].parent is not None
+    assert inners[0].parent.span_id == lookup.context.span_id
+    assert inners[1].parent is not None
+    assert inners[1].parent.span_id == body.context.span_id
+
+
+def test_agents_processor_nesting_within_task_and_clean_across_tasks(
+    sdk: SDK, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, exporter = sdk
+    proc = openai_agents_extra.HFAOTracingProcessor()
+    span = _AgentsSpan("x", FunctionSpanData("tool_in_task"))
+    after: list[object] = []
+
+    @hfao.observe(name="inner_task")
+    def inner() -> None:
+        return None
+
+    async def main() -> None:
+        async def start() -> None:
+            proc.on_span_start(span)
+            inner()
+
+        async def end() -> None:
+            proc.on_span_end(span)
+            after.append(otel_trace.get_current_span())
+
+        await asyncio.create_task(start())
+        await asyncio.create_task(end())
+        # An ended processor span is never used as a parent later on.
+        proc.on_span_start(_AgentsSpan("y", FunctionSpanData("later")))
+        proc.on_span_end(_AgentsSpan("y", FunctionSpanData("later")))
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(main())
+    assert "Failed to detach context" not in caplog.text
+    tool = _by_name(exporter, "tool_in_task")
+    inner_span = _by_name(exporter, "inner_task")
+    assert inner_span.parent is not None
+    assert inner_span.parent.span_id == tool.context.span_id
+    assert _by_name(exporter, "later").parent is None
+    assert after == [otel_trace.INVALID_SPAN]
+
+
 # ---------------------------------------------------------------------------
 # CLI: `hfao up` without the cockpit package (finding 9, CLI part)
 # ---------------------------------------------------------------------------
