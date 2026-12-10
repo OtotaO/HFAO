@@ -28,7 +28,7 @@ is read into `HFAOConfig` and nothing acts on it.
 | `HFAO_HF_BUCKET` | unset | **parsed only** | **mismatch** — nothing reads it; `hfao parquet export` takes `--hf-bucket` instead |
 | `HFAO_MCP_READ_ONLY` | `false` | MCP server write tools | yes — true for `1`, `true`, `yes`, `on` (case-insensitive). `score_observation`, `create_subscription` and `run_eval` are refused when it is true ([MCP](../mcp.md#read-only-mode)). |
 | `HFAO_JUDGE_PROVIDER` | `anthropic` | `select_judge` | yes — one of `anthropic`, `openai`, `hf`; anything else raises `ValueError` |
-| `HFAO_JUDGE_MODEL` | `claude-haiku-4-5` | `select_judge` | yes — passed unchanged to whichever provider is selected |
+| `HFAO_JUDGE_MODEL` | `claude-haiku-4-5` | `select_judge` | yes — given only to the configured provider (`HFAO_JUDGE_PROVIDER`), and to `openai` or `hf` only when you change it from the default. Fallback rungs use their own defaults (`claude-haiku-4-5`, `gpt-4o-mini`); the `hf` rung is used only when it is the configured provider and this variable is set ([Causal attribution](../causal/index.md#judges)) |
 | `HFAO_OIDC_ISSUER_URL` | unset | **parsed only** | **mismatch** — no code builds an OIDC flow from it ([Auth](../auth.md#single-sign-on)) |
 | `HFAO_OIDC_CLIENT_ID` | unset | **parsed only** | same |
 | `HFAO_OIDC_CLIENT_SECRET` | unset | **parsed only** | same |
