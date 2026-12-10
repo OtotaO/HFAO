@@ -92,7 +92,10 @@ def tokenize(sql: str, *, dialect: Literal["duckdb", "clickhouse"]) -> list[Toke
             close = sql.find("*/", i + 2)
             if close == -1:
                 raise PermissionError("Unterminated block comment")
-            if "/*" in sql[i + 2 : close]:
+            # ``close + 1`` includes the closer's ``*``: in ``/*/*/`` the
+            # inner ``/*`` shares it, and both engines read that as a
+            # nested opener (the comment stays open).
+            if "/*" in sql[i + 2 : close + 1]:
                 # Nested comments are dialect-dependent; refuse them.
                 raise PermissionError("Nested block comments are not allowed")
             i = close + 2

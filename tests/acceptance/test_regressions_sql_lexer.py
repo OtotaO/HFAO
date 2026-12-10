@@ -228,3 +228,27 @@ def test_duckdb_readonly_rejects_cr_comment_smuggling() -> None:
 def test_vertical_tab_rejected(dialect: Dialect) -> None:
     with pytest.raises(PermissionError):
         guard.tokenize("SELECT\v1", dialect=dialect)
+
+
+# -- Nested comment opener sharing its '*' with the closer ---------------------
+
+_OVERLAP_SMUGGLE = "SELECT 1 /*/*/ ' */ */ , (SELECT secret FROM other) AS x /* ' */ FROM events"
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+@pytest.mark.parametrize("sql", ["SELECT 1 /*/*/ FROM events", "SELECT 1 /* x /*/ FROM events"])
+def test_overlapping_nested_comment_opener_rejected(dialect: Dialect, sql: str) -> None:
+    # In ``/*/*/`` the inner ``/*`` shares its ``*`` with the ``*/``. Both
+    # engines read it as a nested opener and stay inside the comment.
+    with pytest.raises(PermissionError):
+        guard.tokenize(sql, dialect=dialect)
+
+
+def test_ch_readonly_rejects_overlapping_nested_comment_smuggling() -> None:
+    with pytest.raises(PermissionError):
+        chb._assert_read_only(_OVERLAP_SMUGGLE)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_plain_block_comments_still_allowed() -> None:
+    toks = guard.tokenize("SELECT 1 /* a * / b */ /**/ /***/ FROM events", dialect="clickhouse")
+    assert [t.text for t in toks] == ["select", "1", "from", "events"]
