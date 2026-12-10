@@ -28,6 +28,7 @@ one-Verdict-per-evaluator audit shape.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import random
@@ -38,7 +39,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
-from hfao.compute.eval.engine import EvalContext, resolve
+from hfao.compute.eval.engine import EvalContext, Evaluator, resolve
 from hfao.compute.eval.runner import maybe_json
 from hfao.schema.experiments import (
     PairedTest,
@@ -100,6 +101,16 @@ def run_experiment(
     experiment = control.get_experiment(
         project_id=project_id, experiment_id=experiment_id
     )
+    if experiment["status"] != "pending":
+        # One Experiment = one run set (ExperimentStatus lifecycle
+        # pending → running → complete | aborted). Re-running would reuse the
+        # deterministic trace ids and duplicate Pairings / Verdicts; create a
+        # new Experiment from the same (immutable) definition instead.
+        raise ValueError(
+            f"experiment {experiment_id} has status {experiment['status']!r}; "
+            "only 'pending' experiments can be run - create a new Experiment "
+            "from the same definition to re-run"
+        )
     definition = control.get_experiment_definition(
         project_id=project_id, def_id=str(experiment["definition_id"])
     )
@@ -132,6 +143,11 @@ def run_experiment(
             f"dataset {definition['dataset_id']!r} has no items; nothing to run"
         )
 
+    # Resolve everything that can fail before flipping status, so a bad
+    # definition leaves the experiment 'pending' rather than stuck 'running'.
+    planned = int(definition["planned_runs_per_variant"])
+    resolved_evaluators = {name: resolve(name) for name in evaluator_ids}
+
     started = datetime.now(timezone.utc)
     control.set_experiment_status(
         project_id=project_id,
@@ -140,9 +156,71 @@ def run_experiment(
         started_at=started.isoformat(),
     )
 
-    planned = int(definition["planned_runs_per_variant"])
-    resolved_evaluators = {name: resolve(name) for name in evaluator_ids}
+    try:
+        run_count, pairing_count, verdicts = _execute_runs(
+            backend=backend,
+            control=control,
+            project_id=project_id,
+            experiment_id=experiment_id,
+            runtime=runtime,
+            variants=variants,
+            evaluator_ids=evaluator_ids,
+            resolved_evaluators=resolved_evaluators,
+            items=items,
+            planned=planned,
+            bootstrap_iterations=bootstrap_iterations,
+            paired_test=paired_test,
+            rng_seed=rng_seed,
+        )
+    except BaseException:
+        # Any failure (evaluator, runtime plumbing, storage, Ctrl-C) ends the
+        # experiment as 'aborted'; never leave it 'running' forever. A failing
+        # control plane must not mask the original error.
+        with contextlib.suppress(Exception):
+            control.set_experiment_status(
+                project_id=project_id,
+                experiment_id=experiment_id,
+                status="aborted",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+            )
+        raise
 
+    finished = datetime.now(timezone.utc)
+    control.set_experiment_status(
+        project_id=project_id,
+        experiment_id=experiment_id,
+        status="complete",
+        finished_at=finished.isoformat(),
+    )
+
+    return ExperimentRunResult(
+        experiment_id=experiment_id,
+        run_count=run_count,
+        pairing_count=pairing_count,
+        verdicts=verdicts,
+    )
+
+
+def _execute_runs(
+    *,
+    backend: StorageBackend,
+    control: ControlPlane,
+    project_id: str,
+    experiment_id: str,
+    runtime: VariantRuntime,
+    variants: list[Variant],
+    evaluator_ids: list[str],
+    resolved_evaluators: dict[str, Evaluator],
+    items: list[dict[str, Any]],
+    planned: int,
+    bootstrap_iterations: int,
+    paired_test: PairedTest,
+    rng_seed: int,
+) -> tuple[int, int, list[Verdict]]:
+    """The run loop + verdicts of :func:`run_experiment`.
+
+    Returns ``(run_count, pairing_count, verdicts)``.
+    """
     # Per-evaluator: {variant_id: [score_value, ...]} aligned across variants
     # by pairing position so paired statistics see matched samples.
     paired_samples: dict[str, dict[str, list[float]]] = {
@@ -161,8 +239,9 @@ def run_experiment(
                 "dataset_item_id": item["id"],
                 "seed": seed,
             }
-            per_variant_scores: dict[str, dict[str, float]] = {}
+            per_variant_scores: dict[str, dict[str, float | None]] = {}
             run_ids_by_variant: dict[str, str] = {}
+            started_at_by_variant: dict[str, str] = {}
 
             for variant in variants:
                 trace_id = (
@@ -212,36 +291,59 @@ def run_experiment(
                     )
                     scores_for_run.append(persisted)
                     per_variant_scores.setdefault(variant.id, {})[name] = (
-                        float(raw.value) if raw.value is not None else 0.0
+                        float(raw.value) if raw.value is not None else None
                     )
                 backend.write_scores(scores_for_run)
 
+                started_at = datetime.now(timezone.utc).isoformat()
                 control.record_experiment_run(
                     project_id=project_id,
                     experiment_id=experiment_id,
                     variant_id=variant.id,
                     trace_id=trace_id,
                     seed=seed,
-                    started_at=datetime.now(timezone.utc).isoformat(),
+                    started_at=started_at,
                 )
                 run_ids_by_variant[variant.id] = trace_id
+                started_at_by_variant[variant.id] = started_at
                 run_count += 1
 
             # Record a Pairing iff every variant produced a run for this seed
             # and item — the schema invariant Q-10a.2 protects against.
             if set(run_ids_by_variant.keys()) == {v.id for v in variants}:
-                control.record_pairing(
+                pairing = control.record_pairing(
                     experiment_id=experiment_id,
                     dataset_item_id=item["id"],
                     seed=seed,
                     run_ids_by_variant=run_ids_by_variant,
                 )
                 pairing_count += 1
+                # Link each ExperimentRun to its Pairing. record_experiment_run
+                # upserts on (project_id, experiment_id, trace_id), so this
+                # updates the row written above rather than adding one.
+                for variant in variants:
+                    control.record_experiment_run(
+                        project_id=project_id,
+                        experiment_id=experiment_id,
+                        variant_id=variant.id,
+                        trace_id=run_ids_by_variant[variant.id],
+                        seed=seed,
+                        started_at=started_at_by_variant[variant.id],
+                        pairing_id=str(pairing["id"]),
+                    )
                 for ev_name in evaluator_ids:
-                    for variant in variants:
-                        paired_samples[ev_name][variant.id].append(
-                            per_variant_scores.get(variant.id, {}).get(ev_name, 0.0)
-                        )
+                    values = [
+                        per_variant_scores.get(variant.id, {}).get(ev_name)
+                        for variant in variants
+                    ]
+                    # A pairing contributes to an evaluator's paired sample
+                    # only when every variant has a value: a missing score
+                    # (value=None, e.g. no data or judge failure) is not a 0.0.
+                    if any(v is None for v in values):
+                        continue
+                    for variant, value in zip(variants, values, strict=True):
+                        assert value is not None
+                        paired_samples[ev_name][variant.id].append(value)
 
     verdicts = compute_verdicts(
         experiment_id=experiment_id,
@@ -264,21 +366,7 @@ def run_experiment(
             paired_test=v.paired_test,
             p_value=v.p_value,
         )
-
-    finished = datetime.now(timezone.utc)
-    control.set_experiment_status(
-        project_id=project_id,
-        experiment_id=experiment_id,
-        status="complete",
-        finished_at=finished.isoformat(),
-    )
-
-    return ExperimentRunResult(
-        experiment_id=experiment_id,
-        run_count=run_count,
-        pairing_count=pairing_count,
-        verdicts=verdicts,
-    )
+    return run_count, pairing_count, verdicts
 
 
 # --------------------------------------------------------------------------- #
