@@ -401,13 +401,50 @@ class DuckDBBackend:
 
     def _assert_where_fragment(self, where_sql: str) -> None:
         guard.assert_where_fragment(where_sql, dialect="duckdb")
+        self._assert_where_tree(where_sql)
+
+    def _assert_where_tree(self, where_sql: str) -> None:
+        """Parse-tree check of a ``where_sql`` fragment, independent of the
+        lexical guard (§13.5 defence in depth).
+
+        The fragment, placed in a fixed probe query, must leave every clause
+        but WHERE identical to the probe with a trivial predicate, and its
+        WHERE subtree may contain neither a sub-query nor any table
+        reference. A future lexer gap therefore cannot reach other tables
+        or reshape the surrounding statement.
+        """
         with self._lock:
-            self._assert_scoped_refs(
+            probe = self._parse_one(
                 f"SELECT 1 FROM events_current WHERE ({where_sql})"
             )
+            baseline = self._parse_one("SELECT 1 FROM events_current WHERE (1=1)")
+        node = probe.get("node")
+        base = baseline.get("node")
+        if not isinstance(node, dict) or not isinstance(base, dict):
+            raise PermissionError("where_sql could not be validated")
+        node_d = cast("dict[str, object]", node)
+        base_d = cast("dict[str, object]", base)
+        if node_d.get("type") != "SELECT_NODE" or _strip_locations(
+            {k: v for k, v in node_d.items() if k != "where_clause"}
+        ) != _strip_locations(
+            {k: v for k, v in base_d.items() if k != "where_clause"}
+        ):
+            raise PermissionError("where_sql must be a single boolean predicate")
+        where = node_d.get("where_clause")
+        if _has_subquery(where):
+            raise PermissionError("Sub-queries are not allowed in where_sql")
+        _walk_refs(where, set())
 
-    def _assert_scoped_refs(self, sql: str) -> None:
-        """Parse ``sql`` with DuckDB and allow-list every table reference."""
+    def _parse_one(self, sql: str) -> dict[str, object]:
+        """``json_serialize_sql`` of exactly one statement (caller holds lock)."""
+        doc = self._parse_doc(sql)
+        statements = cast("list[object]", doc["statements"])
+        stmt = statements[0]
+        if not isinstance(stmt, dict):
+            raise PermissionError("Query could not be validated")
+        return cast("dict[str, object]", stmt)
+
+    def _parse_doc(self, sql: str) -> dict[str, object]:
         row = self._con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()
         if row is None:
             raise PermissionError("Query could not be validated")
@@ -422,6 +459,11 @@ class DuckDBBackend:
         statements = doc.get("statements")
         if not isinstance(statements, list) or len(cast("list[object]", statements)) != 1:
             raise PermissionError("Exactly one SELECT statement is allowed")
+        return doc
+
+    def _assert_scoped_refs(self, sql: str) -> None:
+        """Parse ``sql`` with DuckDB and allow-list every table reference."""
+        doc = self._parse_doc(sql)
         user_ctes = _collect_cte_names(doc)
         if user_ctes & set(_SCOPED_TABLES):
             raise PermissionError("CTE names may not reuse the scoped table names")
@@ -476,6 +518,27 @@ def _collect_cte_names(node: object) -> set[str]:
     for child in _children(cast("object", node)):
         names |= _collect_cte_names(child)
     return names
+
+
+def _strip_locations(node: object) -> object:
+    """Copy of a parse tree without ``query_location`` offsets."""
+    if isinstance(node, dict):
+        return {
+            k: _strip_locations(v)
+            for k, v in cast("dict[str, object]", node).items()
+            if k != "query_location"
+        }
+    if isinstance(node, list):
+        return [_strip_locations(v) for v in cast("list[object]", node)]
+    return node
+
+
+def _has_subquery(node: object) -> bool:
+    if isinstance(node, dict):
+        d = cast("dict[str, object]", node)
+        if d.get("class") == "SUBQUERY" or "subquery" in d or "node" in d:
+            return True
+    return any(_has_subquery(c) for c in _children(cast("object", node)))
 
 
 def _walk_refs(node: object, allowed: set[str]) -> None:
