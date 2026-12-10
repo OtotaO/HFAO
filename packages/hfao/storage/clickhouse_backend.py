@@ -131,6 +131,11 @@ _EDGE_COLUMNS = [
 ]
 
 _SCOPED_TABLES = ("events", "scores", "causal_edges", "cost_daily_mv")
+# Relations the scoping rewrite defines on top of the scoped tables, so SQL
+# written against the canonical names (§4.2 ``events_current``: latest
+# version per observation) runs on both backends. Never real tables here.
+_VIRTUAL_TABLES = ("events_current",)
+_QUERYABLE = (*_SCOPED_TABLES, *_VIRTUAL_TABLES)
 
 
 class ClickHouseBackend:
@@ -498,11 +503,11 @@ def _assert_read_only(sql: str) -> list[guard.Token]:
     # a CTE declared in a sub-query is not visible outside it, where the same
     # name would resolve to a real (unscoped) table.
     user_ctes = guard.top_level_cte_names(tokens)
-    if user_ctes & set(_SCOPED_TABLES):
+    if user_ctes & set(_QUERYABLE):
         raise PermissionError("CTE names may not reuse the scoped table names")
     guard.assert_table_refs(
         tokens,
-        allowed=set(_SCOPED_TABLES) | user_ctes,
+        allowed=set(_QUERYABLE) | user_ctes,
         forbidden_functions=_FORBIDDEN_FUNCTIONS,
         clickhouse_in_functions=True,
     )
@@ -512,8 +517,13 @@ def _assert_read_only(sql: str) -> list[guard.Token]:
 def _scope_project(sql: str, tokens: list[guard.Token], project_id: str) -> str:
     safe = project_id.replace("\\", "\\\\").replace("'", "\\'")
     ctes = ",\n".join(
-        f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = '{safe}')"
-        for t in _SCOPED_TABLES
+        [
+            f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = '{safe}')"
+            for t in _SCOPED_TABLES
+        ]
+        # Reads the already scoped, FINAL ``events`` CTE above, so it must
+        # come after it.
+        + ["events_current AS (SELECT * FROM events)"]
     )
     body = sql[: tokens[-1].end]  # drop any trailing ';'
     if guard.leading_keyword(tokens) == "with":
