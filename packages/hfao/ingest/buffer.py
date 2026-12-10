@@ -97,6 +97,11 @@ class IngestBuffer(Protocol):
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]: ...
 
+    def commit(self) -> None:
+        """Acknowledge the last drained batch once it is persisted or
+        dead-lettered. Until then a durable buffer keeps it recoverable."""
+        ...
+
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
     ) -> None: ...
@@ -175,6 +180,9 @@ class MemoryBuffer:
             scs.extend(b.scores)
         return obs, scs
 
+    def commit(self) -> None:
+        """No-op: an in-process batch is lost with the process either way."""
+
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
     ) -> None:
@@ -216,14 +224,17 @@ class RedisBuffer:
     """Redis Streams backed buffer for the Docker/K8s shape.
 
     Uses ``XADD`` to enqueue msgpack-encoded batches and ``XREADGROUP`` to
-    drain them with acknowledgement. The DLQ is a second Redis stream
-    (``hfao:dlq``) so a crashed writer's pending ack doesn't lose the batch.
+    drain them with acknowledgement. A drained batch stays in this
+    consumer's pending-entries list until :meth:`commit` (called by the
+    writer after the batch is persisted or dead-lettered), so a writer that
+    dies mid-flush does not lose it. The DLQ is a second Redis stream
+    (``hfao:dlq``).
 
     Every instance gets a unique consumer name by default, so Granian
     workers and ingest replicas never share a pending-entries list: each
     entry is delivered to one consumer. Entries left pending by a consumer
-    that died are reclaimed with ``XAUTOCLAIM`` once idle for
-    ``_CLAIM_MIN_IDLE_MS``.
+    that died (including an uncommitted in-flight batch) are reclaimed with
+    ``XAUTOCLAIM`` once idle for ``_CLAIM_MIN_IDLE_MS``.
     """
 
     def __init__(
@@ -246,6 +257,7 @@ class RedisBuffer:
         self._consumer = consumer or _unique_consumer_name()
         self._max_len = max_len
         self._next_claim = 0.0
+        self._inflight: list[bytes] = []
         self._ensure_group()
 
     def _ensure_group(self) -> None:
@@ -293,14 +305,16 @@ class RedisBuffer:
         return None
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
-        """Read one §7.2 batch (≤10,000 items, ≤32 MiB), then ack + delete.
+        """Read one §7.2 batch (≤10,000 items, ≤32 MiB); :meth:`commit` acks it.
 
         Entries are read one at a time. An entry that would overflow the
         batch is left un-acked in this consumer's own pending list (the
         consumer name is unique per instance); every drain
         re-reads its own pending entries (id ``0``) before new ones (id
-        ``>``), so nothing is skipped. Consumed entries are XDEL'd so
-        ``XLEN`` (and thus ``near_full``) reflects the unconsumed backlog.
+        ``>``), so nothing is skipped; a batch drained but never committed
+        is therefore delivered again (at-least-once; re-writes are
+        idempotent by ``event_version``, §7.4). Committed entries are
+        XDEL'd so ``XLEN`` (and thus ``near_full``) reflects the backlog.
         An entry that fails to decode is moved to the DLQ stream and acked.
         """
         self._maybe_reclaim()
@@ -347,10 +361,15 @@ class RedisBuffer:
             scs.extend(b.scores)
             count += n
             size += len(raw)
-        if ack_ids:
-            self._client.xack(self._stream, self._group, *ack_ids)
-            self._client.xdel(self._stream, *ack_ids)
+        self._inflight = ack_ids
         return obs, scs
+
+    def commit(self) -> None:
+        """Ack and delete the entries of the last drained batch."""
+        ids, self._inflight = self._inflight, []
+        if ids:
+            self._client.xack(self._stream, self._group, *ids)
+            self._client.xdel(self._stream, *ids)
 
     def _dead_letter_raw(self, entry_id: bytes, raw: Any, err: Exception) -> None:
         log.error(

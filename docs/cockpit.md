@@ -20,8 +20,9 @@ repository root with the root on the import path:
 $ PYTHONPATH=. uv run hfao up --host 127.0.0.1
 ```
 
-Without `PYTHONPATH=.` the command fails with
-`ModuleNotFoundError: No module named 'apps'`. Options (`--host`, `--port`,
+Without `PYTHONPATH=.` the command exits with "the cockpit package
+(apps.cockpit) is not importable from this environment"; run
+`PYTHONPATH=. uv run hfao up` from the repository root. Options (`--host`, `--port`,
 `--mcp-server/--no-mcp-server`, `--share`) are in the
 [CLI reference](reference/cli.md#hfao-up).
 

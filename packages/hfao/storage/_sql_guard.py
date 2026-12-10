@@ -36,7 +36,19 @@ class Token:
 
 
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_NUM_RE = re.compile(r"[0-9][0-9A-Za-z_.]*")
+# Decimal / float literals. Anything glued to the end of a number (``1from``,
+# DuckDB's ``0x1F`` == ``0 AS x1F``) is refused by the tokenizer instead of
+# being swallowed: engines split it into a number and a word.
+_NUM_RE = re.compile(r"[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9]+)?")
+# ClickHouse hexadecimal / binary integer literals.
+_CH_RADIX_NUM_RE = re.compile(r"0(?:[xX][0-9A-Fa-f_]+|[bB][01_]+)")
+_IDENT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+# The only characters treated as blanks; every other control character is
+# refused (engines disagree with ``str.isspace`` about them).
+_BLANKS = frozenset(" \t\n\r\f")  # no \v: DuckDB rejects it
+_QUOTES = "'\"`"
 
 
 def tokenize(sql: str, *, dialect: Literal["duckdb", "clickhouse"]) -> list[Token]:
@@ -54,25 +66,50 @@ def tokenize(sql: str, *, dialect: Literal["duckdb", "clickhouse"]) -> list[Toke
     n = len(sql)
     while i < n:
         c = sql[i]
-        if c.isspace():
+        if c in _BLANKS:
             i += 1
             continue
+        if ord(c) > 0x7E or ord(c) < 0x20:
+            # ClickHouse lexes U+2018/2019/201C/201D as quote characters and
+            # both engines accept non-ASCII identifier characters; this
+            # tokenizer models neither, so refuse rather than mis-split
+            # (§13.5, fail closed). Inside quoted literals any text is fine:
+            # the literal loop below consumes it before this check runs.
+            raise PermissionError(
+                f"Character {c!r} is not allowed outside quoted literals"
+            )
         if sql.startswith("--", i):
             nl = sql.find("\n", i)
+            end = n if nl == -1 else nl
+            if nl != -1 and sql[end - 1] == "\r":
+                end -= 1  # CRLF line ending: both engines stop here
+            if "\r" in sql[i:end]:
+                # DuckDB ends a line comment at CR, ClickHouse only at LF.
+                raise PermissionError("Carriage return inside a line comment")
             i = n if nl == -1 else nl + 1
             continue
         if sql.startswith("/*", i):
             close = sql.find("*/", i + 2)
             if close == -1:
                 raise PermissionError("Unterminated block comment")
-            if "/*" in sql[i + 2 : close]:
+            # ``close + 1`` includes the closer's ``*``: in ``/*/*/`` the
+            # inner ``/*`` shares it, and both engines read that as a
+            # nested opener (the comment stays open).
+            if "/*" in sql[i + 2 : close + 1]:
                 # Nested comments are dialect-dependent; refuse them.
                 raise PermissionError("Nested block comments are not allowed")
             i = close + 2
             continue
         if c in "#$" or (c == "\\" and ch):
             raise PermissionError(f"Character {c!r} is not allowed outside literals")
-        if c in "'\"`":
+        if c in _QUOTES:
+            if i > 0 and (sql[i - 1] in _IDENT_CHARS or sql[i - 1] == "&"):
+                # Prefixed literals (DuckDB/Postgres E'..' with backslash
+                # escapes, U&'..', X'..', B'..', N'..'; ClickHouse x'..',
+                # b'..') lex differently from plain literals; refuse them.
+                raise PermissionError(
+                    "Prefixed or adjacent quoted literals are not allowed"
+                )
             j = i + 1
             buf: list[str] = []
             while True:
@@ -104,8 +141,12 @@ def tokenize(sql: str, *, dialect: Literal["duckdb", "clickhouse"]) -> list[Toke
             out.append(Token("word", m.group(0).lower(), i, m.end()))
             i = m.end()
             continue
-        m = _NUM_RE.match(sql, i)
+        m = (_CH_RADIX_NUM_RE.match(sql, i) if ch else None) or _NUM_RE.match(sql, i)
         if m:
+            if m.end() < n and sql[m.end()] in _IDENT_CHARS:
+                raise PermissionError(
+                    "A number may not be immediately followed by an identifier"
+                )
             out.append(Token("num", m.group(0), i, m.end()))
             i = m.end()
             continue
@@ -447,25 +488,21 @@ def assert_table_refs(
     # Function-call contexts whose FROM keywords are argument syntax.
     paren_stack: list[bool] = []
     for i, t in enumerate(tokens):
-        if (
-            clickhouse_in_functions
-            and t.kind == "word"
-            and _IN_FUNCTION_RE.match(t.text)
-            and _is(_at(i + 1), "punct", "(")
-        ):
-            if t.text != "in":
-                raise PermissionError(f"Function {t.text!r} is not allowed")
-            _check_in_args(i + 1)
-        if t.kind == "word" and t.text in forbidden_functions and _is(
-            _at(i + 1), "punct", "("
-        ):
-            raise PermissionError(f"Function {t.text!r} is not allowed")
-        if t.kind == "word" and (t.text.startswith("dict") or t.text.startswith(
-            "joinget"
-        )) and _is(_at(i + 1), "punct", "("):
-            raise PermissionError(f"Function {t.text!r} is not allowed")
+        # ClickHouse accepts quoted function names (`file`(...), "dictGet"(...)),
+        # so function checks key on the identifier, not the token kind.
+        fname = ident_name(t)
+        if fname is not None and _is(_at(i + 1), "punct", "("):
+            if clickhouse_in_functions and _IN_FUNCTION_RE.match(fname):
+                if t.kind != "word" or fname != "in":
+                    raise PermissionError(f"Function {fname!r} is not allowed")
+                _check_in_args(i + 1)
+            if fname in forbidden_functions or fname.startswith(("dict", "joinget")):
+                raise PermissionError(f"Function {fname!r} is not allowed")
         if _is(t, "punct", "("):
             prev = _at(i - 1)
+            # Only the bare keyword form parses FROM as argument syntax;
+            # ClickHouse rejects `extract`(x FROM y), so quoted names stay
+            # subject to the table-reference check (fail closed).
             paren_stack.append(
                 prev is not None
                 and prev.kind == "word"
@@ -513,7 +550,7 @@ def assert_table_refs(
 __all__ = [
     "Token",
     "assert_table_refs",
-        "assert_no_forbidden_words",
+    "assert_no_forbidden_words",
     "assert_single_statement",
     "assert_where_fragment",
     "check_paren_balance",

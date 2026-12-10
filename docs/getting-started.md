@@ -191,8 +191,9 @@ $ PYTHONPATH=. uv run hfao up --host 127.0.0.1
 
 (Output abridged.)
 
-Without `PYTHONPATH=.` the command fails with
-`ModuleNotFoundError: No module named 'apps'`. In the run above the page
+Without `PYTHONPATH=.` the command exits with "the cockpit package
+(apps.cockpit) is not importable from this environment"; run
+`PYTHONPATH=. uv run hfao up` from the repository root. In the run above the page
 answered HTTP 200 five seconds after launch.
 
 `hfao up` starts **only the cockpit**. It does not start the OTLP endpoint on

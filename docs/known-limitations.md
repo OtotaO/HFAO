@@ -43,9 +43,10 @@ see `.github/workflows/test.yml`.
 
 ### `hfao up` needs the repository root on the import path
 
-`uv run hfao up` from the repository root fails with
-`ModuleNotFoundError: No module named 'apps'`. `PYTHONPATH=. uv run hfao up`
-works.
+`uv run hfao up` from the repository root exits with "the cockpit package
+(apps.cockpit) is not importable from this environment", because the console
+script does not put the current directory on the import path.
+`PYTHONPATH=. uv run hfao up` works.
 
 ### Background workers are never started
 

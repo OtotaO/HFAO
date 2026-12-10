@@ -798,3 +798,59 @@ def test_should_sample_online_non_hex_rough_rate() -> None:
         should_sample_online(trace_id=f"trace-{i}", sample_pct=20) for i in range(4000)
     )
     assert 600 <= hits <= 1000
+
+
+def test_cli_eval_run_uses_the_cli_duckdb_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With HFAO_DUCKDB_PATH unset, `hfao eval run` writes to ./hfao.duckdb
+    like every other CLI command, never to the Appendix A /data default."""
+    import hfao.storage.duckdb_backend as duck_mod
+
+    cp_path = tmp_path / "cp.db"
+    monkeypatch.delenv("HFAO_DUCKDB_PATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HFAO_CONTROL_PLANE_DSN", f"sqlite:///{cp_path}")
+    monkeypatch.setenv("HFAO_PROJECT", "ac8")
+    monkeypatch.setenv("HFAO_BACKEND", "duckdb")
+    sys.modules.pop("hfao.cli", None)
+
+    cp = ControlPlane(f"sqlite:///{cp_path}")
+    cp.init_schema()
+    ws = cp.create_workspace(slug="default", name="Default")
+    cp.create_project_with_id(
+        project_id="ac8", workspace_id=ws["id"], slug="ac8", name="ac8"
+    )
+    ds = cp.create_dataset(project_id="ac8", name="goldens")
+    cp.add_dataset_item(
+        project_id="ac8", dataset_id=ds["id"], input="2+2", expected_output="4"
+    )
+    cp.close()
+
+    opened: list[str] = []
+    orig_init = duck_mod.DuckDBBackend.__init__
+
+    def _recording_init(
+        self: duck_mod.DuckDBBackend, path: str | Path = ":memory:"
+    ) -> None:
+        opened.append(str(path))
+        orig_init(self, path)
+
+    monkeypatch.setattr(duck_mod.DuckDBBackend, "__init__", _recording_init)
+
+    from hfao.cli import app
+
+    result = CliRunner().invoke(
+        app, ["eval", "run", "goldens", "-e", "exact_match"], catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.stdout
+    assert opened, "eval run opened no DuckDB backend"
+    assert set(opened) == {str(tmp_path / "hfao.duckdb")}
+
+    # The scores land in the store `hfao query` / dashboard read.
+    b = duck_mod.DuckDBBackend(str(tmp_path / "hfao.duckdb"))
+    try:
+        rows = b.execute_readonly_sql("ac8", "SELECT count() AS n FROM scores")
+        assert int(rows[0]["n"]) >= 1
+    finally:
+        b.close()

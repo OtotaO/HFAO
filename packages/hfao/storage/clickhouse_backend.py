@@ -131,6 +131,11 @@ _EDGE_COLUMNS = [
 ]
 
 _SCOPED_TABLES = ("events", "scores", "causal_edges", "cost_daily_mv")
+# Relations the scoping rewrite defines on top of the scoped tables, so SQL
+# written against the canonical names (§4.2 ``events_current``: latest
+# version per observation) runs on both backends. Never real tables here.
+_VIRTUAL_TABLES = ("events_current",)
+_QUERYABLE = (*_SCOPED_TABLES, *_VIRTUAL_TABLES)
 
 
 class ClickHouseBackend:
@@ -211,13 +216,12 @@ class ClickHouseBackend:
         _assert_where_fragment(where_sql)
         # Project filter in a derived table: the fragment can only narrow the
         # already-scoped rows, never be OR-ed against the scope (§13.5).
-        # clickhouse-connect binds %(p)s client-side with Python %-formatting
-        # over the *whole* query string, so any '%' in the caller's fragment
-        # (a LIKE pattern, the modulo operator, or a literal such as
-        # '%(p)s') would be re-interpreted after validation and could splice
-        # the project_id bind into the fragment, escaping project scoping
-        # (SPEC §9.3). Doubling it makes every '%' in the fragment literal.
-        where_sql = where_sql.replace("%", "%%")
+        # The query is sent with no bind parameters, so clickhouse-connect
+        # neither %-formats it client-side (a '%' or '%(p)s' in the fragment
+        # stays literal) nor switches to server-side binding when the
+        # fragment holds a '{name:Type}' literal (§9.3). The project id is an
+        # escaped string literal instead.
+        safe = _ch_str_literal(project_id)
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -228,14 +232,14 @@ class ClickHouseBackend:
                max(status = 'error') AS has_error,
                any(session_id) AS session_id,
                any(user_id) AS user_id
-        FROM (SELECT * FROM events FINAL WHERE project_id = %(p)s) AS events
+        FROM (SELECT * FROM events FINAL WHERE project_id = {safe}) AS events
         WHERE ({where_sql})
         GROUP BY trace_id
         ORDER BY first_start DESC
         LIMIT {int(limit)} OFFSET {int(offset)}
         """
         with self._lock:
-            res = self._client.query(sql, parameters={"p": project_id})
+            res = self._client.query(sql)
         cols = list(res.column_names)
         out: list[dict[str, Any]] = []
         for r in res.result_rows:
@@ -410,11 +414,41 @@ class ClickHouseBackend:
         if guard.metadata_statement(tokens, _SCOPED_TABLES):
             scoped = sql
         else:
+            self._assert_no_shadowed_relations(tokens)
             scoped = _scope_project(sql, tokens, project_id)
         with self._lock:
             res = self._client.query(scoped, settings={"readonly": 1})
         cols = list(res.column_names)
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
+
+    def _assert_no_shadowed_relations(self, tokens: list[guard.Token]) -> None:
+        """Refuse names the guard accepts but ClickHouse may resolve to a real,
+        unscoped relation.
+
+        The guard compares names case-insensitively and accepts a user CTE
+        name everywhere, but ClickHouse identifiers are case-sensitive and a
+        CTE's own body sees the real table of the same name. So no relation
+        in the database may match (ignoring case) a user CTE name, nor a
+        scoped/virtual name other than the physical scoped tables themselves
+        (``WITH other AS (SELECT * FROM other)``, ``... FROM FOO`` beside a
+        CTE ``foo``, a stray ``EVENTS`` table).
+        """
+        names = guard.top_level_cte_names(tokens) | set(_QUERYABLE)
+        clash = sorted(
+            n for n in self._catalog_relation_names()
+            if n.lower() in names and n not in _SCOPED_TABLES
+        )
+        if clash:
+            raise PermissionError(
+                f"CTE or table names may not shadow existing relations: {clash}"
+            )
+
+    def _catalog_relation_names(self) -> list[str]:
+        with self._lock:
+            res = self._client.query(
+                "SELECT name FROM system.tables WHERE database = currentDatabase()"
+            )
+        return [str(r[0]) for r in res.result_rows]
 
 
 # clickhouse-connect speaks HTTP(S) only. A ``clickhouse://`` DSN naming
@@ -498,22 +532,32 @@ def _assert_read_only(sql: str) -> list[guard.Token]:
     # a CTE declared in a sub-query is not visible outside it, where the same
     # name would resolve to a real (unscoped) table.
     user_ctes = guard.top_level_cte_names(tokens)
-    if user_ctes & set(_SCOPED_TABLES):
+    if user_ctes & set(_QUERYABLE):
         raise PermissionError("CTE names may not reuse the scoped table names")
     guard.assert_table_refs(
         tokens,
-        allowed=set(_SCOPED_TABLES) | user_ctes,
+        allowed=set(_QUERYABLE) | user_ctes,
         forbidden_functions=_FORBIDDEN_FUNCTIONS,
         clickhouse_in_functions=True,
     )
     return tokens
 
 
+def _ch_str_literal(value: str) -> str:
+    """A ClickHouse single-quoted string literal for ``value``."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 def _scope_project(sql: str, tokens: list[guard.Token], project_id: str) -> str:
-    safe = project_id.replace("\\", "\\\\").replace("'", "\\'")
+    safe = _ch_str_literal(project_id)
     ctes = ",\n".join(
-        f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = '{safe}')"
-        for t in _SCOPED_TABLES
+        [
+            f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = {safe})"
+            for t in _SCOPED_TABLES
+        ]
+        # Reads the already scoped, FINAL ``events`` CTE above, so it must
+        # come after it.
+        + ["events_current AS (SELECT * FROM events)"]
     )
     body = sql[: tokens[-1].end]  # drop any trailing ';'
     if guard.leading_keyword(tokens) == "with":

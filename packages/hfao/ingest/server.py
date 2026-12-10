@@ -78,9 +78,11 @@ class IngestWriter:
         while not self._stop.is_set():
             try:
                 obs, scs = self._buffer.drain(timeout=_BATCH_MAX_AGE_S)
-                if not obs and not scs:
-                    continue
-                self._flush(obs, scs)
+                if obs or scs:
+                    self._flush(obs, scs)
+                # Only after the batch is persisted or dead-lettered: a crash
+                # before this point leaves it recoverable (§7.2).
+                self._buffer.commit()
             except Exception:  # noqa: BLE001 — the writer must never die
                 log.exception("ingest writer loop error; continuing")
                 self._stop.wait(0.1)
@@ -93,8 +95,10 @@ class IngestWriter:
             try:
                 obs, scs = self._buffer.drain(timeout=0.05)
                 if not obs and not scs:
+                    self._buffer.commit()
                     return
                 self._flush(obs, scs)
+                self._buffer.commit()
             except Exception:  # noqa: BLE001
                 log.exception("ingest writer final drain failed")
                 return
