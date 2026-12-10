@@ -22,16 +22,19 @@ import urllib.request
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+import hfao.ingest.normalize as normalize_mod
 import msgspec
 import pytest
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer, RedisBuffer, _Batch, make_buffer
+from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_logs
 from hfao.ingest.redact import RedactionConfig, Redactor
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation, ToolCall
+from hfao.schema.otlp import Span, SpanEvent
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
 from hfao.storage.duckdb_backend import DuckDBBackend
@@ -739,3 +742,209 @@ def test_body_exactly_at_limit_is_read(
         headers={"content-type": "application/x-protobuf"},
     )
     assert r.status_code == 413
+
+
+# ---------------------------------------------------------------------------
+# §5.2/§5.3 — one malformed span never fails the whole export batch
+# ---------------------------------------------------------------------------
+
+
+def _set_attr(pb_attrs: Any, key: str, val: object) -> None:
+    a = pb_attrs.add()
+    a.key = key
+    if isinstance(val, bool):
+        a.value.bool_value = val
+    elif isinstance(val, int):
+        a.value.int_value = val
+    elif isinstance(val, float):
+        a.value.double_value = val
+    else:
+        a.value.string_value = str(val)
+
+
+@pytest.mark.parametrize(
+    ("bad", "prompt_tokens"),
+    [
+        ({"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": "lots"}, 0),
+        ({"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": "12.5"}, 12),
+        ({"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": float("nan")}, 0),
+        ({"openinference.span.kind": "LLM", "llm.token_count.prompt": "n/a"}, 0),
+        ({"tag.tags": 5}, 0),
+    ],
+)
+def test_malformed_attribute_does_not_drop_batch(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+    bad: dict[str, object],
+    prompt_tokens: int,
+) -> None:
+    client, buffer = ingest_client
+    req = _trace_request(span_hex="0000000000000001")
+    sp = req.resource_spans[0].scope_spans[0].spans.add()
+    sp.trace_id = bytes.fromhex(_TRACE_HEX)
+    sp.span_id = bytes.fromhex("0000000000000002")
+    sp.name = "bad"
+    sp.start_time_unix_nano = 1700000000_000_000_000
+    sp.end_time_unix_nano = 1700000000_100_000_000
+    for k, v in bad.items():
+        _set_attr(sp.attributes, k, v)
+    r = client.post(
+        "/v1/traces",
+        content=req.SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 200
+    obs, _ = _drain_all(buffer)
+    by_id = {o.observation_id: o for o in obs}
+    assert set(by_id) == {"0000000000000001", "0000000000000002"}
+    bad_obs = by_id["0000000000000002"]
+    assert bad_obs.usage.prompt_tokens == prompt_tokens
+    assert bad_obs.tags == []
+
+
+@pytest.mark.parametrize("bad_project", ["a" * 300, "nul\0byte"], ids=["long", "nul"])
+def test_offload_failure_isolated_to_span(
+    ingest_client: tuple[TestClient, MemoryBuffer], bad_project: str
+) -> None:
+    client, buffer = ingest_client
+    req = _trace_request(project=bad_project, span_hex="0000000000000003")
+    sp = req.resource_spans[0].scope_spans[0].spans[0]
+    _set_attr(sp.attributes, "gen_ai.input.messages", "x" * (70 * 1024))
+    good = _trace_request(project="regress", span_hex="0000000000000004")
+    req.resource_spans.append(good.resource_spans[0])
+    r = client.post(
+        "/v1/traces",
+        content=req.SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 200
+    obs, _ = _drain_all(buffer)
+    assert "0000000000000004" in {o.observation_id for o in obs}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (7, 7),
+        (True, 1),
+        (12.5, 12),
+        ("12", 12),
+        (" 7 ", 7),
+        ("12.5", 12),
+        ("lots", 0),
+        (float("nan"), 0),
+        (float("inf"), 0),
+        (-3, 0),
+        (None, 0),
+        ([], 0),
+        ({}, 0),
+    ],
+)
+def test_to_int_coercion(value: object, expected: int) -> None:
+    assert normalize_mod._to_int(value) == expected  # pyright: ignore[reportPrivateUsage]
+
+
+# ---------------------------------------------------------------------------
+# §5.1 — evaluation-event scores: server default project, semconv keys
+# ---------------------------------------------------------------------------
+
+
+def _eval_span(attrs: dict[str, Any], *, project: str | None = None) -> Span:
+    now = datetime(2026, 4, 20, tzinfo=timezone.utc)
+    span_attrs: dict[str, Any] = {"gen_ai.operation.name": "invoke_agent"}
+    if project is not None:
+        span_attrs["hfao.project_id"] = project
+    return Span(
+        trace_id=_TRACE_HEX,
+        span_id=_SPAN_HEX,
+        name="invoke_agent",
+        start_time=now,
+        end_time=now,
+        attributes=span_attrs,
+        events=[SpanEvent(name="gen_ai.evaluation.result", timestamp=now, attributes=attrs)],
+    )
+
+
+def test_scores_use_default_project() -> None:
+    span = _eval_span({"gen_ai.evaluation.score": 0.5})
+    [o] = normalize(span, default_project_id="acme")
+    [s] = normalize_scores(span, default_project_id="acme")
+    assert o.project_id == s.project_id == "acme"
+
+
+def test_trace_scores_land_in_server_project(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    req = trace_service_pb2.ExportTraceServiceRequest()
+    sp = req.resource_spans.add().scope_spans.add().spans.add()
+    sp.trace_id = bytes.fromhex(_TRACE_HEX)
+    sp.span_id = bytes.fromhex(_SPAN_HEX)
+    sp.name = "chat"
+    sp.start_time_unix_nano = 1700000000_000_000_000
+    ev = sp.events.add()
+    ev.name = "gen_ai.evaluation.result"
+    _set_attr(ev.attributes, "gen_ai.evaluation.score", 0.5)
+    r = client.post(
+        "/v1/traces",
+        content=req.SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 200
+    [o], [s] = _drain_all(buffer)
+    assert o.project_id == s.project_id == "acme"
+
+
+def test_semconv_score_value_and_label() -> None:
+    span = _eval_span(
+        {"gen_ai.evaluation.score.value": 0.9, "gen_ai.evaluation.score.label": "pass"},
+        project="p1",
+    )
+    [s] = normalize_scores(span)
+    assert s.value == pytest.approx(0.9)
+    assert s.string_value == "pass"
+
+
+def test_legacy_score_key_still_supported() -> None:
+    [s] = normalize_scores(_eval_span({"gen_ai.evaluation.score": 0.95}, project="p1"))
+    assert s.value == pytest.approx(0.95)
+    assert s.string_value is None
+
+
+# ---------------------------------------------------------------------------
+# §7.4 — normalizer assigns monotonic event_version
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"gen_ai.operation.name": "chat"},
+        {"openinference.span.kind": "LLM"},
+        {"http.method": "GET"},
+    ],
+)
+def test_normalizer_event_version_monotonic(attrs: dict[str, Any]) -> None:
+    now = datetime(2026, 4, 20, tzinfo=timezone.utc)
+
+    def span(status: Literal["ok", "error"]) -> Span:
+        return Span(
+            trace_id=_TRACE_HEX,
+            span_id=_SPAN_HEX,
+            name="op",
+            start_time=now,
+            end_time=now,
+            status=status,
+            attributes={**attrs, "hfao.project_id": "p1"},
+        )
+
+    [first] = normalize(span("ok"))
+    [second] = normalize(span("error"))
+    assert second.event_version > first.event_version
+
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    backend.write_events([first])
+    backend.write_events([second])
+    [got] = backend.get_trace("p1", _TRACE_HEX)
+    assert got.status == "error"
+    assert got.event_version == second.event_version

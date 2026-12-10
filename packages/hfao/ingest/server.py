@@ -270,10 +270,26 @@ async def _handle_traces(
     observations: list[Observation] = []
     scores: list[Score] = []
     for sp in spans:
-        for obs in normalize(sp, default_project_id=config.project):
-            redacted = redactor.redact_observation(obs)
-            observations.append(body_offloader.offload(redacted))
-        scores.extend(redactor.redact_score(s) for s in normalize_scores(sp))
+        # One poison span must not fail (500) and drop the whole export
+        # batch: process each span fully, and buffer it only on success.
+        try:
+            span_obs = [
+                body_offloader.offload(redactor.redact_observation(obs))
+                for obs in normalize(sp, default_project_id=config.project)
+            ]
+            span_scores = [
+                redactor.redact_score(s)
+                for s in normalize_scores(sp, default_project_id=config.project)
+            ]
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "dropping span that failed ingest processing (trace_id=%s span_id=%s)",
+                sp.trace_id,
+                sp.span_id,
+            )
+            continue
+        observations.extend(span_obs)
+        scores.extend(span_scores)
     # Re-check after the (awaited) body read: concurrent uploads may have
     # filled the buffer meanwhile. No await between here and put().
     if buffer.near_full():
@@ -307,7 +323,10 @@ async def _handle_logs(
     scores: list[Score] = []
     for span_id, ev in pairs:
         synthetic = _synthetic_span_for_event(span_id, ev, config.project)
-        scores.extend(redactor.redact_score(s) for s in normalize_scores(synthetic))
+        scores.extend(
+            redactor.redact_score(s)
+            for s in normalize_scores(synthetic, default_project_id=config.project)
+        )
     if buffer.near_full():
         return _too_busy()
     buffer.put([], scores)
