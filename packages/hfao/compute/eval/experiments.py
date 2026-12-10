@@ -95,6 +95,8 @@ def run_experiment(
     to the variant's output. Tests inject a deterministic stub; production
     wires this to an HTTP runtime or in-process model invocation.
     """
+    if bootstrap_iterations < 1:
+        raise ValueError("bootstrap_iterations must be >= 1")
     experiment = control.get_experiment(
         project_id=project_id, experiment_id=experiment_id
     )
@@ -295,6 +297,8 @@ def compute_verdicts(
     rng_seed: int = 0,
 ) -> list[Verdict]:
     """One :class:`Verdict` per evaluator (Q-10a.2 → Option A)."""
+    if bootstrap_iterations < 1:
+        raise ValueError("bootstrap_iterations must be >= 1")
     rng = random.Random(rng_seed)
     out: list[Verdict] = []
     for ev_name in evaluator_ids:
@@ -431,20 +435,84 @@ def _wilcoxon_signed_rank(a: list[float], b: list[float]) -> float | None:
 
 
 def _paired_t(a: list[float], b: list[float]) -> float | None:
+    """Two-sided paired t-test p-value (exact Student-t, df = n - 1).
+
+    Uses the sample standard deviation (n - 1 denominator) and the Student-t
+    tail via the regularized incomplete beta function, stdlib only — small n
+    is the default condition for LLM evals, where a normal approximation is
+    badly anti-conservative.
+    """
     diffs = [x - y for x, y in zip(a, b, strict=True)]
     n = len(diffs)
     if n < 2:
         return None
     mean = statistics.fmean(diffs)
-    sd = statistics.pstdev(diffs)
+    sd = statistics.stdev(diffs)
     if sd == 0:
         return 0.0 if mean != 0 else 1.0
     t = mean / (sd / math.sqrt(n))
-    # Two-sided p via the normal approximation (n is usually small but this
-    # avoids a scipy dependency; users wanting exact t can post-process the
-    # raw samples).
-    p = 2 * (1 - _phi(abs(t)))
+    df = float(n - 1)
+    # Two-sided tail: P(|T| >= |t|) = I_x(df/2, 1/2) with x = df / (df + t^2).
+    p = _betainc(df / 2.0, 0.5, df / (df + t * t))
     return max(0.0, min(1.0, p))
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) for a, b > 0."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln_front = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log1p(-x)
+    )
+    front = math.exp(ln_front)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the incomplete beta (modified Lentz)."""
+    tiny = 1e-300
+    eps = 1e-15
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, 400):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
 
 
 def _sign_test(a: list[float], b: list[float]) -> float | None:
@@ -453,9 +521,11 @@ def _sign_test(a: list[float], b: list[float]) -> float | None:
     if n < 2:
         return None
     positives = sum(1 for d in diffs if d > 0)
-    # Two-sided binomial p.
-    p_one = sum(_binom(n, k) for k in range(positives, n + 1)) / (2**n)
-    return min(1.0, 2 * p_one)
+    # Two-sided exact binomial p at 0.5 — symmetric in a / b, so the result
+    # does not depend on which variant is listed first.
+    k = min(positives, n - positives)
+    p_tail = sum(_binom(n, i) for i in range(0, k + 1)) / (2**n)
+    return min(1.0, 2 * p_tail)
 
 
 def _binom(n: int, k: int) -> int:
