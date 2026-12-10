@@ -585,6 +585,19 @@ def test_clickhouse_purge_binds_params_and_returns_counts() -> None:
         assert params["b"] == "2026-04-01 12:00:00.000"  # UTC instant
 
 
+def test_clickhouse_purge_cutoff_is_parsed_as_utc() -> None:
+    """The bound cutoff is a UTC wall-clock string; ClickHouse parses a bare
+    ``toDateTime64(s, 3)`` in the server/session zone, which shifts the
+    cutoff by the zone offset on a non-UTC server. The parse must pin UTC
+    to match the DateTime64(3, 'UTC') columns (§4.3, §6.4)."""
+    client = _StubClient()
+    _stub_ch(client).purge_old("p1", before=datetime(2026, 4, 1, tzinfo=timezone.utc))
+    assert len(client.calls) == 6
+    for sql, _params in client.calls:
+        assert "toDateTime64(%(b)s, 3, 'UTC')" in sql
+        assert "toDateTime64(%(b)s, 3)" not in sql
+
+
 def test_clickhouse_purge_propagates_errors_to_retention(tmp_path: Path) -> None:
     from hfao.compute.retention import run_once
     from hfao.storage.control_plane import ControlPlane

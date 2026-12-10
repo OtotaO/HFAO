@@ -334,7 +334,7 @@ class ClickHouseBackend:
                 ("scores", "timestamp"),
                 ("causal_edges", "computed_at"),
             ):
-                where = f"project_id = %(p)s AND {column} < toDateTime64(%(b)s, 3)"
+                where = f"project_id = %(p)s AND {column} < toDateTime64(%(b)s, 3, 'UTC')"
                 pre = self._client.query(
                     f"SELECT count() FROM {table} WHERE {where}", parameters=params
                 )
