@@ -1,6 +1,7 @@
 """Regression tests for confirmed eval-engine defects (SPEC §8.2, §16 Q-10a).
 
-Each test here failed against the pre-fix code and pins the corrected
+Most tests here failed against the pre-fix code and pin the corrected
+behaviour; a few are guards that the fix did not regress neighbouring
 behaviour. They extend, not replace, the §14 acceptance minimum in
 ``test_ac_8_eval.py`` / ``test_ac_4_experiments.py``.
 """
@@ -11,21 +12,29 @@ import json
 import math
 import random
 import statistics
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
 from hfao.compute.causal.judge import DeterministicJudge
-from hfao.compute.eval import EvalContext
+from hfao.compute.eval import EvalContext, apply_bias, compute_bias, run_offline
 from hfao.compute.eval.builtin import (
     DeterministicRubricJudge,
+    ExactMatch,
     LLMJudgeEvaluator,
+    RegexMatch,
 )
 from hfao.compute.eval.experiments import (
     _paired_t,  # pyright: ignore[reportPrivateUsage]  # unit-testing the stats helper
     _sign_test,  # pyright: ignore[reportPrivateUsage]  # unit-testing the stats helper
     compute_verdicts,
 )
+from hfao.compute.eval.runner import maybe_json
 from hfao.schema.experiments import Variant
+from hfao.schema.scores import Score
+from hfao.storage.control_plane import ControlPlane
+from hfao.storage.duckdb_backend import DuckDBBackend
 
 # --------------------------------------------------------------------------- #
 # llm_judge: the rubric, input, output and expected output reach the judge
@@ -230,3 +239,96 @@ def test_compute_verdicts_rejects_zero_bootstrap_iterations() -> None:
             paired_samples={"m": {"a": [1.0, 0.0]}},
             bootstrap_iterations=0,
         )
+
+
+# --------------------------------------------------------------------------- #
+# exact_match: JSON-looking strings compare canonically on both sides
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "value"),
+    [
+        ('{"a":1}', '{"a":1}', 1.0),
+        ("[1,2]", "[1,2]", 1.0),
+        ('"yes"', '"yes"', 1.0),
+        ('{"b":2,"a":1}', '{"a":1,"b":2}', 1.0),
+        ('{"a":2}', '{"a":1}', 0.0),
+        ("{not json", "{not json", 1.0),
+    ],
+)
+def test_exact_match_canonicalises_json_on_both_sides(
+    output: str, expected: str, value: float
+) -> None:
+    ctx = EvalContext(input="x", output=output, expected_output=maybe_json(expected))
+    assert ExactMatch()(ctx).value == value
+
+
+def test_exact_match_json_end_to_end(tmp_path: Path) -> None:
+    backend = DuckDBBackend(str(tmp_path / "hfao.duckdb"))
+    backend.init_schema()
+    control = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+    control.init_schema()
+    try:
+        ws = control.create_workspace(slug="w", name="W")
+        proj = control.create_project(workspace_id=ws["id"], slug="p", name="P")
+        ds = control.create_dataset(project_id=proj["id"], name="json")
+        control.add_dataset_item(
+            project_id=proj["id"], dataset_id=ds["id"], input="q",
+            expected_output='{"a":1}',
+        )
+        result = run_offline(
+            backend=backend, control=control, project_id=proj["id"],
+            dataset_id=ds["id"], evaluators=["exact_match"],
+            runtime=lambda _ctx: '{"a":1}',
+        )
+        assert result.eval_run.summary["exact_match"] == 1.0
+    finally:
+        control.close()
+        backend.close()
+
+
+def test_regex_match_still_sees_raw_output_text() -> None:
+    ctx = EvalContext(input="x", output='{"a":1}')
+    assert RegexMatch(pattern=r'"a":1')(ctx).value == 1.0
+
+
+# --------------------------------------------------------------------------- #
+# calibration: rmse is a root-mean-square error, not a standard deviation
+# --------------------------------------------------------------------------- #
+
+
+def _cal_score(source: str, value: float, trace_id: str) -> Score:
+    return Score(
+        project_id="p1", trace_id=trace_id, name="quality", value=value,
+        source=source,  # pyright: ignore[reportArgumentType]  # Literal from test param
+        judge_model="judge-1" if source == "LLM_JUDGE" else None,
+        timestamp=datetime(2026, 5, 31, tzinfo=timezone.utc),
+    )
+
+
+def test_calibration_rmse_is_root_mean_square() -> None:
+    judge = [_cal_score("LLM_JUDGE", 0.9, "t1"), _cal_score("LLM_JUDGE", 0.9, "t2")]
+    human = [_cal_score("ANNOTATION", 0.5, "t1"), _cal_score("ANNOTATION", 0.5, "t2")]
+    report = compute_bias(judge, human)[("quality", "judge-1")]
+    assert report.bias == pytest.approx(0.4)
+    assert report.rmse == pytest.approx(0.4)
+    judge2 = [_cal_score("LLM_JUDGE", 0.7, "t1"), _cal_score("LLM_JUDGE", 0.6, "t2")]
+    report2 = compute_bias(judge2, human)[("quality", "judge-1")]
+    assert report2.rmse == pytest.approx(math.sqrt((0.04 + 0.01) / 2))
+
+
+def test_calibration_apply_bias_clamp_loses_raw() -> None:
+    shifted = apply_bias(_cal_score("LLM_JUDGE", 0.2, "t1"), 0.4)
+    assert shifted.value == 0.0
+    assert shifted.calibration_bias == 0.4
+
+
+def test_eval_context_is_a_struct() -> None:
+    """SPEC §8.2 declares ``class EvalContext(Struct)``."""
+    import msgspec
+
+    ctx = EvalContext(input="x", output="y")
+    assert isinstance(ctx, msgspec.Struct)
+    assert ctx.expected_output is None
+    assert ctx.metadata == {}

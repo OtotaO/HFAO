@@ -2,7 +2,8 @@
 
 Eight evaluators land here:
 
-  * ``exact_match``       — strict equality, normalised.
+  * ``exact_match``       — strict equality, normalised (JSON-looking
+    strings are canonicalised on both sides).
   * ``regex_match``       — regex ``pattern`` (configured per call) matches.
   * ``json_schema_match`` — JSON Schema validation via ``jsonschema`` or a
     lightweight fallback when that optional dep is absent.
@@ -130,8 +131,11 @@ class ExactMatch(Evaluator):
     version: str = "v1"
 
     def __call__(self, ctx: EvalContext) -> Score:
-        out = _norm(ctx.output)
-        exp = _norm(ctx.expected_output)
+        # Canonicalise both sides the same way: the runner JSON-parses
+        # ``expected_output`` (maybe_json) but the runtime's output arrives
+        # raw, so '{"a":1}' must compare equal to the parsed {"a": 1}.
+        out = canonical_text(ctx.output)
+        exp = canonical_text(ctx.expected_output)
         ok = bool(exp) and out == exp
         return Score(
             project_id="",
