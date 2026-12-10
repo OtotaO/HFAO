@@ -29,31 +29,34 @@ storage backend.
 
 | Route | Body | Response |
 | :-- | :-- | :-- |
-| `POST /v1/traces` | OTLP `ExportTraceServiceRequest` | `{"accepted": <observations>}` |
-| `POST /v1/logs` | OTLP `ExportLogsServiceRequest` | `{"accepted": <scores>}` |
+| `POST /v1/traces` | OTLP `ExportTraceServiceRequest` | OTLP `ExportTraceServiceResponse` |
+| `POST /v1/logs` | OTLP `ExportLogsServiceRequest` | OTLP `ExportLogsServiceResponse` |
 | `GET /health` | — | `{"status": "ok"}` |
+
+The export responses use the request's encoding: protobuf for a protobuf
+request, JSON for a JSON request. A fully accepted JSON request gets `{}`
+back. When spans (or `gen_ai.evaluation.result` log records) fail processing,
+the others are still stored and the response sets
+`partialSuccess.rejectedSpans` (`rejectedLogRecords` for logs) and
+`errorMessage`.
 
 Content types:
 
 - `application/x-protobuf` (also `application/protobuf`, or no content type) —
   binary protobuf. This is what the OpenTelemetry SDK exporters send and the
   path that is tested end to end.
-- `application/json` — parsed with protobuf's JSON mapping. See the caveat
-  below.
+- `application/json` — OTLP/JSON. Hex `traceId`, `spanId` and
+  `parentSpanId` are decoded as the OTLP/JSON encoding specifies, so the
+  stored ids are the ids your exporter logged; unknown fields are ignored.
 - Anything else → HTTP 400.
 
-Other responses: 413 when the body exceeds `HFAO_INGEST_MAX_BODY_BYTES`
-(4 MiB by default), 400 for a body that does not parse, and 429 with
-`Retry-After: 1` under [backpressure](#buffering-batching-and-backpressure).
+`Content-Encoding: gzip` is accepted and inflated; any other encoding gets
+HTTP 415.
 
-!!! warning "OTLP/JSON trace and span ids"
-    The OTLP/JSON encoding writes `traceId` and `spanId` as hex strings.
-    HFAO parses JSON with `google.protobuf.json_format.Parse`, which reads
-    those fields as base64. A request with
-    `"traceId": "5b8efff798038103d269b633813fc60c"` was accepted and stored
-    with trace id `e5bf1e7df7fbf7cd37f35d37776ebd6fadf7f35ddf73ad1c`. Spans of
-    one trace still group together, but the stored ids are not the ids your
-    exporter logged. Use the protobuf exporter (`http/protobuf`).
+Other responses: 413 when the body (after gzip inflation) exceeds
+`HFAO_INGEST_MAX_BODY_BYTES` (4 MiB by default), 400 for a body that does not
+parse, and 429 with `Retry-After: 1` under
+[backpressure](#buffering-batching-and-backpressure).
 
 There is **no authentication** on these routes. The SDK sends
 `Authorization: Bearer <HFAO_API_KEY>` when a key is configured, but the ingest
@@ -231,13 +234,19 @@ Not mapped: `input.mime_type` / `output.mime_type` are ignored, tool calls
 inside *input* messages are not reconstructed, and a `RERANKER` span is not
 distinguished from a `RETRIEVER` once stored.
 
+## Prompt fields
+
+`hfao.prompt.name`, `hfao.prompt.version` and `hfao.prompt.label` (written by
+`hfao.prompt()`) are read from the span's attributes, falling back to the
+resource attributes, into `prompt_name`, `prompt_version` and `prompt_label`.
+A version that is not an integer is stored as `None`.
+
 ## Fields the normalizer never sets
 
-`cost`, `tool_definitions`, `level`, and `prompt_name` / `prompt_version` /
-`prompt_label` are left at their defaults by all three branches. In particular
-HFAO does **not** derive cost from token counts, and the `hfao.prompt.*`
-attributes written by `hfao.prompt()` are not read. Observations written
-directly through a storage backend can carry these fields.
+`cost`, `tool_definitions` and `level` are left at their defaults by all three
+branches. In particular HFAO does **not** derive cost from token counts.
+Observations written directly through a storage backend can carry these
+fields.
 
 ## Scores from evaluation events
 
@@ -247,11 +256,11 @@ a `Score` on that span:
 | Event attribute | Score field |
 | :-- | :-- |
 | `gen_ai.evaluation.name` | `name` (default `"evaluation"`) |
-| `gen_ai.evaluation.score` | `value` if numeric, else `string_value` |
+| `gen_ai.evaluation.score.value` → `gen_ai.evaluation.score` | `value` if numeric, else `string_value` |
+| `gen_ai.evaluation.score.label` | `string_value` |
 | `gen_ai.evaluation.explanation` | `comment` |
-| `gen_ai.response.model` → `gen_ai.request.model` | `judge_model` |
-
-`source` is always recorded as `LLM_JUDGE` on this path.
+| `hfao.score.source` | `source` when it is `ANNOTATION`, `LLM_JUDGE`, `HEURISTIC` or `EXTERNAL`; otherwise `LLM_JUDGE` |
+| `hfao.score.judge_model` → `gen_ai.response.model` → `gen_ai.request.model` | `judge_model` |
 
 ## MCP and A2A context
 

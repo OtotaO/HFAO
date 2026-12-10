@@ -1,25 +1,26 @@
 # Known limitations
 
-Places where the tree, as it stood when this site was built, differs from
-SPEC.md or from what other documents in the repository say. Each item states
-how it was observed. Items marked *(read)* come from reading the code; all
-others were reproduced by running something.
+Places where the tree, as it stood when this page was last checked, differs
+from SPEC.md or from what other documents in the repository say. Each item
+states how it was observed. Items marked *(read)* come from reading the code;
+all others were reproduced by running something.
 
 This page describes; it does not decide. Where the code and the specification
-disagree, which of them should change is a question for SPEC §16.
+disagree, which of them should change is a question for SPEC §16. Items that
+wait on a pending §16 question name it; the
+[last section](#pending-spec-16-questions) lists all of them.
 
 ## Running the services
 
 ### Ingest server is a separate process
 
-`python -m hfao.ingest.server` serves OTLP/HTTP on `:4318` (`GET /health`
-returned 200 and a posted span was stored). `hfao up` does not start it, nor
-does any other CLI command; run it as its own process. Whether `hfao up`
-should host ingest in-process is SPEC §16 Q-25 (pending).
+`python -m hfao.ingest.server` serves OTLP/HTTP on `:4318`. `hfao up` does not
+start it, nor does any other CLI command; run it as its own process. Whether
+`hfao up` should host ingest in-process is SPEC §16 Q-25 (pending).
 
-It runs one Granian worker, not `cpu_count()` as SPEC §7.1 says: with the
-in-memory buffer and one DuckDB file, more workers would conflict (§16 Q-24,
-pending). *(read)*
+It runs one Granian worker (Granian's default; `cpu_count()` is not passed),
+not `cpu_count()` as SPEC §7.1 says: with the in-memory buffer and one DuckDB
+file, more workers would conflict (§16 Q-24, pending). *(read)*
 
 ### Nothing starts the MCP server
 
@@ -30,21 +31,23 @@ server yourself: [MCP server](mcp.md#starting-it).
 
 ### Container entrypoints
 
-- `docker/cockpit.Dockerfile` runs the `hfao up` console script.
-  `python -m hfao.cli …` still does nothing: `hfao/cli.py` has no
-  `if __name__ == "__main__"` block, so `python -m hfao.cli --version`
-  printed nothing and exited 0.
-- `docker/worker.Dockerfile` runs `hfao worker`, which does not exist
-  ([CLI reference](reference/cli.md)); the container exits with
-  "No such command". Where workers run is SPEC §16 Q-28 (pending).
+`docker/worker.Dockerfile` runs `hfao worker`, which does not exist
+([CLI reference](reference/cli.md)); the container exits with
+"No such command". Where workers run is SPEC §16 Q-28 (pending). *(read)*
 
 The images were not built or run here (no Docker daemon). CI builds them;
 see `.github/workflows/test.yml`.
 
 ### `hfao up` needs the repository root on the import path
 
-`uv run hfao up` from the repository root fails with
-`ModuleNotFoundError: No module named 'apps'`. `PYTHONPATH=. uv run hfao up`
+`uv run hfao up` from the repository root exits 1 with
+
+```text
+hfao up: the cockpit package (apps.cockpit) is not importable from this
+environment. Run `hfao up` from a source checkout of the HFAO repository root.
+```
+
+even though it was run from the repository root. `PYTHONPATH=. uv run hfao up`
 works.
 
 ### Background workers are never started
@@ -53,14 +56,14 @@ Covered by SPEC §16 Q-28 (pending).
 
 `CostRollupWorker`, `MonitorWorker`, `AnomalyWorker` and `RetentionWorker`
 exist as classes, and no shipped entrypoint instantiates them. *(read)*
-Consequences, each reproduced: on DuckDB the cost rollup stays empty until
+Consequences: on DuckDB the cost rollup stays empty until
 `cost.refresh(backend)` is called; monitors and anomaly detection run only
 when you call their engines; retention runs only via `hfao retention run`.
 
 ### The causal pipeline is never triggered
 
-Nothing calls `attribute_failure` when a failing trace arrives. *(read)* Causal
-edges exist only for traces you ran it on.
+Nothing calls `attribute_failure` when a failing trace arrives (SPEC §16 Q-28,
+pending). *(read)* Causal edges exist only for traces you ran it on.
 
 ## Storage and deployment
 
@@ -69,14 +72,14 @@ edges exist only for traces you ran it on.
 `ControlPlane("postgresql://…")` raises `NotImplementedError`. The ClickHouse
 Compose overlay and the Helm chart's example values both configure a
 PostgreSQL DSN (SPEC §6.1 specifies Postgres for those shapes), so neither
-shape starts as shipped. SPEC §16 Q-26 (pending).
+shape starts as shipped. SPEC §16 Q-26 (pending). *(read)*
 
 ### The DuckDB Compose shape: the cockpit does not see ingested traces
 
 `docker-compose.yml` sets `HFAO_DUCKDB_PATH=/data/hfao.duckdb` (the Appendix A
 default) for both the cockpit and ingest containers, but the cockpit swaps
 that exact value for `./hfao.duckdb` (`apps/cockpit/cockpit.py`,
-`_open_backend`). In the container that is `/app/hfao.duckdb`, on the
+`_resolved_duckdb_path`). In the container that is `/app/hfao.duckdb`, on the
 container's own filesystem rather than the shared volume. Ingest writes to
 `/data/hfao.duckdb`; the cockpit shows an empty store, and anything written
 through it is lost when the container is recreated. There is no lock error to
@@ -87,11 +90,12 @@ file, ingest holds its connection for as long as it runs, and the cockpit's
 per-call connect then fails on the lock. Which process owns the file is
 SPEC §16 Q-25 (pending). *(read)*
 
-### Default control-plane path is inconsistent
+### `hfao eval run` ignores the CLI's DuckDB fallback
 
-With `HFAO_CONTROL_PLANE_DSN` unset, `hfao migrate` initialises
-`./hfao-control.db` while the cockpit and other commands open
-`./data/control.db`. See
+With `HFAO_DUCKDB_PATH` unset, the other `hfao` commands and the cockpit use
+`./hfao.duckdb`, but `hfao eval run` goes through the eval runner, which opens
+the Appendix A default `/data/hfao.duckdb`. *(read)* Set `HFAO_DUCKDB_PATH`
+explicitly. See
 [Configuration](reference/configuration.md#path-defaults-and-fallbacks).
 
 ### Body store is local filesystem only
@@ -101,26 +105,24 @@ a URI root is not rejected.
 There is no S3, MinIO or HF Bucket store, and no per-project body encryption
 (SPEC §6.6, §13.5).
 
-### Most CLI commands ignore `HFAO_BACKEND=clickhouse`
+### ClickHouse keys and the cost view
 
-`query`, `seed`, `ingest send`, `parquet export` and `retention run` always
-open DuckDB. *(read)*
+The ClickHouse `scores` sorting key and `cost_daily_mv` behave differently
+from DuckDB for duplicate scores and re-versioned events. SPEC §16 Q-27
+(pending). *(read)*
 
 ### Warm tier is manual
 
 No automatic Parquet sync or DuckLake catalog; `storage/parquet_sync.py` and
 `storage/ducklake_warm.py` are empty files. This is the decision recorded in
 SPEC §16 Q-13, listed here so nobody looks for the worker.
-`HFAO_HF_BUCKET` is not read by anything.
+`HFAO_HF_BUCKET` is not read by anything. `hfao retention set --warm-days` is
+stored but not enforced.
 
-`hfao parquet export`:
-
-- `--hf-bucket NAME` uploads the shards to a Hugging Face **dataset
-  repository** named `NAME` (`HfApi.upload_file(..., repo_type="dataset")`),
-  not to an HF Bucket, and prints `hf://NAME/hfao/v1/events/`. *(read)*
-- `--from 2026-12-01` without `--to` fails with
-  `TypeError: can't compare offset-naive and offset-aware datetimes`; pass
-  both bounds.
+`hfao parquet export --hf-bucket NAME` uploads the shards to a Hugging Face
+**dataset repository** named `NAME` (`HfApi.upload_file(...,
+repo_type="dataset")`), not to an HF Bucket, and prints
+`hf://NAME/hfao/v1/events/`. *(read)*
 
 ### Unverified deployment shapes
 
@@ -138,21 +140,6 @@ client-supplied project id. *(read)* SPEC §16 Q-22 (pending).
 ### OTLP/gRPC is not implemented
 
 `ingest/otlp_grpc.py` is an empty file (SPEC §5.1 lists `:4317`).
-
-### SDK score and prompt do not round-trip
-
-Two SDK helpers emit attributes that the server-side normalizer does not
-fully read: *(read)*
-
-- `hfao.score(...)`: the value (`gen_ai.evaluation.score.value`) is read, but
-  the source the SDK writes under `hfao.score.source` is not; every
-  OTLP-ingested score is recorded as `source="LLM_JUDGE"`.
-- `hfao.prompt(...)` sets `hfao.prompt.*` span attributes; the normalizer
-  does not map them to the observation's `prompt_name`, `prompt_version` and
-  `prompt_label`.
-
-Scores written through the storage backend, the eval engine or the MCP tool
-`score_observation` are stored correctly.
 
 ### Cost is never derived
 
@@ -173,18 +160,14 @@ See [Cost](cost.md).
 
 ## Analysis
 
-### Judge selection does not fall back
+### Judge selection when no provider is usable
 
-`select_judge` returns the configured provider's judge even when its SDK is
-not installed; the import error appears on first use and the pipeline then
-reports `skipped_judge=True`. See
-[Causal attribution](causal/index.md#judges). SPEC §16 Q-29 (pending).
-
-### Monitors use keyword templates with the shipped judges
-
-`LLMSQLGenerator` only calls a judge that implements `complete(system, user)`;
-none of the shipped judges does, so NL descriptions are compiled with the
-keyword templates (labelled `llm_fallback:keyword_template`). *(read)*
+`select_judge` walks the configured provider, Anthropic, OpenAI and Hugging
+Face, taking the first rung whose SDK and credential are present. When none
+is usable it returns the configured provider's judge anyway; it fails on first
+use and the pipeline reports `skipped_judge=True`. The HF rung has no default
+model. SPEC §16 Q-29 (pending). See
+[Causal attribution](causal/index.md#judges).
 
 ### Stored causal edges can overwrite each other
 
@@ -194,21 +177,10 @@ edges were returned by the pipeline and five were read back. See
 [Causal attribution](causal/index.md#reading-edges). SPEC §16 Q-30 (pending);
 re-run semantics are Q-31 (pending).
 
-### Failure trigger checks status only
-
-`should_attribute` looks for `status == "error"`; a low `success` score does
-not trigger attribution (SPEC §8.1 lists both). *(read)*
-
 ### Eval runs are not stored
 
 `EvalRun` is returned to the caller and not persisted; only its scores are.
 *(read)* There is no online-eval worker. *(read)*
-
-### Wilcoxon p-values use a normal approximation
-
-`wilcoxon_signed_rank` (the default paired test) uses a normal approximation
-without continuity or tie correction; `paired_t` and `sign_test` are exact.
-See [Experiments](experiments.md#the-statistics). *(read)*
 
 ## Surfaces
 
@@ -221,29 +193,30 @@ host restriction (Q-32, pending). *(read)*
 
 ### The cockpit has no authentication
 
-SPEC §16 Q-39 (pending). No login of any kind, and with the default `--mcp-server` its handlers —
-including five that write — are published as unauthenticated Gradio MCP
-tools, along with handlers that have no `cockpit.*` name (37 tools were
-listed). See [Cockpit](cockpit.md).
+SPEC §16 Q-39 (pending). No login of any kind, and with the default
+`--mcp-server` its handlers — 25 tools, seven of them `cockpit_write_*` — are
+published as unauthenticated Gradio MCP tools. See [Cockpit](cockpit.md).
 
 ### Cockpit features in SPEC §10.2 that are absent
 
-Launching evals, annotation review, alert history, prompt diff, cost chart,
-settings forms, API-key management, "Add to dataset" and "Re-run causal
-attribution" buttons, and the subscriptions section from SPEC §16 Q-19(g).
-*(read)* The Causal edges table does not show `evidence` or mark `LLM_JUDGE`
-rows as hypotheses. *(read)*
+Annotation review mode, prompt diff, settings forms (retention, redaction,
+judge model), API-key management and the "Re-run causal attribution" button.
+Evals launched from the cockpit use the echo runtime only (Q-32). *(read)* The
+Causal edges table does not show `evidence` or mark `LLM_JUDGE` rows as
+hypotheses. *(read)*
 
 ### SSO is not wired
 
 `hfao.auth.oidc` and `hfao.auth.hf_oauth` are helper libraries that no
-surface calls. *(read)* There is no users or membership model. *(read)*
+surface calls. *(read)* There is no users or membership model (Q-35).
+*(read)*
 
 ### Audit coverage is partial
 
 API-key issue and revoke, the MCP write tools (`score_observation`,
 `create_subscription`, `run_eval`) and the cockpit's write functions are
-audited. Other writes are not. *(read)*
+audited. Writes made directly through the Python API or the CLI are not.
+*(read)*
 
 ### Webhooks can reach private addresses
 
@@ -260,9 +233,44 @@ none of them is in that list. `instrumentations/autogen_extra.py` does not
 exist, and `adk_extra.py` and `strands_extra.py` are empty files. *(read)*
 Replay drivers are not registered by `hfao.init()`. *(read)*
 
+SPEC §12.3's `HfApiModel` no longer exists in current smolagents; the
+smolagents example pins an older release (§16 Q-38, pending).
+
 No framework integration was run for these docs.
+
+## Performance gates
+
+The SPEC §14.3 gates are implemented in `tests/perf` (`make perf`) with the
+workload choices recorded as the proposed default of §16 Q-37 (pending). They
+are not part of `uv run pytest tests/acceptance` or CI.
 
 ## Not published
 
 `hfao` is not on PyPI; install from source
 ([Getting started](getting-started.md#install-from-source)).
+
+## Pending SPEC §16 questions
+
+Each of these was filed with a proposed default; none is implemented beyond
+what the code already does, and each waits on a ruling in
+[SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md).
+
+| Question | Topic | Section above |
+| :-- | :-- | :-- |
+| Q-22 | Ingest authentication | [No authentication on ingest](#no-authentication-on-ingest) |
+| Q-23 | `/v1/logs` message events | [Other gaps](#other-gaps) |
+| Q-24 | Backpressure metric, ingest worker count | [Ingest server](#ingest-server-is-a-separate-process), [Other gaps](#other-gaps) |
+| Q-25 | Compose shape and DuckDB ownership | [DuckDB Compose shape](#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces) |
+| Q-26 | Postgres control plane | [Control plane is SQLite only](#control-plane-is-sqlite-only) |
+| Q-27 | ClickHouse dedup keys and cost view | [ClickHouse keys](#clickhouse-keys-and-the-cost-view) |
+| Q-28 | Where background workers run | [Background workers](#background-workers-are-never-started), [Container entrypoints](#container-entrypoints) |
+| Q-29 | Judge fallback with no usable provider | [Judge selection](#judge-selection-when-no-provider-is-usable) |
+| Q-30, Q-31 | Causal edge key, re-run semantics | [Stored causal edges](#stored-causal-edges-can-overwrite-each-other) |
+| Q-32 | MCP `run_eval` and `runtime_url` | [MCP server accepts API keys only](#mcp-server-accepts-api-keys-only) |
+| Q-33, Q-34 | Webhook destinations, email channels | [Webhooks](#webhooks-can-reach-private-addresses) |
+| Q-35 | MCP SSO modes, membership model | [MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired) |
+| Q-36 | Semantic search | [MCP server accepts API keys only](#mcp-server-accepts-api-keys-only) |
+| Q-37 | §14.3 perf gate definitions | [Performance gates](#performance-gates) |
+| Q-38 | Example drift | [Framework coverage](#framework-coverage) |
+| Q-39 | Cockpit authentication | [The cockpit has no authentication](#the-cockpit-has-no-authentication) |
+| Q-40 | MCP `_meta` propagation | [Other gaps](#other-gaps) |

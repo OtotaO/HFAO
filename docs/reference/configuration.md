@@ -19,14 +19,14 @@ is read into `HFAOConfig` and nothing acts on it.
 | `HFAO_API_KEY` | unset | SDK sends it as `Authorization: Bearer …` | yes — but the ingest endpoint does not check it ([Auth](../auth.md#where-each-check-is-enforced)) |
 | `HFAO_PROJECT` | `default` | SDK resource attribute; ingest default project; CLI and cockpit default project | yes |
 | `HFAO_ENVIRONMENT` | `production` | SDK resource attribute | yes |
-| `HFAO_BACKEND` | `duckdb` | ingest app, cockpit, eval runner, `hfao migrate` | partly — other CLI commands always use DuckDB ([Storage](../storage.md#hot-tier-clickhouse)). Any value other than `duckdb` or `clickhouse` raises `ValueError`. |
+| `HFAO_BACKEND` | `duckdb` | ingest app, cockpit, eval runner, every `hfao` CLI command that opens storage | yes — `hfao parquet export` is DuckDB-only and exits with an error under `clickhouse` ([Storage](../storage.md#hot-tier-clickhouse)). Any value other than `duckdb` or `clickhouse` raises `ValueError`. |
 | `HFAO_DUCKDB_PATH` | `/data/hfao.duckdb` | every DuckDB open | yes — with a fallback, see [below](#path-defaults-and-fallbacks) |
 | `HFAO_CLICKHOUSE_DSN` | unset | ClickHouse backend | yes (not run) |
-| `HFAO_CONTROL_PLANE_DSN` | `sqlite:///data/control.db` | control plane | **mismatch in effect** — see [below](#path-defaults-and-fallbacks). Only `sqlite:` DSNs are accepted. |
+| `HFAO_CONTROL_PLANE_DSN` | `sqlite:///data/control.db` | control plane | **mismatch in effect** — three slashes make it relative to the working directory, see [below](#path-defaults-and-fallbacks). Only `sqlite:` DSNs are accepted. |
 | `HFAO_REDIS_URL` | unset (in-memory buffer) | ingest buffer | yes (Redis path not run) |
 | `HFAO_BODIES_PATH` | `/data/bodies` | body offload store; `hfao retention run` | **mismatch** — Appendix A also lists `s3://hfao-bodies`; only a local directory is implemented |
 | `HFAO_HF_BUCKET` | unset | **parsed only** | **mismatch** — nothing reads it; `hfao parquet export` takes `--hf-bucket` instead |
-| `HFAO_MCP_READ_ONLY` | `false` | MCP server write tools | yes — true for `1`, `true`, `yes`, `on` (case-insensitive). `run_eval` is not gated ([MCP](../mcp.md#read-only-mode)). |
+| `HFAO_MCP_READ_ONLY` | `false` | MCP server write tools | yes — true for `1`, `true`, `yes`, `on` (case-insensitive). `score_observation`, `create_subscription` and `run_eval` are refused when it is true ([MCP](../mcp.md#read-only-mode)). |
 | `HFAO_JUDGE_PROVIDER` | `anthropic` | `select_judge` | yes — one of `anthropic`, `openai`, `hf`; anything else raises `ValueError` |
 | `HFAO_JUDGE_MODEL` | `claude-haiku-4-5` | `select_judge` | yes — passed unchanged to whichever provider is selected |
 | `HFAO_OIDC_ISSUER_URL` | unset | **parsed only** | **mismatch** — no code builds an OIDC flow from it ([Auth](../auth.md#single-sign-on)) |
@@ -61,8 +61,18 @@ differently when a default is left unchanged:
 
 | Setting left at its default | `hfao` CLI | Cockpit | Ingest app, your own scripts |
 | :-- | :-- | :-- | :-- |
-| `HFAO_DUCKDB_PATH=/data/hfao.duckdb` | uses `./hfao.duckdb` | uses `./hfao.duckdb` | uses `/data/hfao.duckdb` |
-| `HFAO_CONTROL_PLANE_DSN=sqlite:///data/control.db` | `hfao migrate` uses `./hfao-control.db`; other commands use the DSN as given | uses the DSN as given | uses the DSN as given |
+| `HFAO_DUCKDB_PATH=/data/hfao.duckdb` | uses `./hfao.duckdb`, except `hfao eval run`, which goes through the eval runner and uses `/data/hfao.duckdb` *(read)* | uses `./hfao.duckdb` | uses `/data/hfao.duckdb` |
+| `HFAO_CONTROL_PLANE_DSN=sqlite:///data/control.db` | uses the DSN as given (all commands, including `hfao migrate`) | uses the DSN as given | uses the DSN as given |
+
+In an empty directory with both variables unset, `hfao migrate` printed
+
+```text
+✓ hot-tier schema initialised — backend=duckdb
+path=<cwd>/hfao.duckdb
+✓ control plane schema initialised — dsn=sqlite:///data/control.db
+```
+
+and created `./hfao.duckdb` and `./data/control.db`.
 
 "The DSN as given" is itself surprising: `sqlite:///data/control.db` has three
 slashes, which means a path **relative to the working directory**
@@ -70,8 +80,9 @@ slashes, which means a path **relative to the working directory**
 location as `/data/control.db`, and the Compose file uses the four-slash form
 `sqlite:////data/control.db`.
 
-The upshot is that with defaults, `hfao migrate` initialises one control-plane
-file and the cockpit opens another. Avoid the whole question by setting the
+The upshot is that with defaults the CLI and the cockpit share
+`./data/control.db` relative to the working directory, while the container
+images use `/data/control.db`. Avoid the whole question by setting the
 three paths explicitly, as
 [Getting started](../getting-started.md#choose-where-data-lives) does:
 

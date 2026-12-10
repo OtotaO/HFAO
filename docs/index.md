@@ -19,7 +19,8 @@ source checkout.
 !!! warning "Status: source checkout only, with known gaps"
     HFAO is not published to PyPI and no version has been tagged or released.
     Several pieces the design calls for are not wired up yet, including the
-    packaged OTLP server entry point and the container images' entry points.
+    background workers, the MCP server's startup and the worker image's
+    entry point.
     [Known limitations](known-limitations.md) lists each gap with the command
     that shows it. Read that page before planning a deployment.
 

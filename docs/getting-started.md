@@ -163,18 +163,21 @@ $ uv run hfao query 2
 ╰───────────────────┴──────────────┴───────┴─────────┴────────┴─────────┴────────┴───────────────╯
 ```
 
-What that trace stored, read back through `DuckDBBackend.get_trace` in an
-earlier run of the same script:
+What that trace stored, read back with `DuckDBBackend.get_trace` and
+`get_scores` after stopping the server (columns: name, type, session, user,
+prompt name, version, label, output):
 
-- Three observations: `hfao.session` (`SPAN`), `answer` (`AGENT`) and
-  `__main__.lookup` (`TOOL`), all with `session_id="sess-1"` and
-  `user_id="alice"`.
-- The e-mail address in the tool output was stored as `[REDACTED:email]`.
-- One score row named `helpfulness` with the comment — but with `source` set
-  to `LLM_JUDGE`, and none of the three observations had `prompt_name` set.
-  (In that run `value` was empty too; the normalizer now reads the value the
-  SDK writes, but not the source or the prompt attributes.) See
-  [Known limitations](known-limitations.md#sdk-score-and-prompt-do-not-round-trip).
+```text
+hfao.session SPAN sess-1 alice None None None
+answer AGENT sess-1 alice weather-answer 3 production "weather in Paris? -> Paris: 21C, contact [REDACTED:email]"
+__main__.lookup TOOL sess-1 alice None None None "Paris: 21C, contact [REDACTED:email]"
+score helpfulness 0.9 EXTERNAL looks right
+```
+
+- `hfao.prompt(...)` set `prompt_name`, `prompt_version` and `prompt_label`
+  on the observation it ran in.
+- `hfao.score(...)` arrived with its value, comment and `source="EXTERNAL"`.
+- The e-mail address in the outputs was stored as `[REDACTED:email]`.
 
 ## Open the cockpit
 
@@ -191,8 +194,9 @@ $ PYTHONPATH=. uv run hfao up --host 127.0.0.1
 
 (Output abridged.)
 
-Without `PYTHONPATH=.` the command fails with
-`ModuleNotFoundError: No module named 'apps'`. In the run above the page
+Without `PYTHONPATH=.` the command exits 1 with "hfao up: the cockpit package
+(apps.cockpit) is not importable from this environment", even from the
+repository root. In the run above the page
 answered HTTP 200 five seconds after launch.
 
 `hfao up` starts **only the cockpit**. It does not start the OTLP endpoint on

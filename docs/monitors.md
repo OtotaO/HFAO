@@ -24,9 +24,12 @@ breached (SPEC §8.4). For patterns you did *not* configure, see
 
 ## From description to SQL
 
-`create_monitor` turns the description into SQL with a generator. The default,
-`KeywordTemplateGenerator`, needs no model: it looks for keywords in the
-description and fills in the window.
+`create_monitor` turns the description into SQL with a generator. Without an
+explicit `generator=` it calls `default_sql_generator()`: an
+`LLMSQLGenerator` when a judge is usable (its SDK is installed and its
+credential is set; see [Causal attribution → Judges](causal/index.md#judges)),
+otherwise `KeywordTemplateGenerator`. The keyword generator needs no model: it
+looks for keywords in the description and fills in the window.
 
 | Description contains | Template | Value |
 | :-- | :-- | :-- |
@@ -46,16 +49,21 @@ The queries carry no project filter of their own. They run through
 ([Storage](storage.md#read-only-sql)). The templates are written in DuckDB's
 dialect and were only run on DuckDB.
 
-`LLMSQLGenerator` is the model-backed alternative that SPEC §8.4 describes. As
-written it calls the judge with an empty trace and does not pass it the
-description, so with the stock judges it falls back to the keyword templates.
-Use the keyword generator, or pass your own object with a
-`generate(description=…, window=…)` method.
+`LLMSQLGenerator` is the model-backed generator that SPEC §8.4 describes. It
+sends the description and window to the judge's `complete(system, user)`
+method (the Anthropic, OpenAI and HF judges all have one) and keeps the reply
+only if it is a single `SELECT`. On any failure, or with a judge that has no
+`complete` method, it falls back to the keyword templates and labels the
+result `llm_fallback:keyword_template`. To pin the behaviour, pass
+`generator=KeywordTemplateGenerator()` or your own object with a
+`generate(description=…, window=…)` method. The cockpit's "Preview SQL" button
+always uses the keyword generator.
 
 ## Example
 
 This continues the script from the [Cost](cost.md#example) page, which
-created `backend` with ten observations, three of them errors.
+created `backend` with ten observations, three of them errors. It was run with
+no judge credentials set, so `create_monitor` used the keyword templates.
 
 ```python
 control = ControlPlane("sqlite:///:memory:")
@@ -101,9 +109,12 @@ https://hooks.example.com/hfao 0.3
 
 `MonitorEngine.evaluate(monitor)`:
 
-1. runs the frozen SQL and reads the `value` column of the first row (no rows
-   counts as 0);
-2. compares it with the threshold;
+1. runs the frozen SQL and reads the `value` column of the first row (or the
+   first column if there is no `value` alias). If the query returns no rows,
+   or the value is NULL, non-numeric or non-finite, the result is *no data*:
+   the monitor is marked evaluated, `actual_value` is `None`, and no webhook or
+   alert is sent. No data is never treated as 0;
+2. compares the value with the threshold;
 3. on a breach, POSTs a JSON payload to every channel, then records an alert
    in the control plane with the channels that accepted it and any delivery
    errors;
@@ -121,22 +132,29 @@ is recorded on the alert; it is not retried.
 Channels are URLs. SPEC §8.4 mentions e-mail as a channel; there is no e-mail
 sender: every entry in `channels` is treated as a URL to POST to.
 
-There is no de-duplication or cool-down: every evaluation that finds the
-threshold breached sends the webhooks and records another alert.
+`evaluate()` itself has no de-duplication: every call that finds a breach
+sends the webhooks and records an alert. The worker limits this by running
+each monitor at most once per its `window` (see [Scheduling](#scheduling)), so
+a monitor that stays breached alerts about once per window.
 
 ## Scheduling
 
-`MonitorWorker(engine, project_id=…, interval_s=60)` evaluates every enabled
-monitor of one project on a fixed interval (60 seconds by default, regardless
-of each monitor's `window`). **No shipped entrypoint starts it** — the cockpit
-does not, and there is no `hfao` subcommand for it. Until one exists, run the
-worker in a process of your own, or call
-`MonitorEngine.evaluate_all_enabled(project_id=…)` from a scheduler.
+`MonitorWorker(engine, project_id=…, interval_s=60)` wakes every `interval_s`
+seconds and calls `MonitorEngine.evaluate_due(project_id=…)`. That evaluates
+only the enabled monitors whose `window` has elapsed since their
+`last_evaluated_at`, plus any never evaluated, so a 24h monitor runs about
+once a day, not every minute. `evaluate_all_enabled(project_id=…)` evaluates
+every enabled monitor at once, ignoring the window.
+
+**No shipped entrypoint starts the worker** — the cockpit does not, and there
+is no `hfao` subcommand for it (SPEC §16 Q-28, pending). Until one exists, run
+the worker in a process of your own, or call `evaluate_due` from a
+scheduler.
 
 ## Managing monitors
 
-- **Cockpit** — the Monitors tab lists monitors, previews the SQL a
-  description would generate, and creates monitors.
+- **Cockpit** — the Monitors tab lists monitors and their alert history,
+  previews the SQL a description would generate, and creates monitors.
 - **Python** — `create_monitor(...)` as above; `control.list_monitors(...)`,
   `control.list_alerts(...)`.
 - **MCP** — there are no monitor tools in the

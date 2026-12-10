@@ -42,7 +42,7 @@ Every observability primitive HFAO stores — traces, observations, scores, caus
 
 ### 3. Closed eval-trace loop
 
-Traces → dataset items → evaluator inputs → scores → monitor triggers → traces, in **one system with one schema**. A failed production trace can become a golden-set item from Python (`ControlPlane.add_dataset_item`); the cockpit has no "Add to dataset" button yet. The next eval run scores against it. A regression flips a monitor. The monitor's alert links back to the trace it's protecting against.
+Traces → dataset items → evaluator inputs → scores → monitor triggers → traces, in **one system with one schema**. A failed production trace can become a golden-set item from Python (`ControlPlane.add_dataset_item`) or from the cockpit's Trace detail "Add to dataset" control (`cockpit.write.add_dataset_item_from_trace`). The next eval run scores against it. A regression flips a monitor. The monitor's alert links back to the trace it's protecting against.
 
 ---
 
@@ -56,9 +56,9 @@ Traces → dataset items → evaluator inputs → scores → monitor triggers �
 | **Eval engine** ([§8.2](SPEC.md)) | 8 built-in evaluators (`exact_match`, `regex_match`, `json_schema_match`, `levenshtein_ratio`, `llm_judge`, `latency_p95`, `cost_per_call`, `tool_use_correct`) + CI gates + judge calibration | `hfao.compute.eval` |
 | **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot (the 60s refresh worker is not started by any entrypoint yet, §16 Q-28) | `hfao.compute.cost` |
 | **NL→SQL monitors** ([§8.4](SPEC.md)) | "Alert when error rate > 5% over 1h" → frozen SQL → threshold breach → webhook | `hfao.compute.monitor` |
-| **Cockpit** ([§10](SPEC.md)) | Single-file Gradio UI: Home, Traces, Trace detail, Live tail, Datasets, Prompts, Evals, Annotations, Monitors, Costs, Settings, Ask HFAO | `apps/cockpit/cockpit.py` |
+| **Cockpit** ([§10](SPEC.md)) | Single-file Gradio UI: Home, Traces, Trace detail, Live tail, Datasets, Prompts, Evals, Annotations, Monitors, Costs, Insights, Settings, Ask HFAO | `apps/cockpit/cockpit.py` |
 | **MCP server** ([§9](SPEC.md)) | FastMCP Streamable HTTP at `:4319/mcp` — read tools plus role-gated write tools; started separately ([docs/mcp.md](docs/mcp.md)) | `hfao.mcp_server` |
-| **Retention** ([§6.4](SPEC.md)) | Per-project hot-tier + body purge on a configurable cadence | `hfao.compute.retention` |
+| **Retention** ([§6.4](SPEC.md)) | Per-project hot-tier + body purge, run with `hfao retention run` (the worker is not started by any entrypoint yet, §16 Q-28) | `hfao.compute.retention` |
 
 ### Deployment shapes
 
@@ -130,7 +130,7 @@ hfao parquet export ./warm --from 2026-05-01 --to 2026-05-31 \
     --hf-bucket f8n-ai/hfao-warm
 ```
 
-Shards are written locally as plain hive-partitioned Parquet under `hfao/v1/events/project_id=…/year=…/month=…/day=…/hour=…/part-0.parquet`. With `--hf-bucket NAME` they are uploaded to a Hugging Face **dataset repository** named `NAME` (not yet an HF Bucket), readable with e.g. `read_parquet('…/**/*.parquet', hive_partitioning = true)`. There is no DuckLake catalog until the v1.1 auto-sync (SPEC §16 Q-13). Pass both `--from` and `--to` ([known limitation](docs/known-limitations.md#warm-tier-is-manual)).
+Shards are written locally as plain hive-partitioned Parquet under `<OUT>/project_id=…/year=…/month=…/day=…/hour=…/part-0.parquet` (only closed hours fully inside [from, to) are written). With `--hf-bucket NAME` the same relative paths are uploaded under `hfao/v1/events/` in a Hugging Face **dataset repository** named `NAME` (not yet an HF Bucket), readable with e.g. `read_parquet('…/**/*.parquet', hive_partitioning = true)`. There is no DuckLake catalog until the v1.1 auto-sync (SPEC §16 Q-13). `--to` defaults to now and `--from` to 7 days before `--to`; the export is DuckDB-only ([known limitations](docs/known-limitations.md#warm-tier-is-manual)).
 
 ### Retention
 
@@ -156,7 +156,7 @@ Tier 2 frameworks land via a [shared harness](tests/acceptance/test_ac_12_tier2_
 ## Architecture
 
 ```
-agent code              ─OTLP/HTTP→  Granian server (:4318)  ─→  normalize  ─→  Redis Streams
+agent code              ─OTLP/HTTP→  Granian server (:4318)  ─→  normalize  ─→  buffer (in-memory, or Redis Streams)
                                                                                     │
                                                                                     ▼
 DuckDB (single-binary) / ClickHouse (Docker / K8s)      ←──── batched writer

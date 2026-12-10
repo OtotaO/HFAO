@@ -110,9 +110,10 @@ The same query is available as:
 - the cockpit's **Costs** tab (a group-by selector and a window box);
 - SQL over `cost_daily` through `hfao query` or `execute_readonly_sql`.
 
-`prompt_name` is only populated on observations written with it set;
-[the SDK's `hfao.prompt()` does not currently reach the stored
-row](known-limitations.md#sdk-score-and-prompt-do-not-round-trip).
+`prompt_name` is only populated on observations that carry it: set by
+`hfao.prompt()` in the SDK (the normalizer reads the `hfao.prompt.*`
+attributes, see [Ingest](ingest.md#prompt-fields)) or written directly with
+it set.
 
 ## Cost in evals and monitors
 

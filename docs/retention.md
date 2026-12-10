@@ -42,11 +42,10 @@ All three were run against a DuckDB file holding fresh data; `run` reported
 zero rows pruned, as expected for rows younger than the cutoff. Full option
 listings are in the [CLI reference](reference/cli.md#hfao-retention).
 
-Two things to know about `hfao retention run`:
-
-- it always opens the DuckDB hot tier, even when `HFAO_BACKEND=clickhouse`;
-- its `--project` option is accepted but ignored — every enabled policy is
-  processed.
+`hfao retention run` opens the hot tier selected by `HFAO_BACKEND`. With
+`--project X` it applies only project X's stored policy, and exits 1 with
+"no stored retention policy for project 'X'; nothing was purged" when X has
+none; without `--project` every enabled policy is processed.
 
 ### Scheduling
 

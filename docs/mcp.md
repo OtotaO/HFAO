@@ -151,8 +151,12 @@ Notes on specific tools:
   each with `confidence`, `method`, `replay_supported` and `evidence`, plus the
   disclaimer shown above. They read stored edges; they do not run the
   pipeline.
-- `list_traces` takes a `where` SQL fragment. It is applied inside the
-  project-scoped, read-only query path.
+- `list_traces` takes a `where` SQL fragment. It must stay inside a small
+  allow-listed grammar (`hfao.mcp_server.where`): string and numeric
+  literals, `events_current` columns other than `project_id`, comparison and
+  boolean operators, `lower` / `upper` / `coalesce`, and balanced
+  parentheses — no subqueries or other functions. It is then applied inside
+  the project-scoped, read-only query path.
 - `get_cost_by` reads the daily rollup, which on DuckDB is empty until
   something [refreshes it](cost.md#the-daily-rollup).
 - There is no free-form SQL tool. From a shell, `hfao query` runs read-only
@@ -173,7 +177,7 @@ server:
 | Check | Behaviour |
 | :-- | :-- |
 | Missing or invalid key | The MCP `initialize` handshake still succeeds (HTTP 200). Every **tool call** fails with `authentication required: present a valid hfao_pat_ API key`. |
-| Project in another workspace, or unknown | Tool call fails (`unknown project: nope` for an unknown id). Keys are scoped to one workspace. |
+| Project in another workspace, or unknown | Tool call fails with `project nope is not in workspace <slug>`. Unknown and foreign projects get the same message on purpose, so a key cannot tell which project ids exist (`authorize_project`). *(read)* |
 | Role of the key | Checked against the [role matrix](auth.md#roles-and-permissions): `score_observation` needs `score:write`, `run_eval` needs `eval:run`, `create_subscription` needs `monitor:write`, and read tools need `trace:read`. *(read)* |
 | Revoked key | `api_keys.verify` returns nothing for a revoked key (checked at the library level, not through the server). |
 
