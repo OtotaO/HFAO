@@ -56,11 +56,16 @@ One file (`HFAO_DUCKDB_PATH`) or `":memory:"`. Tables `events`, `scores`,
 highest `event_version` per observation
 ([Data model](concepts/data-model.md#versioning-and-dedup)).
 
-DuckDB allows one writing process per file. The ingest app and the cockpit
-each open the file themselves, so on a single machine run them one at a time
-or accept that the second process may fail to take the lock. (The base Compose
-file mounts one DuckDB file into both the `cockpit` and `ingest` containers;
-that arrangement was not run here.)
+DuckDB allows one writing process per file. The ingest app holds its
+connection for as long as it runs, and the cockpit and CLI open the file per
+call, so with one shared path the cockpit fails to take the lock while ingest
+is up; on a single machine run them one at a time. When `HFAO_DUCKDB_PATH` is
+left at its default `/data/hfao.duckdb` the cockpit swaps it for
+`./hfao.duckdb` and ingest does not, so the two read different files. That is
+what happens in the base Compose file: ingest writes the volume's
+`/data/hfao.duckdb` and the cockpit reads `/app/hfao.duckdb` in its own
+container (see [Known limitations](known-limitations.md); SPEC §16 Q-25,
+pending).
 
 ## Hot tier: ClickHouse
 
@@ -137,9 +142,10 @@ Both commands are quoted from the Compose files' own headers. They were not
 executed. From reading the images' entrypoints against checks that *were* run,
 expect these problems:
 
-- In the base file, the cockpit and ingest containers open the same DuckDB
-  file, and DuckDB admits one writing process
-  ([details](known-limitations.md#the-duckdb-compose-shape-shares-one-database-file)).
+- In the base file, the cockpit does not read the DuckDB file ingest writes:
+  it swaps the default `/data/hfao.duckdb` for `/app/hfao.duckdb` in its own
+  container and shows an empty store
+  ([details](known-limitations.md#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces)).
 - Port 4319 is published, but no shipped entrypoint starts the MCP server
   ([details](known-limitations.md#nothing-starts-the-mcp-server)).
 - The overlay sets `HFAO_CONTROL_PLANE_DSN=postgresql://…`, which

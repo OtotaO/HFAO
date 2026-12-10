@@ -5,9 +5,8 @@
 #   * cockpit  — Gradio UI on :7860 (`hfao up`). Port 4319 is published for
 #                the §9.1 MCP server, but the cockpit entrypoint does not
 #                start it yet; see docs/mcp.md ("Starting it").
-#   * ingest   — Granian OTLP/HTTP server on :4318. The single-binary shape
-#                shares the same DuckDB file via a named volume so both
-#                processes see writes.
+#   * ingest   — Granian OTLP/HTTP server on :4318, writing DuckDB at
+#                /data/hfao.duckdb on the named volume.
 #
 # The Docker-Compose shape uses an in-memory buffer (HFAO_REDIS_URL unset)
 # rather than Redis Streams. Step up to ``docker-compose.clickhouse.yml`` to
@@ -23,9 +22,14 @@
 #         -H 'content-type: application/json' --data @your-otlp-batch.json
 #     open http://localhost:7860            # cockpit
 #
-# Known gaps (docs/known-limitations.md): both containers open the same
-# DuckDB file and the second opener fails on DuckDB's file lock (SPEC §16
-# Q-25, pending); nothing listens on :4319 until the MCP server is started.
+# Known gaps (docs/known-limitations.md): the cockpit does not read the
+# ingest container's traces. Its backend swaps the default
+# HFAO_DUCKDB_PATH=/data/hfao.duckdb for ./hfao.duckdb, i.e. /app/hfao.duckdb
+# on the cockpit container's own filesystem, so it shows an empty store that
+# is lost when the container is recreated. Pointing both containers at one
+# file instead would fail on DuckDB's single-process lock. Which process owns
+# the file is SPEC §16 Q-25 (pending). Nothing listens on :4319 until the MCP
+# server is started.
 
 services:
   cockpit:

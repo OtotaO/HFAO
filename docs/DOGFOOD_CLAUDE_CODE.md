@@ -16,8 +16,9 @@ stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-g
     docs). Checks that were run against the tree bear on these steps:
 
     - **`docker compose up` does not give a working stack** (not run here):
-      the cockpit and ingest containers share one DuckDB file
-      ([Known limitations](known-limitations.md#the-duckdb-compose-shape-shares-one-database-file)).
+      the cockpit reads `/app/hfao.duckdb` in its own container, not the
+      file ingest writes on the volume
+      ([Known limitations](known-limitations.md#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces)).
       Use the "Without Docker" path; `python -m hfao.ingest.server` serves
       OTLP on `:4318` as its own process.
     - **Nothing listens on `:4319`** after `hfao up`, which is also what the

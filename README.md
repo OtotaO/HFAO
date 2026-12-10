@@ -71,7 +71,7 @@ One codebase. Three shapes per [SPEC §6.1](SPEC.md):
 | **Docker Compose, ClickHouse** — `docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up` | ClickHouse | Postgres (not implemented yet, §16 Q-26) | manual Parquet export |
 | **Kubernetes** (Helm chart; no published images yet) | ClickHouse Cloud | managed Postgres (not implemented yet, §16 Q-26) | manual Parquet export |
 
-The DuckLake catalog and automatic warm-tier sync arrive in v1.1 (§16 Q-13). Neither Compose shape has been run end to end; the DuckDB shape has a known file-lock conflict between its two containers (§16 Q-25). See [docs/known-limitations.md](docs/known-limitations.md).
+The DuckLake catalog and automatic warm-tier sync arrive in v1.1 (§16 Q-13). Neither Compose shape has been run end to end. In the DuckDB shape the cockpit does not read the ingest container's database: it swaps the default `/data/hfao.duckdb` for `/app/hfao.duckdb` inside its own container, so it shows an empty, non-persistent store (§16 Q-25). See [docs/known-limitations.md](docs/known-limitations.md).
 
 ---
 
@@ -81,11 +81,18 @@ The DuckLake catalog and automatic warm-tier sync arrive in v1.1 (§16 Q-13). Ne
 
 ```bash
 git clone https://github.com/OtotaO/HFAO.git && cd HFAO && uv sync
-PYTHONPATH=. uv run hfao up                 # cockpit at :7860 (Gradio; includes Gradio's MCP export)
-uv run python -m hfao.ingest.server         # OTLP/HTTP at :4318, a separate process
+export HFAO_HOME="$PWD/.hfao" && mkdir -p "$HFAO_HOME"
+export HFAO_PROJECT=my-agent                         # the cockpit's project; match hfao.init below
+export HFAO_DUCKDB_PATH="$HFAO_HOME/hfao.duckdb"      # the /data defaults need root
+export HFAO_CONTROL_PLANE_DSN="sqlite:///$HFAO_HOME/control.db"
+export HFAO_BODIES_PATH="$HFAO_HOME/bodies"
+uv run hfao migrate
+uv run python -m hfao.ingest.server &       # OTLP/HTTP at :4318, a separate process
 ```
 
-`hfao up` starts only the cockpit. OTLP ingest is its own process, and the HFAO MCP server (`:4319/mcp`) is started from Python as shown in [docs/mcp.md](docs/mcp.md). Whether one command should boot all three is pending (SPEC §16 Q-25, Q-28). With the DuckDB backend only one process can hold the database file, so run CLI commands against it only while the ingest server is stopped.
+`hfao up` starts only the cockpit. OTLP ingest is its own process, and the HFAO MCP server (`:4319/mcp`) is started from Python as shown in [docs/mcp.md](docs/mcp.md). Whether one command should boot all three is pending (SPEC §16 Q-25, Q-28).
+
+Set the paths explicitly: with the Appendix A default (`/data/hfao.duckdb`) ingest fails to open the file on a normal machine, and the cockpit silently swaps that default for `./hfao.duckdb`, so the two would not read the same data.
 
 Then in your agent code:
 
@@ -99,7 +106,14 @@ hfao.init(project="my-agent")
 # already installed for your framework.
 ```
 
-Traces typically appear in the cockpit within a couple of seconds (SPEC §7.2 sets a 2s max batch age). End-to-end latency has not been benchmarked. Once started, the MCP server lets MCP clients query the same data.
+With the DuckDB backend only one process can hold the database file, and the ingest server holds it for as long as it runs. The cockpit and CLI commands open it per call and fail on the lock while ingest is up, so stop ingest before you look at the traces:
+
+```bash
+kill %1                                     # stop ingest; it holds the DuckDB lock
+PYTHONPATH=. uv run hfao up --host 127.0.0.1   # cockpit at :7860 (Gradio; includes Gradio's MCP export)
+```
+
+End-to-end latency has not been benchmarked (SPEC §7.2 sets a 2s max batch age for the SDK exporter). [docs/getting-started.md](docs/getting-started.md) walks through the same steps with expected output.
 
 ### CI integration
 

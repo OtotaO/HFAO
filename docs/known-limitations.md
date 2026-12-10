@@ -71,11 +71,21 @@ Compose overlay and the Helm chart's example values both configure a
 PostgreSQL DSN (SPEC §6.1 specifies Postgres for those shapes), so neither
 shape starts as shipped. SPEC §16 Q-26 (pending).
 
-### The DuckDB Compose shape shares one database file
+### The DuckDB Compose shape: the cockpit does not see ingested traces
 
-`docker-compose.yml` runs the cockpit and ingest containers on the same
-DuckDB file; DuckDB allows one writer process, so the second opener fails on
-the file lock. SPEC §16 Q-25 (pending). *(read)*
+`docker-compose.yml` sets `HFAO_DUCKDB_PATH=/data/hfao.duckdb` (the Appendix A
+default) for both the cockpit and ingest containers, but the cockpit swaps
+that exact value for `./hfao.duckdb` (`apps/cockpit/cockpit.py`,
+`_open_backend`). In the container that is `/app/hfao.duckdb`, on the
+container's own filesystem rather than the shared volume. Ingest writes to
+`/data/hfao.duckdb`; the cockpit shows an empty store, and anything written
+through it is lost when the container is recreated. There is no lock error to
+point at the problem.
+
+Pointing both at one file does not fix it: DuckDB allows one process per
+file, ingest holds its connection for as long as it runs, and the cockpit's
+per-call connect then fails on the lock. Which process owns the file is
+SPEC §16 Q-25 (pending). *(read)*
 
 ### Default control-plane path is inconsistent
 

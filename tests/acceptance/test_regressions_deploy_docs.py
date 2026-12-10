@@ -425,3 +425,110 @@ def test_changelog_references_no_missing_runbook() -> None:
     text = CHANGELOG.read_text()
     if re.search(r"see the release runbook", text):
         assert list(REPO.rglob("*runbook*")), "CHANGELOG cites a runbook that does not exist"
+
+
+# --------------------------------------------------------------------------- #
+# README quickstart and the DuckDB Compose shape describe what really happens
+# --------------------------------------------------------------------------- #
+
+
+def _readme_section(heading: str) -> str:
+    text = README.read_text()
+    start = text.index(f"\n## {heading}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start : end if end != -1 else len(text)]
+
+
+def test_readme_quickstart_does_not_run_ingest_and_cockpit_on_one_duckdb_at_once() -> None:
+    """The Quickstart ran `hfao up` and `python -m hfao.ingest.server` side by
+    side with no HFAO_DUCKDB_PATH: ingest opened /data/hfao.duckdb (absent on a
+    dev machine), the cockpit fell back to ./hfao.duckdb, and with one shared
+    path the cockpit's per-call connect hits the lock ingest holds. SPEC §6.1,
+    Appendix A; ownership is SPEC §16 Q-25 (pending)."""
+    section = _readme_section("Quickstart")
+    quick = section.split("\n### ", 1)[0]
+    lines = [
+        line.split("#", 1)[0].strip()
+        for block in _code_blocks(quick)
+        for line in block.splitlines()
+    ]
+    lines = [ln for ln in lines if ln]
+    ingest_at = [i for i, ln in enumerate(lines) if "hfao.ingest.server" in ln]
+    up_at = [i for i, ln in enumerate(lines) if re.search(r"\bhfao up\b", ln)]
+    if ingest_at:
+        export_at = [
+            i for i, ln in enumerate(lines) if re.match(r"(export\s+)?HFAO_DUCKDB_PATH=", ln)
+        ]
+        assert export_at and export_at[0] < ingest_at[0], (
+            "README Quickstart starts ingest on the /data default DuckDB path"
+        )
+    if ingest_at and up_at:
+        assert up_at[0] > ingest_at[0], "README Quickstart opens the cockpit while ingest runs"
+        stops = [i for i, ln in enumerate(lines) if re.match(r"kill\b", ln)]
+        assert any(ingest_at[0] < s < up_at[0] for s in stops), (
+            "README Quickstart does not stop ingest before opening the cockpit"
+        )
+    assert "appear in the cockpit within a couple of seconds" not in quick
+
+
+def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> str:
+    """Path the cockpit really opens under the base compose file's env."""
+    import apps.cockpit.cockpit as cockpit
+
+    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text())
+    env = compose["services"]["cockpit"]["environment"]
+    import msgspec
+
+    monkeypatch.setattr(
+        cockpit,
+        "CONFIG",
+        msgspec.structs.replace(
+            cockpit.CONFIG,
+            backend=env["HFAO_BACKEND"],
+            duckdb_path=env["HFAO_DUCKDB_PATH"],
+        ),
+    )
+    monkeypatch.chdir(cwd)
+    opened: list[str] = []
+
+    class _Spy:
+        def __init__(self, path: str) -> None:
+            opened.append(path)
+
+        def init_schema(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(cockpit, "DuckDBBackend", _Spy)
+    with cockpit._open_backend():  # pyright: ignore[reportPrivateUsage]
+        pass
+    return opened[0]
+
+
+def test_duckdb_compose_docs_describe_the_cockpit_path_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """docker-compose.yml, README and docs said both containers open one DuckDB
+    file and the second fails on its lock. The cockpit swaps the Appendix A
+    default /data/hfao.duckdb for ./hfao.duckdb (WORKDIR /app), so it reads an
+    empty file off the volume instead. SPEC §6.1, Appendix A, §16 Q-25."""
+    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text())
+    ingest_path = compose["services"]["ingest"]["environment"]["HFAO_DUCKDB_PATH"]
+    cockpit_path = _compose_cockpit_duckdb_path(monkeypatch, tmp_path)
+    if cockpit_path == ingest_path:
+        pytest.skip("the cockpit opens the ingest file; a lock conflict is the real failure")
+    docs = {
+        "docker-compose.yml": (REPO / "docker-compose.yml").read_text(),
+        "README.md": README.read_text(),
+        "docs/known-limitations.md": (REPO / "docs/known-limitations.md").read_text(),
+        "docs/storage.md": (REPO / "docs/storage.md").read_text(),
+    }
+    for name, text in docs.items():
+        flat = " ".join(re.sub(r"^#\s?", "", text, flags=re.M).split())
+        assert "second opener fails" not in flat, name
+        assert "file-lock conflict between its two containers" not in flat, name
+        assert "mounts one DuckDB file into both" not in flat, name
+    for name in ("docker-compose.yml", "docs/known-limitations.md"):
+        assert "/app/hfao.duckdb" in docs[name], f"{name}: cockpit path fallback undocumented"
