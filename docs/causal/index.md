@@ -1,0 +1,248 @@
+# Causal attribution
+
+When a multi-agent trace fails, HFAO can propose *which step* most plausibly
+caused the failure (SPEC §8.1). The output is a list of
+[`CausalEdge`](../concepts/data-model.md#causaledge) rows.
+
+!!! warning "Hypotheses, not verdicts"
+    An edge is a ranked guess with its evidence attached. An edge whose
+    `method` is `LLM_JUDGE` is a **hypothesis**: one model's reading of a trace
+    summary. It is never a confirmed cause. Only `COUNTERFACTUAL_REPLAY` edges
+    come from an experiment — re-running the agent and seeing the failure go
+    away — and those exist only where a replay driver has been registered.
+    Every edge carries `confidence`, `method`, `replay_supported` and
+    `evidence` so you can weigh it yourself.
+
+!!! note "What was run"
+    The example below was executed offline with `DeterministicJudge`. The
+    Anthropic, OpenAI and Hugging Face judges were **not** run (no API keys and
+    no SDKs in the environment these docs were built in), and neither was any
+    real replay driver (they need the framework packages and model access).
+
+## Running the pipeline
+
+`attribute_failure` is a library call. In the current tree nothing invokes it
+automatically — not the ingest server, the cockpit or the MCP server — so
+causal edges exist only for traces you have run it on. The MCP tool
+`get_causal_attribution` and the cockpit's trace view *read* stored edges.
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from hfao.compute.causal import DeterministicJudge, attribute_failure
+from hfao.config import HFAOConfig
+from hfao.schema.events import Observation, ToolCall
+from hfao.storage.duckdb_backend import DuckDBBackend
+
+t0 = datetime.now(timezone.utc)
+retrieved = "Filing FY2023: revenue was 4.1B USD, up 6% year over year."
+
+
+def obs(i: int, **kw: object) -> Observation:
+    return Observation(
+        project_id="demo",
+        trace_id="trace-1",
+        observation_id=f"o{i}",
+        start_time=t0 + timedelta(seconds=i),
+        end_time=t0 + timedelta(seconds=i + 1),
+        ingested_at=t0,
+        **kw,
+    )
+
+
+backend = DuckDBBackend(":memory:")
+backend.init_schema()
+backend.write_events(
+    [
+        obs(0, name="run", type="AGENT", metadata={"framework": "crewai"}),
+        obs(1, name="search", type="RETRIEVAL", parent_observation_id="o0", output=retrieved),
+        obs(2, name="draft", type="GENERATION", parent_observation_id="o0",
+            input=f"Write a brief from: {retrieved}", output="FY2024 revenue was 4.1B USD."),
+        obs(3, name="fact_check", type="TOOL", parent_observation_id="o0", status="error",
+            status_message="claimed fiscal year does not match the source",
+            tool_calls=[ToolCall(id="c1", name="fact_check", arguments="{}")]),
+    ]
+)
+
+result = attribute_failure(
+    backend,
+    project_id="demo",
+    trace_id="trace-1",
+    config=HFAOConfig(),
+    judge=DeterministicJudge(),
+)
+print(f"static={result.static_edge_count} judge={result.judge_edge_count} "
+      f"replay_flipped={result.stage2_flipped} skipped_judge={result.skipped_judge}")
+for e in sorted(result.edges, key=lambda e: e.confidence, reverse=True):
+    print(f"{e.confidence:.2f} {e.method:<10} {e.edge_type:<19} "
+          f"{e.source_observation_id}->{e.target_observation_id} "
+          f"replay_supported={e.replay_supported} | {e.evidence}")
+```
+
+```text
+static=5 judge=1 replay_flipped=0 skipped_judge=False
+0.80 STATIC     DATAFLOW            o1->o2 replay_supported=False | RETRIEVAL output appears in the next GENERATION's input — likely RAG conditioning
+0.70 STATIC     PROMPT_CONDITIONING o1->o2 replay_supported=False | GENERATION input contains a sibling observation's output verbatim
+0.60 LLM_JUDGE  DECISIVE_ERROR      o3->o3 replay_supported=False | claimed fiscal year does not match the source
+0.30 STATIC     DATAFLOW            o0->o1 replay_supported=False | parent/child span relation from OTLP span graph
+0.30 STATIC     DATAFLOW            o0->o2 replay_supported=False | parent/child span relation from OTLP span graph
+0.30 STATIC     DATAFLOW            o0->o3 replay_supported=False | parent/child span relation from OTLP span graph
+```
+
+Read that output carefully. The judge edge points at the step that *reported*
+the error (`o3`), which here is the fact-checker doing its job; the static
+edges are what show the draft was conditioned on the retrieved text. Neither
+says "the draft step hallucinated the year". That is the level of evidence the
+pipeline gives you: structure and a ranked guess.
+
+`attribute_failure` arguments:
+
+| Argument | Meaning |
+| :-- | :-- |
+| `judge` | A judge object. When omitted, `select_judge(config)` builds one from `HFAO_JUDGE_PROVIDER` / `HFAO_JUDGE_MODEL`. |
+| `persist` | `True` (default) writes the edges to the backend. |
+| `force` | Run even when the trace has no failure signal. |
+
+Without `force`, the pipeline runs when some observation has
+`status == "error"` or a stored score named `success` is below 0.5
+(SPEC §8.1).
+
+## Stage 1 — static dataflow
+
+`stage1_static` is deterministic and needs no model. It emits:
+
+| Rule | `edge_type` | Confidence |
+| :-- | :-- | :-- |
+| Parent → child span | `DATAFLOW` | 0.30 |
+| `handoff_target_agent_id` is set | `HANDOFF` | 0.95 |
+| Handoff inferred from shared A2A task metadata | `HANDOFF` | 0.75 |
+| A tool call's arguments contain ≥ 32 characters of an earlier observation's output | `TOOL_DEPENDENCY` | 0.85 |
+| A `GENERATION`'s input contains ≥ 32 characters of an earlier sibling's output | `PROMPT_CONDITIONING` | 0.70 |
+| A `RETRIEVAL`'s output appears in the next `GENERATION`'s input | `DATAFLOW` | 0.80 |
+
+Matching is by exact substring (`MIN_LEN = 32`) and looks back at most 50
+observations (`MAX_LOOKBACK_SPANS`). The optional embedding-similarity match
+that SPEC §8.1 mentions (`MIN_SIM`) is not implemented, so paraphrased content
+is not linked. The confidences are fixed constants chosen per rule, not
+calibrated probabilities.
+
+## Stage 3 — LLM judge
+
+`stage3_judge` picks up to five candidate observations (targets of the
+strongest static edges, then error observations), sends the judge a compact
+JSON summary of the trace — ids, parents, agents, types, names, statuses,
+status messages, models, tool names and durations, **not** the input/output
+bodies — and turns each returned hypothesis into an edge with:
+
+- `method="LLM_JUDGE"`, `edge_type="DECISIVE_ERROR"`;
+- `source_observation_id == target_observation_id` (the blamed step);
+- the judge's one-sentence reason as `evidence`, its confidence clamped to
+  `[0, 1]`, and `judge_model` set.
+
+A hypothesis naming an observation id that is not in the trace is dropped.
+
+### Judges
+
+| Class | Calls | Credentials |
+| :-- | :-- | :-- |
+| `AnthropicJudge` | `anthropic.Anthropic().messages.create` | the Anthropic SDK's own environment variable |
+| `OpenAIJudge` | `openai.OpenAI().chat.completions.create` | the OpenAI SDK's own environment variable |
+| `HFJudge` | `huggingface_hub.InferenceClient().chat_completion` | the Hugging Face token the hub client finds |
+| `DeterministicJudge` | nothing — picks the latest error candidate, confidence 0.6 | none |
+
+`HFAO_API_KEY` is not a model credential. None of `anthropic`, `openai` is a
+dependency of `hfao`; install the one you use.
+
+!!! warning "Check `skipped_judge`"
+    `select_judge` tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
+    Anthropic, OpenAI and Hugging Face, and takes a rung only when its SDK is
+    importable and its credential is present (`ANTHROPIC_API_KEY`,
+    `OPENAI_API_KEY`, or a Hugging Face token). `HFAO_JUDGE_MODEL` is used
+    only for the configured provider; other rungs use their defaults
+    (`claude-haiku-4-5`, `gpt-4o-mini`). The Hugging Face rung is used only
+    when it is the configured provider and `HFAO_JUDGE_MODEL` is set (SPEC
+    §16 Q-29, pending). When no rung is usable, the configured provider's
+    judge is returned anyway and fails on first use. With no SDK installed
+    and no credentials set:
+
+    ```python
+    from hfao.compute.causal import select_judge
+    from hfao.config import HFAOConfig
+
+    judge = select_judge(HFAOConfig())
+    print(type(judge).__name__, judge.model)
+    try:
+        judge.attribute([], [])
+    except Exception as exc:
+        print(type(exc).__name__, exc)
+    ```
+
+    ```text
+    AnthropicJudge claude-haiku-4-5
+    ModuleNotFoundError No module named 'anthropic'
+    ```
+
+    Inside `attribute_failure` any judge exception is swallowed: Stage 1 edges
+    are still written and the result has `skipped_judge=True`. Check that flag.
+
+## Stage 2 — counterfactual replay
+
+Stage 2 runs after Stage 1 and before Stage 3 (SPEC §8.1); its verified edges
+are passed to Stage 3 as hints. For each of the top five hinted
+observations whose framework is replay-capable **and** has a registered
+driver, it asks the driver to re-run the agent from that point with a
+perturbed input. If the failure flips to success it adds an edge with
+`method="COUNTERFACTUAL_REPLAY"`, `edge_type="DECISIVE_ERROR"` and confidence
+0.97. A driver error or a non-flip adds nothing; Stage 3's hypothesis stands.
+
+| Framework key (from `metadata["framework"]`) | Driver module |
+| :-- | :-- |
+| `langgraph` | `hfao.instrumentations.langgraph_extra` |
+| `openai-agents` / `openai_agents` | `hfao.instrumentations.openai_agents_extra` |
+| `claude-agent-sdk` / `claude_agent_sdk` | `hfao.instrumentations.claude_agent_extra` |
+
+Drivers are **not** registered by `hfao.init()`. Each module exposes
+`install_replay_driver(...)`, which you call with whatever the framework needs
+to resume (for LangGraph, a factory that returns your compiled graph). With no
+driver registered — the default — Stage 2 evaluates nothing, as in the example
+above (`replay_flipped=0`).
+
+No real driver was executed for these docs; the acceptance tests exercise
+Stage 2 with `DeterministicReplayDriver`, an in-process stub.
+
+### `replay_supported`
+
+The flag on each edge says whether the observation's framework is in the
+replay-capable list above. It is derived from `metadata["framework"]`
+(or `openinference.framework` / `hfao.framework`), falling back to a span-name
+prefix such as `langgraph.node`. With no framework information the flag is
+`False`. A `True` flag means replay is possible in principle, not that it was
+attempted.
+
+## Reading edges
+
+- Through MCP: [`get_causal_attribution`](../reference/mcp-tools.md) returns
+  the stored edges as `hypotheses` with a fixed disclaimer.
+- In the cockpit: the Trace detail tab has a "Causal edges" table (source,
+  target, edge type, confidence, method, replay supported). That table does
+  not show `evidence` and does not itself label `LLM_JUDGE` rows as
+  hypotheses, so apply the rule above when reading it. The Ask HFAO tab's
+  `trace <id>` answer lists the top five as "Causal hypotheses (not verdicts —
+  weigh by confidence)".
+- In code: `backend.get_causal_edges(project_id, trace_id)`.
+
+Stored edges are keyed by `(project_id, trace_id, source_observation_id,
+target_observation_id, method)` (SPEC §4.2), which has two consequences on
+DuckDB, both checked against the example above:
+
+- running the pipeline again on the same trace replaces the earlier edges
+  rather than duplicating them;
+- two edges of the same method between the same pair of observations cannot
+  both be stored. The example returns six edges, but only five are read back:
+  the 0.80 `DATAFLOW` edge `o1->o2` is overwritten by the 0.70
+  `PROMPT_CONDITIONING` edge `o1->o2`, because both are `STATIC`. The
+  `AttributionResult` returned to the caller still contains all six.
+
+## Using your own judge model
+
+See [Fine-tuning a judge](finetune.md).

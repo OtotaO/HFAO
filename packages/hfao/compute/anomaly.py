@@ -34,7 +34,7 @@ import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from hfao.schema.insights import (
     SEVERITY_RANK,
@@ -313,7 +313,9 @@ class CalibrationDrift:
         series: Sequence[float],
         baseline: Sequence[float] | None = None,
     ) -> list[Detection]:
-        # `series` is the residuals (judge - human); the engine computes them.
+        # `series` is the residuals (judge - human), supplied by a probe
+        # declared ``kind="calibration_residual"``; the engine only runs this
+        # detector on such probes (see ``AnomalyEngine.evaluate``).
         if len(series) < self.current_n + 5:
             return []
         current_slice = list(series[-self.current_n :])
@@ -446,13 +448,16 @@ def _ks_two_sided(sample: Sequence[float], baseline: Sequence[float]) -> tuple[f
     i = j = 0
     d = 0.0
     while i < na and j < nb:
-        if a[i] <= b[j]:
+        # Consume every element equal to the current value from *both*
+        # samples before measuring the ECDF gap. Evaluating mid-run (one
+        # pointer at a time) inflates D on tied / discrete data — e.g. two
+        # all-zero samples would score D=1.0.
+        x = a[i] if a[i] <= b[j] else b[j]
+        while i < na and a[i] == x:
             i += 1
-        else:
+        while j < nb and b[j] == x:
             j += 1
-        f_a = i / na
-        f_b = j / nb
-        d = max(d, abs(f_a - f_b))
+        d = max(d, abs(i / na - j / nb))
     n_eff = na * nb / (na + nb)
     sqrt_n = math.sqrt(n_eff)
     lam = (sqrt_n + 0.12 + 0.11 / sqrt_n) * d
@@ -473,6 +478,16 @@ def _ks_two_sided(sample: Sequence[float], baseline: Sequence[float]) -> tuple[f
 # --------------------------------------------------------------------------- #
 
 
+ProbeKind = Literal["metric", "calibration_residual"]
+
+
+def _detector_applies(detector: Detector, probe: SignalProbe) -> bool:
+    """CalibrationDrift only reads judge-minus-human residual series."""
+    if isinstance(detector, CalibrationDrift):
+        return probe.kind == "calibration_residual"
+    return True
+
+
 @dataclass(frozen=True)
 class SignalProbe:
     """A named SQL probe the engine runs to produce one numeric series.
@@ -481,37 +496,48 @@ class SignalProbe:
     engine fetches every row and concatenates the ``value`` column into the
     series passed to detectors. ``baseline_sql`` is optional — when absent
     the detectors derive a baseline from the head of the series.
+
+    ``kind`` says what the series means. ``"metric"`` (default) is an
+    ordinary KPI series. ``"calibration_residual"`` declares that ``value``
+    is a judge score minus its matched human score; only such probes are fed
+    to :class:`CalibrationDrift`, whose RMSE-of-residuals reading is
+    meaningless on an ordinary metric.
     """
 
     name: str
     sql: str
     baseline_sql: str | None = None
+    kind: ProbeKind = "metric"
 
 
-# Default probes the engine runs on every tick. Each maps onto a
-# canonical KPI: error rate, total cost, p95 latency, total tokens. These
-# rotate the same SQL the Q-14 monitor templates use, so a project that's
-# already monitoring these signals gets the implicit-anomaly insights for
-# free without extra configuration.
+# Default probes the engine runs on every tick: hourly error rate and hourly
+# cost, mirroring the error-rate / total-cost §8.4 monitor templates so a
+# project already monitoring those KPIs gets implicit-anomaly insights for
+# free. ``date_trunc('hour', …)`` is portable across the DuckDB and
+# ClickHouse dialects (``toStartOfHour`` is ClickHouse-only). The still-
+# filling current hour is excluded so the last point of the series — the one
+# the detectors test as "current" — is always a complete bucket.
 DEFAULT_PROBES: tuple[SignalProbe, ...] = (
     SignalProbe(
         name="error_rate_per_hour",
         sql=(
-            "SELECT toStartOfHour(start_time) AS bucket, "
+            "SELECT date_trunc('hour', start_time) AS bucket, "
             "(count() FILTER (WHERE status = 'error') * 1.0) "
             "/ NULLIF(count(), 0) AS value "
             "FROM events_current "
             "WHERE start_time >= now() - INTERVAL '14 DAY' "
+            "AND start_time < date_trunc('hour', now()) "
             "GROUP BY bucket ORDER BY bucket"
         ),
     ),
     SignalProbe(
         name="cost_per_hour",
         sql=(
-            "SELECT toStartOfHour(start_time) AS bucket, "
+            "SELECT date_trunc('hour', start_time) AS bucket, "
             "COALESCE(SUM(total_cost_usd), 0.0) AS value "
             "FROM events_current "
             "WHERE start_time >= now() - INTERVAL '14 DAY' "
+            "AND start_time < date_trunc('hour', now()) "
             "GROUP BY bucket ORDER BY bucket"
         ),
     ),
@@ -552,6 +578,13 @@ class AnomalyEngine:
     def evaluate(self, *, project_id: str, now: datetime | None = None) -> list[dict[str, object]]:
         """Run one anomaly pass; persist anything at or above ``min_persist_severity``."""
         now = now or datetime.now(timezone.utc)
+        # Normalise to UTC so the dedup day and the stored ``observed_at``
+        # are always UTC with an explicit offset (a naive ``now`` is taken
+        # to already be UTC).
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
         persisted: list[dict[str, object]] = []
         for probe in self.probes:
             try:
@@ -577,6 +610,8 @@ class AnomalyEngine:
                     )
                     baseline = None
             for detector in self.detectors:
+                if not _detector_applies(detector, probe):
+                    continue
                 try:
                     detections = detector(
                         signal_name=probe.name, series=series, baseline=baseline
@@ -609,6 +644,7 @@ class AnomalyEngine:
                         detection=det,
                         evidence_sql=det.evidence_sql,
                         now=now,
+                        dedup_days=(now, since),
                     )
                 )
         return persisted
@@ -620,15 +656,24 @@ class AnomalyEngine:
         detection: Detection,
         evidence_sql: str,
         now: datetime,
+        dedup_days: tuple[datetime, ...] | None = None,
     ) -> list[dict[str, object]]:
+        """Persist + route ``detection`` unless it is a repeat.
+
+        A detection is a repeat when a row for the same ``(project,
+        signal_name, kind)`` with equal or higher severity already exists on
+        one of ``dedup_days`` (default: the UTC day of ``now``). A strictly
+        higher severity is appended (never updated — Q-18 (c)) and routed,
+        so an escalation from ``notice`` to ``critical`` still reaches
+        ``critical``-only subscribers. The replay scanner passes both days
+        its 24h lookback spans, so one edge is never re-emitted after UTC
+        midnight.
+        """
         if SEVERITY_RANK[detection.severity] < SEVERITY_RANK[self.min_persist_severity]:
             return []
-        day = now.strftime("%Y-%m-%d")
-        if self.control.already_seen_insight(
-            project_id=project_id,
-            signal_name=detection.signal_name,
-            kind=detection.kind,
-            observed_day=day,
+        days = sorted({d.strftime("%Y-%m-%d") for d in (dedup_days or (now,))})
+        if _seen_at_or_above(
+            self.control, project_id=project_id, detection=detection, days=days
         ):
             return []
         row = self.control.record_insight(
@@ -673,6 +718,46 @@ class AnomalyEngine:
                     detection.kind,
                 )
         return [row]
+
+
+# Upper bound on rows scanned when checking for an equal-or-higher-severity
+# insight on the same day. Far above the per-day insight volume a project
+# produces (one row per signal/kind/severity step per day).
+_SEVERITY_SCAN_LIMIT = 10_000
+
+
+def _seen_at_or_above(
+    control: ControlPlane,
+    *,
+    project_id: str,
+    detection: Detection,
+    days: list[str],
+) -> bool:
+    seen_days = [
+        day
+        for day in days
+        if control.already_seen_insight(
+            project_id=project_id,
+            signal_name=detection.signal_name,
+            kind=detection.kind,
+            observed_day=day,
+        )
+    ]
+    if not seen_days:
+        return False
+    # Something exists for the key; only a repeat if it is at least as severe.
+    rows = control.list_insights(
+        project_id=project_id,
+        since=min(seen_days),
+        min_severity=detection.severity,
+        limit=_SEVERITY_SCAN_LIMIT,
+    )
+    return any(
+        r.get("signal_name") == detection.signal_name
+        and r.get("kind") == detection.kind
+        and str(r.get("observed_at") or "")[:10] in seen_days
+        for r in rows
+    )
 
 
 def _series_from_rows(rows: Iterable[dict[str, object]]) -> list[float]:

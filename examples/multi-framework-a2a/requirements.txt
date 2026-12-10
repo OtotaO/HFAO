@@ -1,0 +1,5 @@
+# No framework packages and no API keys: this demo runs on HFAO alone.
+# hfao is not on PyPI yet: install it from this repository (`uv sync` at the
+# repo root, or `pip install -e .`).
+# starlette's TestClient (used to POST OTLP to the in-process ingest app)
+# needs httpx, which HFAO already depends on.

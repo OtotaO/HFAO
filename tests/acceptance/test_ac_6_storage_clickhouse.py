@@ -10,9 +10,11 @@ The DSN parser tests run unconditionally.
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -86,7 +88,17 @@ def _obs(
             {"host": "ch.example.com", "port": 8443, "database": "warehouse", "secure": True},
         ),
         (
+            # Native port 9000 maps to the HTTP port clickhouse-connect needs.
             "clickhouse://alice:secret@db:9000/observatory",
+            {"host": "db", "port": 8123, "database": "observatory", "secure": False},
+        ),
+        (
+            "clickhouses://alice:secret@db:9440/observatory",
+            {"host": "db", "port": 8443, "database": "observatory", "secure": True},
+        ),
+        (
+            # An explicit http(s) port is always honoured.
+            "http://u:p@db:9000/observatory",
             {"host": "db", "port": 9000, "database": "observatory", "secure": False},
         ),
         (
@@ -99,6 +111,59 @@ def test_parse_dsn(dsn: str, expected: dict[str, Any]) -> None:
     got = parse_dsn(dsn)
     for k, v in expected.items():
         assert got[k] == v, f"{k}: {got[k]!r} != {v!r}"
+
+
+def test_parse_dsn_percent_decodes_credentials() -> None:
+    got = parse_dsn("clickhouse://u%40x:p%40ss%2Fw@h/db")
+    assert got["username"] == "u@x"
+    assert got["password"] == "p@ss/w"
+
+
+@pytest.mark.parametrize("dsn", ["clickhouse://u:p@h/db/extra", "clickhouse://u:p@h/my%20db"])
+def test_parse_dsn_rejects_non_identifier_database(dsn: str) -> None:
+    with pytest.raises(ValueError):
+        parse_dsn(dsn)
+
+
+def test_shipped_compose_dsns_use_http_port() -> None:
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    doc: Any = yaml.safe_load((root / "docker-compose.clickhouse.yml").read_text())
+    dsns: list[str] = []
+    for svc in doc["services"].values():
+        env: Any = svc.get("environment")
+        if isinstance(env, dict) and "HFAO_CLICKHOUSE_DSN" in env:
+            dsns.append(str(env["HFAO_CLICKHOUSE_DSN"]))
+    assert dsns
+    for dsn in dsns:
+        assert parse_dsn(dsn)["port"] in (8123, 8443)
+
+
+def test_score_and_edge_rows_carry_monotonic_version() -> None:
+    from hfao.storage.clickhouse_backend import (
+        _edge_row,  # pyright: ignore[reportPrivateUsage]
+        _score_row,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    t0 = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=1)
+
+    def score(ts: datetime) -> Score:
+        return Score(
+            project_id="p1", trace_id="t1", observation_id="o1", name="q",
+            value=1.0, source="API", timestamp=ts,
+        )
+
+    def edge(ts: datetime) -> CausalEdge:
+        return CausalEdge(
+            project_id="p1", trace_id="t1", source_observation_id="a",
+            target_observation_id="b", edge_type="DECISIVE_ERROR", confidence=0.5,
+            method="LLM_JUDGE", evidence="", replay_supported=False, computed_at=ts,
+        )
+
+    assert _score_row(score(t1))[-1] > _score_row(score(t0))[-1]
+    assert _edge_row(edge(t1))[-1] > _edge_row(edge(t0))[-1]
 
 
 def test_parse_dsn_rejects_unknown_scheme() -> None:
@@ -137,11 +202,14 @@ def backends(
 
 
 def test_clickhouse_protocol_conformance() -> None:
-    # Purely structural: does ClickHouseBackend satisfy the Protocol?
-    assert issubclass(ClickHouseBackend, object)
-    # Runtime check without a live server requires touching __init__ params;
-    # just confirm class-level methods exist per §6.2.
-    for method in (
+    """§6.2: ClickHouseBackend implements every StorageBackend method with
+    the Protocol's exact parameters (names, kinds, defaults).
+
+    Checked structurally because constructing the backend needs a live
+    server.
+    """
+    methods = [m for m in dir(StorageBackend) if not m.startswith("_")]
+    assert {
         "init_schema",
         "write_events",
         "write_scores",
@@ -153,8 +221,19 @@ def test_clickhouse_protocol_conformance() -> None:
         "get_scores",
         "cost_rollup",
         "execute_readonly_sql",
-    ):
-        assert callable(getattr(ClickHouseBackend, method))
+    } <= set(methods)
+    for method in methods:
+        impl = getattr(ClickHouseBackend, method, None)
+        assert callable(impl), method
+        want = [
+            (p.name, p.kind, p.default)
+            for p in inspect.signature(getattr(StorageBackend, method)).parameters.values()
+        ]
+        got = [
+            (p.name, p.kind, p.default)
+            for p in inspect.signature(impl).parameters.values()
+        ]
+        assert got == want, method
 
 
 @pytest.mark.skipif(not _CH_DSN, reason="HFAO_TEST_CLICKHOUSE_DSN not set")

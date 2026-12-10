@@ -17,6 +17,7 @@ safe row in the same terminal session without spinning up Granian.
 
 from __future__ import annotations
 
+import os
 import random
 import secrets
 import uuid
@@ -25,13 +26,15 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Annotated, cast
+from typing import TYPE_CHECKING, Annotated, cast
+from urllib.parse import urlsplit, urlunsplit
 
 import msgspec
 import typer
 from rich.box import ROUNDED
 from rich.columns import Columns
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -43,6 +46,10 @@ from hfao.ingest.redact import RedactionConfig, Redactor
 from hfao.schema.events import CostBreakdown, Observation
 from hfao.schema.otlp import Span
 from hfao.storage.duckdb_backend import DuckDBBackend
+
+if TYPE_CHECKING:
+    from hfao.storage import StorageBackend
+    from hfao.storage.control_plane import ControlPlane
 
 app = typer.Typer(
     name="hfao",
@@ -107,25 +114,92 @@ def root_callback(
     """HFAO CLI root — hands off to subcommands (dashboard / ingest / query)."""
 
 
-def _duckdb_path_for(cfg: HFAOConfig) -> str:
-    """Resolve the DuckDB path, falling back to a cwd-relative default.
+# Appendix A defaults, read off the config model so they cannot drift.
+_APPENDIX_A_DUCKDB_PATH: str = HFAOConfig().duckdb_path
+_APPENDIX_A_BODIES_PATH: str = HFAOConfig().bodies_path
 
-    The SPEC Appendix A default of ``/data/hfao.duckdb`` requires root on
-    most systems; for the demo CLI we prefer ``./hfao.duckdb`` unless the
-    user has set ``HFAO_DUCKDB_PATH`` explicitly.
+
+def _resolve_local(
+    env_name: str, value: str, default: str, fallback: Path
+) -> str:
+    """Return ``value`` unless it is the untouched Appendix A default.
+
+    The Appendix A defaults (``/data/...``) need root on most laptops, so
+    the CLI substitutes a cwd-relative path -- but only when the operator
+    did *not* set the variable AND the config value still equals that
+    default. An explicit ``HFAO_DUCKDB_PATH=/data/...`` (docker-compose
+    sets exactly that) is honoured as-is, so the CLI and the ingest server
+    agree on the file; so is a programmatically built
+    ``HFAOConfig(duckdb_path=...)`` with any non-default value.
     """
-    raw = cfg.duckdb_path
-    if raw == "/data/hfao.duckdb":
-        return str(Path.cwd() / "hfao.duckdb")
-    return raw
+    if env_name in os.environ or value != default:
+        return value
+    return str(fallback)
+
+
+def _duckdb_path_for(cfg: HFAOConfig) -> str:
+    """Resolve the DuckDB path (``./hfao.duckdb`` unless set explicitly)."""
+    return _resolve_local(
+        "HFAO_DUCKDB_PATH",
+        cfg.duckdb_path,
+        _APPENDIX_A_DUCKDB_PATH,
+        Path.cwd() / "hfao.duckdb",
+    )
+
+
+def _bodies_root_for(cfg: HFAOConfig) -> Path:
+    """Resolve the body-offload root (``./hfao-bodies`` unless set explicitly).
+
+    Every command (``ingest send``, ``seed``, ``retention run``) uses this
+    one resolver so retention prunes the same tree the CLI writes.
+    """
+    return Path(
+        _resolve_local(
+            "HFAO_BODIES_PATH",
+            cfg.bodies_path,
+            _APPENDIX_A_BODIES_PATH,
+            Path.cwd() / "hfao-bodies",
+        )
+    )
+
+
+def _redact_dsn(dsn: str) -> str:
+    """Replace the password in a ``scheme://user:pass@host`` DSN with ``***``."""
+    try:
+        parts = urlsplit(dsn)
+    except ValueError:
+        return "<unparseable dsn>"
+    if parts.password is None:
+        return dsn
+    host = parts.hostname or ""
+    if parts.port is not None:
+        host = f"{host}:{parts.port}"
+    netloc = f"{parts.username or ''}:***@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _storage_label(cfg: HFAOConfig) -> str:
+    if cfg.backend == "clickhouse":
+        return f"dsn={_redact_dsn(cfg.clickhouse_dsn or '')}"
+    return f"path={_duckdb_path_for(cfg)}"
 
 
 @contextmanager
-def _open_backend(cfg: HFAOConfig) -> Iterator[DuckDBBackend]:
-    path = _duckdb_path_for(cfg)
-    backend = DuckDBBackend(path)
-    backend.init_schema()
+def _open_backend(cfg: HFAOConfig) -> Iterator[StorageBackend]:
+    """Open the hot-tier backend selected by ``HFAO_BACKEND`` (§6.1, App. A)."""
+    backend: StorageBackend
+    if cfg.backend == "clickhouse":
+        if not cfg.clickhouse_dsn:
+            raise typer.BadParameter(
+                "HFAO_BACKEND=clickhouse requires HFAO_CLICKHOUSE_DSN"
+            )
+        from hfao.storage.clickhouse_backend import ClickHouseBackend
+
+        backend = ClickHouseBackend(cfg.clickhouse_dsn)
+    else:
+        backend = DuckDBBackend(_duckdb_path_for(cfg))
     try:
+        backend.init_schema()
         yield backend
     finally:
         backend.close()
@@ -208,7 +282,7 @@ def _synthetic_span(
 def _ingest_one(
     span: Span,
     *,
-    backend: DuckDBBackend,
+    backend: StorageBackend,
     redactor: Redactor,
     offloader: BodyOffloader,
     project_id: str,
@@ -265,9 +339,7 @@ def ingest_send(
     rng = random.Random(seed) if seed is not None else random.Random()
 
     redactor = Redactor(RedactionConfig())
-    store_root = Path(cfg.bodies_path)
-    if str(store_root) == "/data/bodies":
-        store_root = Path.cwd() / "hfao-bodies"
+    store_root = _bodies_root_for(cfg)
     offloader = BodyOffloader(
         LocalBodyStore(store_root),
         threshold_bytes=cfg.body_offload_threshold_bytes,
@@ -320,7 +392,19 @@ def up(
     # the Gradio import cost on cold start.
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
-    from apps.cockpit.cockpit import demo
+    try:
+        from apps.cockpit.cockpit import demo
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not exc.name.startswith("apps"):
+            raise
+        Console(stderr=True).print(
+            "[red]hfao up:[/red] the cockpit package (apps.cockpit) is not "
+            "importable from this environment. From a source checkout of the "
+            "HFAO repository root, run `PYTHONPATH=. uv run hfao up` (the "
+            "console script does not put the current directory on the import "
+            "path)."
+        )
+        raise typer.Exit(code=1) from exc
 
     # Gradio doesn't re-export `themes` at top-level; pyright flags the
     # access. Use the canonical attribute path with a strict-mode shim.
@@ -344,35 +428,26 @@ def migrate() -> None:
     """
     cfg = HFAOConfig.from_env()
     console = Console()
-    with _open_backend(cfg) as backend:
-        backend.init_schema()
+    with _open_backend(cfg):
+        # _open_backend already ran the idempotent init_schema().
         console.print(
             f"[green]✓[/green] hot-tier schema initialised — backend={cfg.backend} "
-            f"path={_duckdb_path_for(cfg)}"
+            f"{escape(_storage_label(cfg))}"
         )
-
-    if cfg.backend == "clickhouse" and cfg.clickhouse_dsn:
-        from hfao.storage.clickhouse_backend import ClickHouseBackend
-
-        ch = ClickHouseBackend(cfg.clickhouse_dsn)
-        try:
-            ch.init_schema()
-            console.print(
-                f"[green]✓[/green] ClickHouse schema initialised — dsn={cfg.clickhouse_dsn}"
-            )
-        finally:
-            ch.close()
 
     from hfao.storage.control_plane import ControlPlane
 
+    # Use the Appendix A DSN as-is: ``sqlite:///data/control.db`` is a
+    # cwd-relative path (three slashes), which is the same file the
+    # cockpit, ``hfao retention`` and ``hfao eval`` open.
     dsn = cfg.control_plane_dsn
-    if dsn == "sqlite:///data/control.db":
-        # Default Appendix A path needs root; fall back like DuckDB.
-        dsn = f"sqlite:///{Path.cwd() / 'hfao-control.db'}"
     cp = ControlPlane(dsn)
     cp.init_schema()
     cp.close()
-    console.print(f"[green]✓[/green] control plane schema initialised — dsn={dsn}")
+    console.print(
+        f"[green]✓[/green] control plane schema initialised — "
+        f"dsn={escape(_redact_dsn(dsn))}"
+    )
 
 
 @app.command()
@@ -396,16 +471,13 @@ def seed(
     rng = random.Random(seed)
 
     redactor = Redactor(RedactionConfig())
-    store_root = Path(cfg.bodies_path)
-    if str(store_root) == "/data/bodies":
-        store_root = Path.cwd() / "hfao-bodies"
+    store_root = _bodies_root_for(cfg)
     offloader = BodyOffloader(
         LocalBodyStore(store_root),
         threshold_bytes=cfg.body_offload_threshold_bytes,
     )
 
     with _open_backend(cfg) as backend:
-        backend.init_schema()
         for _ in range(count):
             span = _synthetic_span(project_id=cfg.project, rng=rng)
             _ingest_one(
@@ -450,15 +522,17 @@ def query(
     for r in rows:
         latency_ms = _latency_ms(r)
         status = "[red]error[/red]" if r.get("has_error") else "[green]ok[/green]"
+        # Names / session ids are ingested data: escape them so Rich
+        # never interprets e.g. ``[/INST]`` as console markup.
         table.add_row(
-            str(r["trace_id"])[:16] + "…",
-            op_by_trace.get(r["trace_id"], "—"),
+            escape(str(r["trace_id"])[:16]) + "…",
+            escape(op_by_trace.get(r["trace_id"], "—")),
             str(r["span_count"]),
             f"{latency_ms} ms",
             str(r.get("total_tokens") or 0),
             f"${float(r.get('total_cost_usd') or 0):.4f}",
             status,
-            (r.get("session_id") or "—")[:18],
+            escape(str(r.get("session_id") or "—")[:18]),
         )
 
     console.print(table)
@@ -489,7 +563,7 @@ def render_dashboard(*, console: Console, cfg: HFAOConfig) -> None:
     header.append("HFAO Observatory", style="bold cyan")
     header.append("   ·   ", style="dim")
     header.append(
-        f"project={cfg.project}   backend={cfg.backend}   path={_duckdb_path_for(cfg)}",
+        f"project={cfg.project}   backend={cfg.backend}   {_storage_label(cfg)}",
         style="dim",
     )
     console.print(Panel(header, box=ROUNDED, border_style="cyan"))
@@ -541,8 +615,8 @@ def render_dashboard(*, console: Console, cfg: HFAOConfig) -> None:
     for r in recent:
         status = "[red]error[/red]" if r.get("has_error") else "[green]ok[/green]"
         table.add_row(
-            str(r["trace_id"])[:16] + "…",
-            op_by_trace.get(r["trace_id"], "—"),
+            escape(str(r["trace_id"])[:16]) + "…",
+            escape(op_by_trace.get(r["trace_id"], "—")),
             str(r["span_count"]),
             f"{_latency_ms(r)} ms",
             str(r.get("total_tokens") or 0),
@@ -568,7 +642,7 @@ def _panel_kv(title: str, rows: list[tuple[str, object]], *, border: str) -> Pan
     body.add_column(justify="left", style="dim")
     body.add_column(justify="right", style="bold")
     for k, v in rows:
-        body.add_row(str(k), str(v))
+        body.add_row(escape(str(k)), escape(str(v)))
     return Panel(body, title=title, box=ROUNDED, border_style=border)
 
 
@@ -580,14 +654,14 @@ def _latency_ms(row: dict[str, object]) -> int:
     return 0
 
 
-def _lookup_name_for(backend: DuckDBBackend, project_id: str, trace_id: str) -> str:
+def _lookup_name_for(backend: StorageBackend, project_id: str, trace_id: str) -> str:
     obs = backend.get_trace(project_id, trace_id)
     if not obs:
         return "—"
     return obs[0].name
 
 
-def _collect_stats(backend: DuckDBBackend, cfg: HFAOConfig) -> dict[str, object]:
+def _collect_stats(backend: StorageBackend, cfg: HFAOConfig) -> dict[str, object]:
     def _scalar(sql: str) -> int:
         rows = backend.execute_readonly_sql(cfg.project, sql)
         if not rows:
@@ -643,7 +717,7 @@ def _collect_stats(backend: DuckDBBackend, cfg: HFAOConfig) -> dict[str, object]
     }
 
 
-def _compute_redaction_rate(backend: DuckDBBackend, cfg: HFAOConfig) -> float:
+def _compute_redaction_rate(backend: StorageBackend, cfg: HFAOConfig) -> float:
     rows = backend.execute_readonly_sql(
         cfg.project,
         """
@@ -665,7 +739,18 @@ def _compute_redaction_rate(backend: DuckDBBackend, cfg: HFAOConfig) -> float:
 
 @eval_app.command("run")
 def eval_run(
-    dataset: Annotated[str, typer.Argument(help="Dataset id OR name.")],
+    dataset_arg: Annotated[
+        str | None,
+        typer.Argument(
+            metavar="[DATASET]",
+            help="Dataset id OR name (positional alias of --dataset).",
+            show_default=False,
+        ),
+    ] = None,
+    dataset_opt: Annotated[
+        str | None,
+        typer.Option("--dataset", "-d", help="Dataset id OR name (SPEC §8.2)."),
+    ] = None,
     evaluators: Annotated[
         str,
         typer.Option(
@@ -696,25 +781,50 @@ def eval_run(
 
     from hfao.compute.eval.runner import run_eval as _run_eval
     from hfao.config import HFAOConfig
+    from hfao.storage.control_plane import ControlPlane
+
+    if dataset_opt is not None and dataset_arg is not None and dataset_opt != dataset_arg:
+        raise typer.BadParameter(
+            f"conflicting datasets: positional {dataset_arg!r} vs --dataset {dataset_opt!r}"
+        )
+    dataset = dataset_opt or dataset_arg
+    if not dataset:
+        raise typer.BadParameter("--dataset NAME is required")
 
     cfg = HFAOConfig.from_env()
     project_id = project or cfg.project
     evaluator_names = [e.strip() for e in evaluators.split(",") if e.strip()]
     if not evaluator_names:
         raise typer.BadParameter("at least one evaluator required")
-    result = _run_eval(
-        project=project_id,
-        dataset=dataset,
-        evaluators=evaluator_names,
-        runtime_url=runtime_url,
-        gate_expression=gate,
-    )
+    try:
+        # Open the hot tier through the CLI's shared resolver (./hfao.duckdb
+        # unless HFAO_DUCKDB_PATH is set) so eval scores land in the store
+        # `hfao query` / `hfao dashboard` read.
+        with _open_backend(cfg) as backend:
+            control = ControlPlane(cfg.control_plane_dsn)
+            try:
+                control.init_schema()
+                result = _run_eval(
+                    project=project_id,
+                    dataset=dataset,
+                    evaluators=evaluator_names,
+                    runtime_url=runtime_url,
+                    gate_expression=gate,
+                    backend=backend,
+                    control=control,
+                )
+            finally:
+                control.close()
+    except KeyError as exc:  # unknown dataset / evaluator
+        raise typer.BadParameter(str(exc.args[0] if exc.args else exc)) from exc
+    except ValueError as exc:  # malformed gate expression
+        raise typer.BadParameter(str(exc)) from exc
     console = Console()
     table = Table(title=f"Eval run {result['id']}")
     table.add_column("metric")
     table.add_column("mean", justify="right")
     for name, value in result["summary"].items():
-        table.add_row(name, f"{value:.4f}")
+        table.add_row(escape(name), f"{value:.4f}")
     console.print(table)
     console.print(
         f"items={result['sample_count']} status={result['status']} "
@@ -776,22 +886,40 @@ def parquet_export(
     cfg = HFAOConfig.from_env()
     project_id = project or cfg.project
 
+    if cfg.backend != "duckdb":
+        raise typer.BadParameter(
+            "hfao parquet export is not supported with HFAO_BACKEND="
+            f"{cfg.backend}; it uses DuckDB's COPY ... TO PARQUET"
+        )
+
     now_utc = datetime.now(tz=timezone.utc)
-    end = datetime.fromisoformat(date_to) if date_to else now_utc
-    start = (
-        datetime.fromisoformat(date_from)
-        if date_from
-        else end - timedelta(days=7)
-    )
+    try:
+        end = _as_utc(datetime.fromisoformat(date_to)) if date_to else now_utc
+        start = (
+            _as_utc(datetime.fromisoformat(date_from))
+            if date_from
+            else end - timedelta(days=7)
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(f"invalid ISO date/datetime: {exc}") from exc
     if end <= start:
         raise typer.BadParameter("--to must be after --from")
 
     out.mkdir(parents=True, exist_ok=True)
 
     with _open_backend(cfg) as backend:
-        shards = _export_duckdb_parquet(backend, project_id, start, end, out)
+        if not isinstance(backend, DuckDBBackend):  # pragma: no cover — guarded above
+            raise typer.BadParameter("hfao parquet export requires HFAO_BACKEND=duckdb")
+        shards = _export_duckdb_parquet(
+            backend, project_id, start, end, out, now=now_utc
+        )
 
     console = Console()
+    if not shards:
+        console.print(
+            "[yellow]No closed hour partitions with data fully inside the "
+            "requested range; nothing exported.[/yellow]"
+        )
     console.print(
         f"[green]Exported {len(shards)} shard(s)[/green] from "
         f"{start.isoformat()} to {end.isoformat()} into {out}"
@@ -804,17 +932,42 @@ def parquet_export(
         )
 
 
+def _as_utc(dt: datetime) -> datetime:
+    """Treat naive datetimes as UTC; convert aware ones to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _floor_hour(dt: datetime) -> datetime:
+    return dt.replace(minute=0, second=0, microsecond=0)
+
+
 def _export_duckdb_parquet(
     backend: DuckDBBackend,
     project_id: str,
     start: datetime,
     end: datetime,
     out: Path,
+    *,
+    now: datetime | None = None,
 ) -> list[Path]:
-    """Materialise per-hour Parquet shards. Returns the written paths."""
+    """Materialise per-hour Parquet shards. Returns the written paths.
+
+    Only *closed* hour partitions (§4.4) that lie fully inside
+    ``[start, end)`` are written: a shard never holds rows outside the
+    requested window, and the still-open current hour is never exported
+    as if it were final.
+    """
+    start = _as_utc(start)
+    end = _as_utc(end)
+    now = _as_utc(now or datetime.now(timezone.utc))
     shards: list[Path] = []
-    cur = start.replace(minute=0, second=0, microsecond=0)
-    while cur < end:
+    cur = _floor_hour(start)
+    if cur < start:
+        cur += timedelta(hours=1)
+    last_end = min(_floor_hour(end), _floor_hour(now))
+    while cur + timedelta(hours=1) <= last_end:
         hour_end = cur + timedelta(hours=1)
         partition = (
             out
@@ -866,11 +1019,18 @@ def _upload_shards_to_hf(
 def retention_set(
     project: Annotated[str, typer.Argument(help="Project id.")],
     hot_days: Annotated[int, typer.Option(help="Hot-tier retention.")] = 30,
-    warm_days: Annotated[int, typer.Option(help="Warm-tier retention.")] = 365,
+    warm_days: Annotated[
+        int,
+        typer.Option(
+            help="Warm-tier retention (stored; not enforced until v1.1, §16 Q-13)."
+        ),
+    ] = 365,
     bodies_days: Annotated[int, typer.Option(help="Offloaded-body retention.")] = 90,
     enabled: Annotated[bool, typer.Option(help="Enable retention for this project.")] = True,
 ) -> None:
     """Create or update a project's retention policy (§6.4)."""
+    import sqlite3
+
     from hfao.config import HFAOConfig
     from hfao.storage.control_plane import ControlPlane
 
@@ -885,6 +1045,19 @@ def retention_set(
             bodies_days=bodies_days,
             enabled=enabled,
         )
+    except KeyError:
+        Console(stderr=True).print(
+            f"[red]Cannot save a retention policy for project "
+            f"{escape(project)!s}:[/red] it does not exist in the control plane."
+        )
+        raise typer.Exit(code=1) from None
+    except sqlite3.IntegrityError as exc:
+        Console(stderr=True).print(
+            f"[red]Cannot save a retention policy for project "
+            f"{escape(project)!s}:[/red] it does not exist in the control plane "
+            f"({escape(str(exc))})."
+        )
+        raise typer.Exit(code=1) from exc
     finally:
         cp.close()
     Console().print(
@@ -905,16 +1078,29 @@ def retention_run(
     from hfao.storage.control_plane import ControlPlane
 
     cfg = HFAOConfig.from_env()
-    bodies_root = Path(cfg.bodies_path) if cfg.bodies_path else None
+    bodies_root = _bodies_root_for(cfg) if cfg.bodies_path else None
+    console = Console()
     with _open_backend(cfg) as backend:
-        cp = ControlPlane(cfg.control_plane_dsn)
+        cp: ControlPlane = (
+            ControlPlane(cfg.control_plane_dsn)
+            if project is None
+            else _project_scoped_control_plane(cfg.control_plane_dsn, project)
+        )
         cp.init_schema()
         try:
-            del project  # the worker uses all enabled policies in one pass
-            result = run_once(backend, cp, bodies_root=bodies_root)
+            if project is not None and not any(
+                str(p["project_id"]) == project for p in cp.list_retention_policies()
+            ):
+                Console(stderr=True).print(
+                    f"[red]no stored retention policy for project {project!r}; "
+                    "nothing was purged[/red]"
+                )
+                raise typer.Exit(code=1)
+            result = run_once(
+                backend, cp, bodies_root=bodies_root, project_id=project
+            )
         finally:
             cp.close()
-    console = Console()
     console.print(
         f"[green]Retention pass completed in "
         f"{(result.finished_at - result.started_at).total_seconds():.2f}s[/green]"
@@ -928,6 +1114,29 @@ def retention_run(
     if result.errors:
         for err in result.errors:
             console.print(f"  [yellow]error:[/yellow] {err}")
+
+
+def _project_scoped_control_plane(dsn: str, project_id: str) -> ControlPlane:
+    """A ControlPlane whose ``list_retention_policies`` returns one project.
+
+    ``hfao retention run --project X`` must only purge X (§6.4). The
+    worker's ``run_once`` iterates ``control.list_retention_policies()``
+    for both the hot-tier purge and the body prune, so narrowing that one
+    read scopes the whole pass without changing the worker's contract.
+    """
+    from typing import Any
+
+    from hfao.storage.control_plane import ControlPlane as _ControlPlane
+
+    class _ScopedControlPlane(_ControlPlane):
+        def list_retention_policies(self) -> list[dict[str, Any]]:
+            return [
+                p
+                for p in super().list_retention_policies()
+                if str(p.get("project_id")) == project_id
+            ]
+
+    return _ScopedControlPlane(dsn)
 
 
 @retention_app.command("show")
@@ -947,7 +1156,13 @@ def retention_show(
     console = Console()
     try:
         if project:
-            console.print(cp.get_retention_policy(project_id=project))
+            policy = cp.get_retention_policy(project_id=project)
+            console.print(policy)
+            if policy.get("updated_at") is None:
+                console.print(
+                    "[yellow]no stored policy; §6.4 defaults shown, "
+                    "not enforced[/yellow]"
+                )
         else:
             for p in cp.list_retention_policies():
                 console.print(p)
@@ -956,3 +1171,9 @@ def retention_show(
 
 
 __all__ = ["app", "render_dashboard"]
+
+
+if __name__ == "__main__":
+    # ``python -m hfao.cli up`` (SPEC §10.1) and the container entrypoints
+    # invoke the module directly; without this guard they were no-ops.
+    app()

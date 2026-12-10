@@ -11,8 +11,10 @@ separate session in the observatory.
 This module supplies two surfaces to close the gap:
 
 - :func:`using_thread` — a context manager that attaches a LangGraph
-  thread id to OTel baggage. Pair it with :func:`hfao.session` (or use
-  standalone) before calling into a LangGraph graph:
+  thread id to the active OTel context (a private context key, not W3C
+  baggage, so the id is never propagated to downstream services). Pair
+  it with :func:`hfao.session` (or use standalone) before calling into a
+  LangGraph graph:
 
   .. code-block:: python
 
@@ -22,7 +24,7 @@ This module supplies two surfaces to close the gap:
           result = graph.invoke(state, config={"configurable": {"thread_id": "thread-42"}})
 
 - :func:`install` — registers :class:`LangGraphThreadSpanProcessor` on
-  the active :class:`TracerProvider`. The processor reads the baggage
+  the HFAO :class:`TracerProvider`. The processor reads the context
   key on every new span and stamps ``session.id`` /
   ``gen_ai.conversation.id`` so the §5.2/§5.3 normalizer resolves
   ``session_id`` for every observation under the thread.
@@ -37,8 +39,8 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from opentelemetry import baggage, trace
 from opentelemetry import context as otel_context
+from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace import Span as SDKSpan
 
@@ -52,16 +54,16 @@ if TYPE_CHECKING:
     from hfao.schema.events import Observation
 
 
-_BAGGAGE_THREAD_ID = "hfao.langgraph.thread_id"
+_CTX_THREAD_ID = otel_context.create_key("hfao.langgraph.thread_id")
 _SESSION_ID_ATTR = "session.id"
 _CONVERSATION_ID_ATTR = "gen_ai.conversation.id"
 
 
 class LangGraphThreadSpanProcessor(SpanProcessor):
-    """Mirror LangGraph ``thread_id`` baggage → HFAO session attributes."""
+    """Mirror the LangGraph ``thread_id`` context value → HFAO session attributes."""
 
     def on_start(self, span: SDKSpan, parent_context: Context | None = None) -> None:
-        raw = baggage.get_baggage(_BAGGAGE_THREAD_ID, parent_context)
+        raw = otel_context.get_value(_CTX_THREAD_ID, parent_context)
         if raw is None:
             return
         thread_id = str(raw)
@@ -84,12 +86,19 @@ class LangGraphThreadSpanProcessor(SpanProcessor):
 def install(tracer_provider: TracerProvider | None = None) -> LangGraphThreadSpanProcessor:
     """Register :class:`LangGraphThreadSpanProcessor` on the provider.
 
-    Passing ``None`` uses the globally-installed provider from
-    :func:`hfao.init`. Returns the processor instance so callers can
-    shut it down in teardown.
+    Passing ``None`` uses the provider installed by :func:`hfao.init`
+    (falling back to the OTel global one). Returns the processor
+    instance so callers can shut it down in teardown.
     """
+    from hfao.sdk.init import current_context
+
     proc = LangGraphThreadSpanProcessor()
-    provider = tracer_provider if tracer_provider is not None else trace.get_tracer_provider()
+    provider: object
+    if tracer_provider is not None:
+        provider = tracer_provider
+    else:
+        ctx = current_context()
+        provider = ctx.tracer_provider if ctx is not None else trace.get_tracer_provider()
     add = getattr(provider, "add_span_processor", None)
     if add is None:
         raise RuntimeError(
@@ -102,14 +111,14 @@ def install(tracer_provider: TracerProvider | None = None) -> LangGraphThreadSpa
 
 @contextmanager
 def using_thread(thread_id: str) -> Iterator[None]:
-    """Attach ``thread_id`` to the active OTel context via baggage.
+    """Attach ``thread_id`` to the active OTel context (private key).
 
     Inside the ``with`` block every span opened — including those
     produced by the OpenInference LangChain instrumentor — gets
     ``session.id`` / ``gen_ai.conversation.id`` set to ``thread_id`` by
     :class:`LangGraphThreadSpanProcessor`.
     """
-    ctx = baggage.set_baggage(_BAGGAGE_THREAD_ID, thread_id)
+    ctx = otel_context.set_value(_CTX_THREAD_ID, thread_id)
     token = otel_context.attach(ctx)
     try:
         yield

@@ -2,9 +2,9 @@
 
 SPEC §10.3. Wraps ``gr.HTML`` with scoped CSS that renders a hierarchical
 span tree from a JSON list of canonical :class:`Observation` rows. The
-tree is collapsible, status-coloured, and lazy-rendered server-side
-(client-side JS is intentionally minimal so the component still works
-in the HF Space iframe sandbox).
+tree is collapsible (native ``<details>``/``<summary>``, no JS, so it
+works in the HF Space iframe sandbox), status-coloured, and rendered
+server-side.
 
 Public surface:
 
@@ -42,38 +42,92 @@ _TYPE_BADGE: dict[str, tuple[str, str]] = {
 }
 
 
+_MAX_INDENT_DEPTH = 40
+
+
 def render(observations: list[dict[str, Any]]) -> str:
     """Return an HTML fragment rendering the span tree.
 
     ``observations`` is the JSON-shape list of canonical Observation
     rows (the same shape ``StorageBackend.get_trace`` returns once
     msgspec-decoded). Empty input renders an empty-state message.
+
+    Every observation is rendered exactly once, whatever the parent ids
+    say: a span whose parent is missing from the trace, or points at
+    itself, is a root, and spans only reachable through a parent cycle
+    are rendered as extra roots. The walk is iterative, so arbitrarily
+    deep chains cannot exhaust the recursion limit. Nodes with children
+    are wrapped in ``<details open>`` for expand/collapse without JS.
     """
     if not observations:
         return _empty_state()
-    children_of: dict[str | None, list[dict[str, Any]]] = {}
+    ids = {str(o.get("observation_id")) for o in observations}
+    children_of: dict[str, list[dict[str, Any]]] = {}
+    roots: list[dict[str, Any]] = []
     for obs in observations:
+        obs_id = str(obs.get("observation_id"))
         parent = obs.get("parent_observation_id")
-        children_of.setdefault(str(parent) if parent else None, []).append(obs)
+        parent_id = str(parent) if parent else None
+        if parent_id is None or parent_id not in ids or parent_id == obs_id:
+            roots.append(obs)
+        else:
+            children_of.setdefault(parent_id, []).append(obs)
     # Stable sort: oldest first within each parent.
     for siblings in children_of.values():
-        siblings.sort(key=lambda o: str(o.get("start_time", "")))
-    roots = children_of.get(None, [])
+        siblings.sort(key=_start_key)
+    roots.sort(key=_start_key)
     if not roots:
-        # Trace was ingested without a clear root; fall back to the oldest.
-        roots = sorted(observations, key=lambda o: str(o.get("start_time", "")))[:1]
-    body = "".join(_render_node(n, children_of, depth=0) for n in roots)
-    return f"""<div class="hfao-span-tree">{_styles()}{body}</div>"""
+        # Every span sits on a parent cycle; start from the oldest.
+        roots = sorted(observations, key=_start_key)[:1]
+
+    out: list[str] = []
+    visited: set[str] = set()
+    for root in roots:
+        _render_subtree(root, children_of, visited, out)
+    # Anything left is only reachable through a cycle: render it too.
+    for obs in sorted(observations, key=_start_key):
+        if str(obs.get("observation_id")) not in visited:
+            _render_subtree(obs, children_of, visited, out)
+    return f"""<div class="hfao-span-tree">{_styles()}{"".join(out)}</div>"""
 
 
-def _render_node(
-    obs: dict[str, Any],
-    children_of: dict[str | None, list[dict[str, Any]]],
-    *,
-    depth: int,
-) -> str:
-    obs_id = str(obs["observation_id"])
-    children = children_of.get(obs_id, [])
+def _start_key(obs: dict[str, Any]) -> str:
+    return str(obs.get("start_time", ""))
+
+
+def _render_subtree(
+    root: dict[str, Any],
+    children_of: dict[str, list[dict[str, Any]]],
+    visited: set[str],
+    out: list[str],
+) -> None:
+    """Depth-first, iterative render of ``root`` and its unvisited descendants."""
+    # Stack items are either ("open", obs, depth) or ("close", None, 0).
+    stack: list[tuple[str, dict[str, Any] | None, int]] = [("open", root, 0)]
+    while stack:
+        action, obs, depth = stack.pop()
+        if action == "close" or obs is None:
+            out.append("</details>")
+            continue
+        obs_id = str(obs.get("observation_id"))
+        if obs_id in visited:
+            continue
+        visited.add(obs_id)
+        children = [
+            c for c in children_of.get(obs_id, [])
+            if str(c.get("observation_id")) not in visited
+        ]
+        row = _row(obs, depth=depth, has_kids=bool(children))
+        if not children:
+            out.append(row)
+            continue
+        out.append(f'<details class="hfao-node" open><summary>{row}</summary>')
+        stack.append(("close", None, 0))
+        for child in reversed(children):
+            stack.append(("open", child, depth + 1))
+
+
+def _row(obs: dict[str, Any], *, depth: int, has_kids: bool) -> str:
     name = html.escape(str(obs.get("name", "")))
     obs_type = str(obs.get("type", "SPAN"))
     badge_char, badge_color = _TYPE_BADGE.get(obs_type, _TYPE_BADGE["SPAN"])
@@ -88,20 +142,18 @@ def _render_node(
         if obs.get("model")
         else ""
     )
-    has_kids = bool(children)
     chevron = "▾" if has_kids else "·"
-    indent_px = depth * 18
-    line = (
+    indent_px = min(depth, _MAX_INDENT_DEPTH) * 18
+    return (
         f'<div class="hfao-row" style="padding-left:{indent_px}px">'
         f'<span class="hfao-chevron">{chevron}</span>'
-        f'<span class="hfao-type" style="color:{badge_color}">{badge_char} {obs_type}</span>'
+        f'<span class="hfao-type" style="color:{badge_color}">'
+        f"{badge_char} {html.escape(obs_type)}</span>"
         f'<span class="hfao-name">{name}</span>'
         f'<span class="hfao-status" style="{status_style}">{html.escape(status)}</span>'
         f"{duration_part}{model_part}"
         f"</div>"
     )
-    inner = "".join(_render_node(c, children_of, depth=depth + 1) for c in children)
-    return line + inner
 
 
 def _empty_state() -> str:
@@ -132,6 +184,9 @@ _STYLE_BLOCK = """
 .hfao-dur { color:#fbbf24; font-variant-numeric: tabular-nums; }
 .hfao-model { color:#67e8f9; }
 .hfao-empty { color:#6b7280; padding:24px; text-align:center; }
+.hfao-node > summary { list-style:none; cursor:pointer; }
+.hfao-node > summary::-webkit-details-marker { display:none; }
+.hfao-node:not([open]) > summary .hfao-chevron { transform:rotate(-90deg); }
 </style>
 """.strip()
 

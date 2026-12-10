@@ -84,6 +84,7 @@ def _obs(
     status: Status = "error",
     obs_type: ObservationType = "AGENT",
     start_offset_ms: int = 0,
+    parent: str | None = None,
 ) -> Observation:
     metadata: dict[str, str] = {}
     if framework is not None:
@@ -103,6 +104,7 @@ def _obs(
         project_id="p1",
         trace_id="t1",
         observation_id=obs_id,
+        parent_observation_id=parent,
         name=f"{framework or 'unknown'}.step",
         type=obs_type,
         start_time=start,
@@ -276,11 +278,21 @@ def test_stage2_skips_when_driver_cannot_replay() -> None:
 def test_attribute_failure_runs_stage2_and_persists_edges(
     backend: DuckDBBackend,
 ) -> None:
-    """End-to-end: pipeline runs Stage 1 + Stage 3 + Stage 2 and persists."""
+    """End-to-end: pipeline runs Stage 1 → Stage 2 → Stage 3 and persists.
+
+    Per §8.1 Stage 2 ranks on the Stage 1 edges, so the failing span needs a
+    static edge pointing at it: an ok root with the failing child ``lg1``
+    (parent/child edge root → lg1).
+    """
     register_driver(
         DeterministicReplayDriver(framework="langgraph", flips={"lg1": True})
     )
-    backend.write_events([_obs(obs_id="lg1")])
+    backend.write_events(
+        [
+            _obs(obs_id="root", status="ok"),
+            _obs(obs_id="lg1", parent="root", start_offset_ms=10),
+        ]
+    )
     result = attribute_failure(
         backend,
         project_id="p1",

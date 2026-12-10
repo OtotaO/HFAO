@@ -21,5 +21,21 @@ jobs:
         run: uv run ruff check .
       - name: Run type check
         run: uv run pyright packages/hfao
+      # SPEC §14.1 "Hard gate in CI", verbatim.
       - name: Run tests
-        run: uv run pytest tests/acceptance -v
+        run: uv run pytest tests/acceptance --strict-markers -v --cov=packages/hfao --cov-fail-under=80
+
+  # SPEC §14.2: build the Docker images. Images are built, not pushed:
+  # pushing ghcr.io/f8n-ai/hfao-*:edge needs registry credentials that are
+  # not configured for this repository. The console image is not built
+  # because the SvelteKit console is out of v1 scope (SPEC §16 Q-11).
+  docker-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ cockpit, ingest, worker ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build docker/${{ matrix.image }}.Dockerfile
+        run: docker build -f docker/${{ matrix.image }}.Dockerfile -t ghcr.io/f8n-ai/hfao-${{ matrix.image }}:edge .

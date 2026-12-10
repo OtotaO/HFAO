@@ -17,17 +17,15 @@ in :mod:`hfao.compute.eval.runner`. Calibration lives in
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
-from msgspec import Struct
+from msgspec import Struct, field
 
 if TYPE_CHECKING:
     from hfao.schema.scores import Score
 
 
-@dataclass(frozen=True)
-class EvalContext:
+class EvalContext(Struct, frozen=True):
     """One eval trial's inputs.
 
     ``input`` and ``expected_output`` come from the dataset item; ``output`` is

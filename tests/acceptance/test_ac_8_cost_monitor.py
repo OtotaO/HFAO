@@ -4,7 +4,8 @@ Covers the §8.5 lines that pertain to the cost rollup engine and the monitor
 engine:
 
     - test_cost_rollup_pivot_by_user_and_model
-    - test_monitor_nl_to_sql_generation
+    - test_monitor_nl_to_sql_generation (keyword template, plus the
+      judge-backed path in test_monitor_nl_to_sql_llm_path)
     - test_monitor_fires_on_threshold
 
 Plus per-piece coverage of the keyword-template generator, alert dispatch,
@@ -14,12 +15,16 @@ webhook delivery error capture, idempotent refresh, and the
 
 from __future__ import annotations
 
+import json
+import types
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hfao.compute.causal import judge as judge_mod
+from hfao.compute.causal.judge import AnthropicJudge, HFJudge, OpenAIJudge
 from hfao.compute.cost import (
     CostRollupWorker,
     staleness,
@@ -29,7 +34,9 @@ from hfao.compute.cost import (
 )
 from hfao.compute.monitor import (
     KeywordTemplateGenerator,
+    LLMSQLGenerator,
     MonitorEngine,
+    TextCompleter,
     create_monitor,
     parse_window_seconds,
 )
@@ -195,6 +202,135 @@ def test_monitor_nl_to_sql_generation() -> None:
     default = gen.generate(description="anything else", window="1h")
     assert "count()" in default.sql
     assert default.matched_template == "default_count"
+
+
+class _StubCompleter:
+    """A judge with plain-text completion that records every prompt."""
+
+    model = "stub-judge"
+
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.calls: list[tuple[str, str]] = []
+
+    def complete(self, *, system: str, user: str) -> str:
+        self.calls.append((system, user))
+        return self.reply
+
+
+def test_monitor_nl_to_sql_llm_path(backend: DuckDBBackend) -> None:
+    """§8.4: NL→SQL sends the description to the configured judge with a
+    schema-constrained prompt, uses a valid reply, and falls back to the
+    keyword template on unsafe or malformed replies."""
+    sql = (
+        "SELECT avg(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS value "
+        "FROM events_current WHERE start_time >= now() - INTERVAL '1 HOUR'"
+    )
+    judge = _StubCompleter(json.dumps({"sql": sql}))
+    out = LLMSQLGenerator(judge=judge).generate(
+        description="error rate over the last hour", window="1h"
+    )
+    [(system, user)] = judge.calls
+    prompt = system + "\n" + user
+    assert "error rate over the last hour" in prompt
+    assert "1h" in prompt
+    assert "events_current" in prompt
+    assert "total_cost_usd" in prompt  # columns, not just table names
+    assert out.sql == sql
+    assert out.backend == "llm:stub-judge"
+    # The generated SQL is accepted by the read-only, project-scoped path.
+    backend.write_events(
+        [_obs(obs_id="o1", status="error", base_time=datetime.now(timezone.utc))]
+    )
+    rows = backend.execute_readonly_sql("p1", out.sql)
+    assert rows == [{"value": pytest.approx(1.0)}]
+
+    template = KeywordTemplateGenerator().generate(
+        description="error rate over the last hour", window="1h"
+    )
+    for bad in ("not json", json.dumps({"sql": "DELETE FROM events"})):
+        fb = LLMSQLGenerator(judge=_StubCompleter(bad)).generate(
+            description="error rate over the last hour", window="1h"
+        )
+        assert fb.backend.startswith("llm_fallback:")
+        assert fb.sql == template.sql
+
+
+def test_create_monitor_uses_configured_judge(
+    control: ControlPlane,
+    seeded_project: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§8.4: without an explicit generator, create_monitor asks the
+    configured judge; with no usable judge it uses the keyword template."""
+    sql = "SELECT count() AS value FROM events_current"
+    judge = _StubCompleter(json.dumps({"sql": sql}))
+    monkeypatch.setattr(judge_mod, "select_usable_judge", lambda _cfg: judge)
+    m = create_monitor(
+        control,
+        project_id=seeded_project,
+        name="llm",
+        nl_description="how many events",
+        threshold=1.0,
+        operator="gt",
+        window="1h",
+    )
+    assert len(judge.calls) == 1
+    assert "how many events" in judge.calls[0][1]
+    assert control.get_monitor(project_id=seeded_project, monitor_id=m["id"])[
+        "sql_query"
+    ] == sql
+
+    monkeypatch.setattr(judge_mod, "select_usable_judge", lambda _cfg: None)
+    m2 = create_monitor(
+        control,
+        project_id=seeded_project,
+        name="template",
+        nl_description="error rate",
+        threshold=1.0,
+        operator="gt",
+        window="1h",
+    )
+    assert control.get_monitor(project_id=seeded_project, monitor_id=m2["id"])[
+        "sql_query"
+    ] == KeywordTemplateGenerator().generate(description="error rate", window="1h").sql
+
+
+@pytest.mark.parametrize("judge_cls", [AnthropicJudge, OpenAIJudge, HFJudge])
+def test_provider_judges_send_nl_to_sql_prompt(judge_cls: type[Any]) -> None:
+    """Every real judge implements text completion, so LLMSQLGenerator
+    actually sends the NL description to the model (no network: the SDK
+    client is stubbed)."""
+    sent: list[Any] = []
+    reply = json.dumps({"sql": "SELECT 1 AS value FROM events_current"})
+
+    class _Msg:
+        content = reply
+
+    class _Choice:
+        message = _Msg()
+
+    class _Resp:
+        choices = [_Choice()]
+        content = [types.SimpleNamespace(type="text", text=reply)]
+
+    def _record(**kwargs: Any) -> _Resp:  # noqa: ANN401
+        sent.append(kwargs)
+        return _Resp()
+
+    client = types.SimpleNamespace(
+        messages=types.SimpleNamespace(create=_record),
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_record)),
+        chat_completion=_record,
+    )
+    judge = judge_cls(model="m")
+    judge._client = client  # noqa: SLF001 — stub the SDK client
+    assert isinstance(judge, TextCompleter)
+    out = LLMSQLGenerator(judge=judge).generate(description="p95 latency", window="5m")
+    assert out.backend == "llm:m"
+    assert out.sql == "SELECT 1 AS value FROM events_current"
+    assert "p95 latency" in json.dumps(sent[0])
+    assert "events_current" in json.dumps(sent[0])
 
 
 def test_parse_window_seconds() -> None:
@@ -396,8 +532,12 @@ def test_monitor_evaluate_all_enabled(
     assert results[0].monitor_id != disabled["id"]
 
 
-def test_monitor_create_persists_frozen_sql(control: ControlPlane, seeded_project: str) -> None:
+def test_monitor_create_persists_frozen_sql(
+    control: ControlPlane, seeded_project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The SQL on the persisted monitor row matches the generator's output."""
+    # Hermetic: no judge credentials in the environment can change the SQL.
+    monkeypatch.setattr(judge_mod, "select_usable_judge", lambda _cfg: None)
     monitor = create_monitor(
         control,
         project_id=seeded_project,

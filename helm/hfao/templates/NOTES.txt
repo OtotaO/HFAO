@@ -6,10 +6,11 @@ Ingest service:   {{ include "hfao.fullname" . }}-ingest
 Local access (port-forward):
 
   kubectl port-forward svc/{{ include "hfao.fullname" . }}-cockpit \
-      {{ .Values.cockpit.service.httpPort }}:{{ .Values.cockpit.service.httpPort }} \
-      {{ .Values.cockpit.service.mcpPort }}:{{ .Values.cockpit.service.mcpPort }}
+      {{ .Values.cockpit.service.httpPort }}:{{ .Values.cockpit.service.httpPort }}
   open http://localhost:{{ .Values.cockpit.service.httpPort }}            # cockpit
-  open http://localhost:{{ .Values.cockpit.service.mcpPort }}/mcp         # MCP
+
+  The MCP port ({{ .Values.cockpit.service.mcpPort }}) is exposed, but the cockpit image does not
+  start the MCP server yet.
 
   kubectl port-forward svc/{{ include "hfao.fullname" . }}-ingest \
       {{ .Values.ingest.service.port }}:{{ .Values.ingest.service.port }}
@@ -24,11 +25,18 @@ point at ClickHouse Cloud / Operator-managed ClickHouse, or override
 hot.backend=duckdb (single-binary shape; not recommended for K8s).
 {{- end }}
 
+{{- if not .Values.image.tag }}
+
+NOTE: no HFAO images are published yet. Unless you built and pushed the
+images yourself and set image.tag / imageIngest.tag, the pods will not pull.
+{{- end }}
+
 {{- if not .Values.control.dsn }}
 
 WARNING: control.dsn is not configured. The cockpit + ingest pods will fail
 to start without a reachable Postgres control plane. Set control.dsn to a
-postgresql:// URI.
+postgresql:// URI. Note that the Postgres control plane is not implemented
+yet (SPEC §16 Q-26, pending).
 {{- end }}
 
 See https://github.com/f8n-ai/hfao#deployment-shapes for the full deployment guide.

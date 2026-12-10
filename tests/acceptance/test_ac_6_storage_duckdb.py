@@ -4,10 +4,12 @@ Covers the DuckDB-side subset of §6.7:
 
     - backend write/read round-trip (parity scaffold)
     - readonly_sql rejects writes (§6.7)
-    - readonly_sql enforces project scope (§6.7)
+    - readonly_sql enforces project scope (§6.7), including qualified names
+      and table functions (§13.5)
 
-Retention, redaction, DuckLake warm-tier, and body offload tests live in
-later commits of Week 8 when those modules exist; see §15.2.
+Redaction lives in ``test_ac_6_redaction.py``; retention and body offload
+in their own ``test_ac_6_*`` files. The DuckLake warm-tier sync is deferred
+by §16 Q-13.
 """
 
 from __future__ import annotations
@@ -127,6 +129,15 @@ def test_duckdb_list_traces_rejects_dangerous_where(backend: DuckDBBackend) -> N
         backend.list_traces("p1", where_sql="1=1; DELETE FROM events")
     with pytest.raises(PermissionError):
         backend.list_traces("p1", where_sql="1=1 OR (DROP TABLE events)")
+    # Subqueries that escape the project scope or read files are rejected.
+    backend.write_events([_obs(project_id="p2", trace_id="t2", input="SECRET-P2")])
+    for escape in [
+        "(SELECT count(*) FROM main.events WHERE project_id = 'p2') > 0",
+        "(SELECT count(*) FROM main.events WHERE input LIKE 'SECRET%') > 0",
+        "(SELECT count(*) FROM read_csv('/etc/passwd', header=false)) > 0",
+    ]:
+        with pytest.raises(PermissionError):
+            backend.list_traces("p1", where_sql=escape)
 
 
 def test_duckdb_search_traces_text(backend: DuckDBBackend) -> None:
@@ -198,6 +209,36 @@ def test_readonly_sql_enforces_project_scope(backend: DuckDBBackend) -> None:
         "p1", "SELECT count() AS n FROM events_current WHERE project_id = 'p2'"
     )
     assert leak[0]["n"] == 0
+
+    # Schema/catalog-qualified names must not bypass the project scope:
+    # each either raises PermissionError or sees only p1's rows.
+    for qualified in [
+        "SELECT project_id FROM main.events_current",
+        "SELECT project_id FROM main.events",
+        "SELECT project_id FROM memory.main.events",
+        'SELECT project_id FROM "main"."events"',
+        "SELECT project_id FROM events WHERE trace_id IN "
+        "(SELECT trace_id FROM main.events WHERE project_id = 'p2')",
+    ]:
+        try:
+            rows = backend.execute_readonly_sql("p1", qualified)
+        except PermissionError:
+            continue
+        assert {r["project_id"] for r in rows} <= {"p1"}, qualified
+
+
+def test_readonly_sql_rejects_table_functions(backend: DuckDBBackend) -> None:
+    """§6.7 / §13.5: readonly SQL cannot read files or engine catalogs."""
+    backend.write_events([_obs()])
+    for bad in [
+        "SELECT * FROM read_csv('/etc/passwd', header=false)",
+        "SELECT content FROM read_text('/etc/passwd')",
+        "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM duckdb_tables()",
+        "SELECT * FROM information_schema.tables",
+    ]:
+        with pytest.raises(PermissionError):
+            backend.execute_readonly_sql("p1", bad)
 
 
 def test_readonly_sql_rejects_writes(backend: DuckDBBackend) -> None:
@@ -307,3 +348,60 @@ def test_control_plane_annotation_queue_crud(tmp_path: Path) -> None:
     # Re-enqueue is idempotent on the (queue, trace, observation) key.
     cp.enqueue_annotation_item(queue_id=q["id"], trace_id="t2", observation_id="o9")
     assert len(cp.list_annotation_items(queue_id=q["id"])) == 2
+
+
+def test_duckdb_search_traces_text_escapes_like_wildcards(backend: DuckDBBackend) -> None:
+    """§9.2 keyword search matches '%', '_' and '\\' literally (Q-36)."""
+    backend.write_events(
+        [
+            _obs(trace_id="t1", observation_id="o1", input="hello"),
+            _obs(trace_id="t2", observation_id="o2", input="50% off"),
+            _obs(trace_id="t3", observation_id="o3", input="a_b"),
+            _obs(trace_id="t4", observation_id="o4", input="c:\\path"),
+        ]
+    )
+
+    def hits(q: str) -> set[str]:
+        return {h["trace_id"] for h in backend.search_traces_text("p1", q)}
+
+    assert hits("%") == {"t2"}
+    assert hits("_") == {"t3"}
+    assert hits("\\") == {"t4"}
+    assert hits("HELLO") == {"t1"}
+
+
+_LOCK_HOLDER = """
+import sys, time
+from hfao.storage.duckdb_backend import DuckDBBackend
+b = DuckDBBackend(sys.argv[1])
+b.init_schema()
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def test_duckdb_second_process_gets_clear_lock_error(tmp_path: Path) -> None:
+    """§6.1 single-file shape: a second opener gets an actionable error."""
+    import subprocess
+    import sys
+
+    import duckdb
+    from hfao.storage.duckdb_backend import DuckDBFileLockedError
+
+    db = tmp_path / "h.duckdb"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER, str(db)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "ready"
+        with pytest.raises(DuckDBFileLockedError) as exc:
+            DuckDBBackend(db)
+        assert str(db) in str(exc.value)
+        assert "another process" in str(exc.value)
+        assert isinstance(exc.value, duckdb.IOException)
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)

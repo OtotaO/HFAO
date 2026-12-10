@@ -23,6 +23,7 @@ import msgspec
 from msgspec import Struct, field
 
 from hfao.schema.events import Observation
+from hfao.schema.scores import Score
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +54,13 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("anthropic_key", re.compile(r"sk-ant-api03-[A-Za-z0-9_-]{93,}")),
     ("openai_key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    # The lookbehind (instead of a leading ``\b``) lets a match start only at
+    # the beginning of a local-part run, keeping the scan linear on long
+    # dotted/punctuated text with no ``@`` (a leading ``\b`` was O(n^2)).
+    (
+        "email",
+        re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    ),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
     ("cc", re.compile(r"\b\d(?:[ -]?\d){12,18}\b")),
     ("phone", re.compile(r"\+[1-9]\d{6,14}\b")),
@@ -103,16 +110,47 @@ class Redactor:
         return out
 
     def redact_observation(self, obs: Observation) -> Observation:
+        """Redact every free-text field that can carry user data.
+
+        Bodies, status message, tool-call arguments/results/errors, and the
+        values (not keys) of metadata, model parameters and tool definitions.
+        """
         if not self.config.enabled:
             return obs
         return msgspec.structs.replace(
             obs,
-            input=self.redact_text(obs.input) if obs.input else obs.input,
-            output=self.redact_text(obs.output) if obs.output else obs.output,
-            status_message=self.redact_text(obs.status_message)
-            if obs.status_message
-            else obs.status_message,
+            input=self._opt(obs.input),
+            output=self._opt(obs.output),
+            status_message=self._opt(obs.status_message),
+            tool_calls=[
+                msgspec.structs.replace(
+                    tc,
+                    arguments=self.redact_text(tc.arguments),
+                    result=self._opt(tc.result),
+                    error=self._opt(tc.error),
+                )
+                for tc in obs.tool_calls
+            ],
+            metadata=self._values(obs.metadata),
+            model_parameters=self._values(obs.model_parameters),
+            tool_definitions=self._values(obs.tool_definitions),
         )
+
+    def redact_score(self, score: Score) -> Score:
+        """Redact a score's free-text fields (judge comment, string value)."""
+        if not self.config.enabled:
+            return score
+        return msgspec.structs.replace(
+            score,
+            comment=self._opt(score.comment),
+            string_value=self._opt(score.string_value),
+        )
+
+    def _opt(self, text: str | None) -> str | None:
+        return self.redact_text(text) if text else text
+
+    def _values(self, d: dict[str, str]) -> dict[str, str]:
+        return {k: self.redact_text(v) for k, v in d.items()}
 
     # ---- internals ----
 

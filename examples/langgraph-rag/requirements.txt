@@ -1,0 +1,5 @@
+# hfao is not on PyPI yet: install it from this repository (`uv sync` at the
+# repo root, or `pip install -e .`).
+langgraph
+langchain-openai
+openinference-instrumentation-langchain

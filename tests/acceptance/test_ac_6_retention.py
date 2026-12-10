@@ -77,7 +77,7 @@ def test_retention_policy_crud_round_trip(control: ControlPlane) -> None:
     control.create_project_with_id(
         project_id="p1", workspace_id=ws["id"], slug="p1", name="p1"
     )
-    # Default fetch creates a row with defaults.
+    # Default fetch returns the §6.4 defaults (not persisted).
     policy = control.get_retention_policy(project_id="p1")
     assert policy["hot_days"] == 30
     assert policy["warm_days"] == 365

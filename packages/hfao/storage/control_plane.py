@@ -286,6 +286,13 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:24]}"
 
 
+def _like_escape(value: str) -> str:
+    """Escape ``value`` for a ``LIKE ... ESCAPE '\\'`` literal match."""
+    return (
+        value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+
+
 class ControlPlane:
     """SQLite-backed control plane.
 
@@ -299,7 +306,13 @@ class ControlPlane:
                 "Only sqlite:// DSNs are supported in v1 single-binary shape; "
                 "Postgres support ships with the Docker/K8s shape."
             )
-        path = dsn.removeprefix("sqlite:///")
+        prefix = "sqlite:///"
+        if not dsn.startswith(prefix) or not dsn[len(prefix) :]:
+            raise ValueError(
+                f"Malformed sqlite DSN {dsn!r}; expected sqlite:///relative/path.db, "
+                "sqlite:////absolute/path.db, or sqlite:///:memory:"
+            )
+        path = dsn[len(prefix) :]
         if path == ":memory:":
             self._path: str = ":memory:"
         else:
@@ -888,10 +901,18 @@ class ControlPlane:
         bodies_days: int = 90,
         enabled: bool = True,
     ) -> dict[str, Any]:
-        """Create or update the retention policy for a project."""
+        """Create or update the retention policy for a project.
+
+        Raises ``KeyError`` if ``project_id`` is not a known project.
+        """
         if min(hot_days, warm_days, bodies_days) < 0:
             raise ValueError("retention day-counts must be ≥ 0 (0 disables that tier)")
         with self._lock:
+            known = self._con.execute(
+                "SELECT 1 FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if known is None:
+                raise KeyError(f"unknown project {project_id!r}")
             self._con.execute(
                 "INSERT INTO retention_policies (project_id, hot_days, warm_days, "
                 "bodies_days, enabled, updated_at) "
@@ -914,14 +935,27 @@ class ControlPlane:
         return self.get_retention_policy(project_id=project_id)
 
     def get_retention_policy(self, *, project_id: str) -> dict[str, Any]:
-        """Get the retention policy for a project; create default on miss."""
+        """Get the retention policy for a project.
+
+        Read-only: on a miss this returns the §6.4 defaults **without
+        persisting them** (``updated_at`` is ``None``). The retention worker
+        skips projects with no stored policy, so a read must never create
+        one — that would schedule deletion as a side effect of looking.
+        """
         with self._lock:
             row = self._con.execute(
                 "SELECT * FROM retention_policies WHERE project_id = ?",
                 (project_id,),
             ).fetchone()
         if row is None:
-            return self.upsert_retention_policy(project_id=project_id)
+            return {
+                "project_id": project_id,
+                "hot_days": 30,
+                "warm_days": 365,
+                "bodies_days": 90,
+                "enabled": 1,
+                "updated_at": None,
+            }
         return dict(row)
 
     def list_retention_policies(self) -> list[dict[str, Any]]:
@@ -1436,21 +1470,30 @@ class ControlPlane:
         *,
         workspace_id: str,
         action: str,
-        target_contains: str,
+        target_contains: str = "",
+        target_prefix: str = "",
     ) -> str | None:
         """Return the actor of the most recent matching audit-log entry.
 
         Backs the auto-resolved ``subscriber_id="auto:prompt_owner:<name>"``
         path the routing engine uses: the latest ``create_prompt_version``
         actor on a prompt is the default owner subscriber.
+
+        ``target_prefix`` anchors the match at the start of ``target`` (so
+        project ``demo`` never matches ``my-demo/...``); ``target_contains``
+        matches anywhere after it. Both are literal: LIKE wildcards
+        (``%``, ``_``) and the escape character in them are escaped.
         """
+        pattern = _like_escape(target_prefix) + "%"
+        if target_contains:
+            pattern += _like_escape(target_contains) + "%"
         with self._lock:
             row = self._con.execute(
                 "SELECT actor FROM audit_log "
                 "WHERE workspace_id = ? AND action = ? "
-                "AND target LIKE ? "
+                "AND target LIKE ? ESCAPE '\\' "
                 "ORDER BY at DESC LIMIT 1",
-                (workspace_id, action, f"%{target_contains}%"),
+                (workspace_id, action, pattern),
             ).fetchone()
         return row["actor"] if row else None
 

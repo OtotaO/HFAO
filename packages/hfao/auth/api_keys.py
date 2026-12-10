@@ -16,7 +16,13 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from hfao.auth.rbac import Permission, Role, require_permission
+from hfao.auth.rbac import (
+    Permission,
+    PermissionDeniedError,
+    Role,
+    require_permission,
+    role_rank,
+)
 
 if TYPE_CHECKING:
     from hfao.storage.control_plane import ControlPlane
@@ -38,6 +44,34 @@ class APIKeyError(PermissionError):
     """Raised on invalid / revoked tokens or unauthorized issuance."""
 
 
+def _resolve_actor(
+    control: ControlPlane,
+    *,
+    actor_role: Role,
+    actor_key_id: str | None,
+    workspace_id: str,
+) -> Role:
+    """Return the role the actor may act with inside ``workspace_id``.
+
+    ``actor_key_id=None`` is the explicit out-of-band / bootstrap path and
+    trusts ``actor_role``. Otherwise the actor key must be a live key of
+    ``workspace_id`` (workspace isolation, §13.1) whose stored role equals
+    the claimed ``actor_role`` -- a caller cannot claim a role its key lacks
+    or act in a workspace its key does not belong to.
+    """
+    if actor_key_id is None:
+        return actor_role
+    for row in control.list_api_keys(workspace_id=workspace_id):
+        if row["id"] != actor_key_id:
+            continue
+        if row["revoked_at"] is not None:
+            raise APIKeyError("actor key is revoked")
+        if row["role"] != actor_role:
+            raise APIKeyError("actor role does not match the actor key")
+        return actor_role
+    raise APIKeyError("actor key does not belong to workspace")
+
+
 def issue(
     control: ControlPlane,
     *,
@@ -53,8 +87,26 @@ def issue(
     issue new keys (§13.2). ``actor_key_id`` is recorded as the audit actor;
     when issuance happens out-of-band (e.g. ``hfao up`` bootstrap), pass
     ``None`` and ``"bootstrap"`` is recorded.
+
+    When ``actor_key_id`` is given it must be a live key of ``workspace_id``
+    holding ``actor_role``. A key may never be issued above the actor's own
+    role (an ``admin`` cannot mint ``owner`` keys).
     """
-    require_permission(actor_role, Permission.API_KEY_ISSUE)
+    actor = _resolve_actor(
+        control,
+        actor_role=actor_role,
+        actor_key_id=actor_key_id,
+        workspace_id=workspace_id,
+    )
+    require_permission(actor, Permission.API_KEY_ISSUE)
+    try:
+        requested_rank = role_rank(role)
+    except ValueError as exc:
+        raise APIKeyError(f"unknown role {role!r}") from exc
+    if requested_rank > role_rank(actor):
+        raise PermissionDeniedError(
+            f"role {actor!r} cannot issue a key with role {role!r}"
+        )
     raw, meta = control.issue_api_key(
         workspace_id=workspace_id, role=role, name=name
     )
@@ -94,8 +146,27 @@ def revoke(
     workspace_id: str,
     key_id: str,
 ) -> None:
-    """Revoke ``key_id``. Requires ``api_key:revoke`` and records an audit row."""
-    require_permission(actor_role, Permission.API_KEY_REVOKE)
+    """Revoke ``key_id``. Requires ``api_key:revoke`` and records an audit row.
+
+    ``key_id`` must be a live key of ``workspace_id``; an unknown id, an
+    already-revoked key and another workspace's key all raise the same
+    :class:`APIKeyError` (so the call cannot probe for foreign key ids), and
+    nothing is revoked or audited.
+    """
+    actor = _resolve_actor(
+        control,
+        actor_role=actor_role,
+        actor_key_id=actor_key_id,
+        workspace_id=workspace_id,
+    )
+    require_permission(actor, Permission.API_KEY_REVOKE)
+    live = {
+        row["id"]
+        for row in control.list_api_keys(workspace_id=workspace_id)
+        if row["revoked_at"] is None
+    }
+    if key_id not in live:
+        raise APIKeyError(f"api key {key_id!r} not found in workspace")
     control.revoke_api_key(key_id)
     control.record_audit(
         workspace_id=workspace_id,

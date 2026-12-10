@@ -9,17 +9,16 @@ endpoint.
 It's deliberately tiny: we don't reimplement the OAuth flow, we just verify
 the token Gradio (or any other HF client) hands us.
 
-Used by:
-  - the cockpit ``settings`` tab to display the logged-in HF user;
-  - the MCP server, when the deployment opts into HF auth instead of bearer
-    PATs (a thin shim that maps the verified HF user to an
-    :class:`hfao.mcp_server.auth.Identity`).
+This is a standalone helper with **no consumer yet**: neither the cockpit
+nor the MCP server calls it. Mapping a verified HF user to a workspace and
+role (§9.3 mode 2, §13.1) needs the membership/session model of SPEC §16
+Q-35 (pending).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -57,6 +56,8 @@ def verify_token(
     http = client or httpx.Client(timeout=5.0)
     try:
         resp = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    except httpx.HTTPError as exc:
+        raise HFOAuthError(f"HF Hub unreachable: {exc}") from exc
     finally:
         if own:
             http.close()
@@ -64,14 +65,28 @@ def verify_token(
         raise HFOAuthError("HF token rejected (401)")
     if resp.status_code != 200:
         raise HFOAuthError(f"HF whoami failed: HTTP {resp.status_code}")
-    body: dict[str, Any] = resp.json()
-    orgs_field: list[dict[str, Any]] = list(body.get("orgs") or [])
+    try:
+        raw: object = resp.json()
+    except ValueError as exc:
+        raise HFOAuthError("HF whoami response is not valid JSON") from exc
+    if not isinstance(raw, dict):
+        raise HFOAuthError("HF whoami response is not a JSON object")
+    body = cast(dict[str, Any], raw)
+    name = body.get("name")
+    if not isinstance(name, str) or not name:
+        raise HFOAuthError("HF whoami response missing name")
+    orgs_raw: object = body.get("orgs")
+    orgs_field: list[object] = (
+        list(cast(list[object], orgs_raw)) if isinstance(orgs_raw, list) else []
+    )
     org_names = tuple(
-        str(o.get("name") or "") for o in orgs_field if o.get("name")
+        str(o["name"])
+        for o in (cast(dict[str, Any], x) for x in orgs_field if isinstance(x, dict))
+        if o.get("name")
     )
     email_value = body.get("email")
     return HFUser(
-        name=str(body.get("name", "")),
+        name=name,
         email=str(email_value) if email_value else None,
         is_pro=bool(body.get("isPro", False)),
         orgs=org_names,
