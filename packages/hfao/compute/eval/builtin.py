@@ -7,8 +7,8 @@ Eight evaluators land here:
   * ``json_schema_match`` — JSON Schema validation via ``jsonschema`` or a
     lightweight fallback when that optional dep is absent.
   * ``levenshtein_ratio`` — 1 - edit_distance / max(len) (pure-Python).
-  * ``llm_judge``         — judge-model rubric eval (reuses
-    :mod:`hfao.compute.causal.judge` backend).
+  * ``llm_judge``         — judge-model rubric eval (same provider chain
+    as :mod:`hfao.compute.causal.judge`, separate rubric-scoring call).
   * ``latency_p95``       — p95 of ``metadata['latencies_ms']`` if present.
   * ``cost_per_call``     — ``metadata['cost_usd']`` as a numeric score.
   * ``tool_use_correct``  — tool-call sequence equality vs ``expected_output``.
@@ -32,12 +32,13 @@ about the run it's part of).
 from __future__ import annotations
 
 import json
+import math
 import re
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from hfao.compute.eval.engine import EvalContext, Evaluator, register
 from hfao.schema.scores import Score
@@ -61,6 +62,24 @@ def _empty_score(name: str, comment: str) -> Score:
         comment=comment,
         timestamp=_now(),
     )
+
+
+def canonical_text(value: Any) -> str:
+    """Canonical text for equality checks, symmetric on both sides.
+
+    Strings that look like JSON (same rule as the runner's ``maybe_json``)
+    are parsed first, so ``'{"a":1}'`` and the dict ``{"a": 1}`` (or a quoted
+    JSON string and its bare value) canonicalise identically.
+    """
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped[0] not in '{["':
+            return stripped
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+    return _norm(value)
 
 
 def _norm(value: Any) -> str:
@@ -290,28 +309,200 @@ _JUDGE_SYSTEM_PROMPT = (
 )
 
 
+@runtime_checkable
+class RubricJudge(Protocol):
+    """Judge backend for rubric scoring (the ``llm_judge`` evaluator).
+
+    Distinct from the causal :class:`~hfao.compute.causal.judge.Judge`
+    protocol, whose ``attribute`` call carries the causal-attribution system
+    prompt and a trace payload. ``score`` sends the caller's system + user
+    prompts verbatim and returns the model's raw reply text.
+    """
+
+    model: str
+
+    def score(self, system_prompt: str, user_prompt: str) -> str: ...
+
+
+@dataclass
+class DeterministicRubricJudge:
+    """Network-free rubric judge for tests / CI and the no-provider fallback.
+
+    It cannot read a rubric, so it grades the only thing it can check
+    deterministically: canonicalised equality of ``output`` against
+    ``expected_output`` (1.0 / 0.0). Without an ``expected_output`` it
+    returns ``value: null`` rather than inventing a grade.
+    """
+
+    model: str = "deterministic-judge"
+
+    def score(self, system_prompt: str, user_prompt: str) -> str:
+        del system_prompt
+        try:
+            payload = json.loads(user_prompt)
+        except json.JSONDecodeError:
+            return json.dumps({"value": None, "reason": "unparsable judge prompt"})
+        if not isinstance(payload, dict):
+            return json.dumps({"value": None, "reason": "unparsable judge prompt"})
+        fields = cast("dict[str, Any]", payload)
+        expected = fields.get("expected_output")
+        if expected is None:
+            return json.dumps(
+                {
+                    "value": None,
+                    "reason": (
+                        "deterministic judge cannot grade a rubric without "
+                        "expected_output"
+                    ),
+                }
+            )
+        ok = canonical_text(fields.get("output")) == canonical_text(expected)
+        return json.dumps(
+            {
+                "value": 1.0 if ok else 0.0,
+                "reason": (
+                    "deterministic judge: output equals expected_output"
+                    if ok
+                    else "deterministic judge: output differs from expected_output"
+                ),
+            }
+        )
+
+
+@dataclass
+class AnthropicRubricJudge:
+    model: str
+
+    _client: Any = field(default=None, init=False, repr=False)
+
+    def _ensure_client(self) -> Any:
+        if self._client is None:
+            import anthropic  # type: ignore[import-not-found]  # optional dep
+
+            self._client = anthropic.Anthropic()  # pyright: ignore[reportUnknownMemberType]
+        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+    def score(self, system_prompt: str, user_prompt: str) -> str:
+        resp = self._ensure_client().messages.create(
+            model=self.model,
+            max_tokens=1024,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+        pieces: list[str] = []
+        for block in getattr(resp, "content", []) or []:
+            text = getattr(block, "text", None)
+            if text:
+                pieces.append(str(text))
+        return "".join(pieces)
+
+
+@dataclass
+class OpenAIRubricJudge:
+    model: str
+
+    _client: Any = field(default=None, init=False, repr=False)
+
+    def _ensure_client(self) -> Any:
+        if self._client is None:
+            import openai  # type: ignore[import-not-found]  # optional dep
+
+            self._client = openai.OpenAI()  # pyright: ignore[reportUnknownMemberType]
+        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+    def score(self, system_prompt: str, user_prompt: str) -> str:
+        resp = self._ensure_client().chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+        )
+        return str(resp.choices[0].message.content or "")
+
+
+@dataclass
+class HFRubricJudge:
+    """HF Inference Provider chat completion."""
+
+    model: str
+
+    _client: Any = field(default=None, init=False, repr=False)
+
+    def _ensure_client(self) -> Any:
+        if self._client is None:
+            from huggingface_hub import InferenceClient
+
+            self._client = InferenceClient()
+        return self._client
+
+    def score(self, system_prompt: str, user_prompt: str) -> str:
+        resp = self._ensure_client().chat_completion(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=1024,
+        )
+        return str(resp.choices[0].message.content or "")
+
+
+def as_rubric_judge(judge: object) -> RubricJudge | None:
+    """Adapt ``judge`` to the :class:`RubricJudge` protocol.
+
+    Objects that already implement ``score`` are returned unchanged. The
+    causal-attribution judges from :mod:`hfao.compute.causal.judge` (what
+    :func:`~hfao.compute.causal.judge.select_judge` returns) are mapped to
+    the rubric judge for the same provider + model. Anything else → ``None``.
+    """
+    if isinstance(judge, RubricJudge):
+        return judge
+    from hfao.compute.causal.judge import (
+        AnthropicJudge,
+        DeterministicJudge,
+        HFJudge,
+        OpenAIJudge,
+    )
+
+    if isinstance(judge, AnthropicJudge):
+        return AnthropicRubricJudge(model=judge.model)
+    if isinstance(judge, OpenAIJudge):
+        return OpenAIRubricJudge(model=judge.model)
+    if isinstance(judge, HFJudge):
+        return HFRubricJudge(model=judge.model)
+    if isinstance(judge, DeterministicJudge):
+        return DeterministicRubricJudge(model=judge.model)
+    return None
+
+
 @dataclass
 class LLMJudgeEvaluator(Evaluator):
     """LLM-judge eval. ``rubric`` is either passed in or read from
     ``ctx.metadata['rubric']``.
+
+    ``judge`` may be a :class:`RubricJudge` or one of the causal judges (it
+    is adapted via :func:`as_rubric_judge`). When omitted, the provider chain
+    of :func:`~hfao.compute.causal.judge.select_judge` picks the backend.
     """
 
     rubric: str = ""
-    judge: Judge | None = None
+    judge: RubricJudge | Judge | None = None
     name: str = "llm_judge"
     version: str = "v1"
-    _resolved_judge: Judge | None = field(default=None, init=False, repr=False)
+    _resolved_judge: RubricJudge | None = field(default=None, init=False, repr=False)
 
-    def _ensure_judge(self) -> Judge:
+    def _ensure_judge(self) -> RubricJudge | None:
         if self._resolved_judge is not None:
             return self._resolved_judge
         if self.judge is not None:
-            self._resolved_judge = self.judge
+            self._resolved_judge = as_rubric_judge(self.judge)
             return self._resolved_judge
         from hfao.compute.causal.judge import select_judge
         from hfao.config import HFAOConfig
 
-        self._resolved_judge = select_judge(HFAOConfig.from_env())
+        self._resolved_judge = as_rubric_judge(select_judge(HFAOConfig.from_env()))
         return self._resolved_judge
 
     def __call__(self, ctx: EvalContext) -> Score:
@@ -320,13 +511,29 @@ class LLMJudgeEvaluator(Evaluator):
             return _empty_score(self.name, "no rubric provided")
         prompt = _render_judge_prompt(ctx, rubric)
         judge = self._ensure_judge()
+        if judge is None:
+            model = getattr(self.judge, "model", None)
+            return Score(
+                project_id="",
+                trace_id="",
+                observation_id=None,
+                name=self.name,
+                value=None,
+                source="LLM_JUDGE",
+                comment=(
+                    f"judge {type(self.judge).__name__} does not support "
+                    "rubric scoring"
+                ),
+                judge_model=str(model) if model is not None else None,
+                timestamp=_now(),
+            )
         value, reason = _ask_judge(judge, prompt)
         return Score(
             project_id="",
             trace_id="",
             observation_id=None,
             name=self.name,
-            value=max(0.0, min(1.0, value)),
+            value=max(0.0, min(1.0, value)) if value is not None else None,
             source="LLM_JUDGE",
             comment=reason,
             judge_model=judge.model,
@@ -346,26 +553,41 @@ def _render_judge_prompt(ctx: EvalContext, rubric: str) -> str:
     )
 
 
-def _ask_judge(judge: Judge, prompt: str) -> tuple[float, str]:
-    """Call the judge via its existing ``attribute`` protocol.
+def _ask_judge(judge: RubricJudge, prompt: str) -> tuple[float | None, str]:
+    """Send the rubric prompt to ``judge`` and parse its ``{value, reason}`` reply.
 
-    We piggy-back on the causal judge's request shape rather than introducing a
-    second LLM-call surface: ``attribute(observations, candidates)`` already
-    encodes "score this trajectory, return JSON". We map the rubric+ctx into
-    a one-observation pseudo-trace; the judge returns hypothesis confidence,
-    which is our 0..1 value.
+    A judge exception, an unparsable reply, or a missing / non-numeric
+    ``value`` yields ``value=None`` with the reason in the comment — never a
+    fabricated grade.
     """
-    from hfao.compute.causal.judge import JudgeHypothesis
-
-    # Use the deterministic-judge path when no real backend is available.
     try:
-        result: list[JudgeHypothesis] = judge.attribute([], [])
-    except Exception as exc:  # noqa: BLE001 — judge failure → 0.0 with reason
-        return 0.0, f"judge error: {exc!s}"
-    if result:
-        h = result[0]
-        return h.confidence, h.reason or prompt[:80]
-    return 0.5, "judge returned no hypotheses; defaulting to 0.5"
+        raw = judge.score(_JUDGE_SYSTEM_PROMPT, prompt)
+    except Exception as exc:  # noqa: BLE001 — judge failure → None with reason
+        return None, f"judge error: {exc!s}"
+    text = str(raw).strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[len("json") :]
+        text = text.strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None, f"unparsable judge reply: {text[:80]!r}"
+    if not isinstance(payload, dict):
+        return None, f"unparsable judge reply: {text[:80]!r}"
+    fields = cast("dict[str, Any]", payload)
+    reason = str(fields.get("reason") or "")
+    raw_value = fields.get("value")
+    if raw_value is None or isinstance(raw_value, bool):
+        return None, reason or "judge returned no value"
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        return None, f"judge value not numeric: {raw_value!r}"
+    if not math.isfinite(value):
+        return None, f"judge value not finite: {raw_value!r}"
+    return value, reason
 
 
 # --------------------------------------------------------------------------- #
@@ -574,7 +796,14 @@ register("tool_use_correct", lambda: ToolUseCorrect())
 
 
 __all__ = [
+    "AnthropicRubricJudge",
     "CostPerCall",
+    "DeterministicRubricJudge",
+    "HFRubricJudge",
+    "OpenAIRubricJudge",
+    "RubricJudge",
+    "as_rubric_judge",
+    "canonical_text",
     "ExactMatch",
     "JSONSchemaMatch",
     "LLMJudgeEvaluator",

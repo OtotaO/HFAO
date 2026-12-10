@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from hfao.compute.causal.judge import DeterministicJudge, JudgeHypothesis
+from hfao.compute.causal.judge import DeterministicJudge
 from hfao.compute.eval import (
     EvalContext,
     apply_bias,
@@ -180,8 +180,8 @@ def test_llm_judge_evaluator_uses_injected_judge() -> None:
     class StubJudge:
         model = "stub-judge"
 
-        def attribute(self, _obs, _cands):
-            return [JudgeHypothesis(observation_id="x", confidence=0.85, reason="good")]
+        def score(self, _system: str, _user: str) -> str:
+            return '{"value": 0.85, "reason": "good"}'
 
     ev = LLMJudgeEvaluator(rubric="Is the answer concise?", judge=StubJudge())
     score = ev(EvalContext(input="x", output="Paris", expected_output="Paris"))
