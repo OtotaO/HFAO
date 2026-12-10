@@ -353,3 +353,75 @@ def test_ci_builds_every_python_image() -> None:
         assert f"docker/{name}.Dockerfile" in builds or (templated and name in matrix), (
             f"no CI build for docker/{name}.Dockerfile"
         )
+
+
+# --------------------------------------------------------------------------- #
+# README / CHANGELOG say what the tree does
+# --------------------------------------------------------------------------- #
+
+README = REPO / "README.md"
+CHANGELOG = REPO / "CHANGELOG.md"
+
+
+def _code_blocks(text: str) -> list[str]:
+    return re.findall(r"```[a-z]*\n(.*?)```", text, re.DOTALL)
+
+
+def _wheel_packages() -> list[str]:
+    text = (REPO / "pyproject.toml").read_text()
+    block = re.search(
+        r"^\[tool\.hatch\.build\.targets\.wheel\]\s*\npackages = \[(.*?)\]",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert block is not None
+    return re.findall(r'"([^"]+)"', block.group(1))
+
+
+def test_readme_quickstart_does_not_promise_a_pip_install() -> None:
+    """README's quickstart was `pip install hfao && hfao up`; the wheel does
+    not ship apps/ (the cockpit `hfao up` imports) and nothing is published."""
+    if any(p == "apps" or p.startswith("apps/") for p in _wheel_packages()):
+        pytest.skip("the wheel ships the cockpit; a pip quickstart could work")
+    for block in _code_blocks(README.read_text()):
+        for line in block.splitlines():
+            cmd = line.split("#", 1)[0]
+            assert not re.search(r"\bpip install hfao\b", cmd), line
+
+
+def test_readme_clickhouse_compose_command_uses_the_overlay() -> None:
+    """README listed `docker compose up` as the ClickHouse + Postgres shape;
+    that command boots the DuckDB base file."""
+    rows = [
+        line
+        for line in README.read_text().splitlines()
+        if "docker compose" in line and "ClickHouse" in line
+    ]
+    assert rows, "README: no ClickHouse Compose shape listed"
+    for row in rows:
+        assert "docker-compose.clickhouse.yml" in row, row
+
+
+def test_readme_warm_tier_does_not_claim_a_ducklake_catalog() -> None:
+    """No DuckLake catalog is written (storage/ducklake_warm.py is empty;
+    SPEC §16 Q-13 defers it to v1.1)."""
+    assert "via the standard DuckLake catalog" not in README.read_text()
+
+
+def test_changelog_does_not_mark_an_untagged_version_released() -> None:
+    """CHANGELOG dated [1.0.0] as a "First public, installable cut" while
+    README says nothing has been tagged or published."""
+    readme = README.read_text()
+    if "No version has been tagged, released or published yet" not in readme:
+        pytest.skip("README no longer says nothing is released")
+    for heading in re.findall(r"^## \[(\d+\.\d+\.\d+)\](.*)$", CHANGELOG.read_text(), re.M):
+        version, rest = heading
+        assert "unreleased" in rest.lower() or "not tagged" in rest.lower(), (
+            f"CHANGELOG [{version}] reads as released: {rest!r}"
+        )
+
+
+def test_changelog_references_no_missing_runbook() -> None:
+    text = CHANGELOG.read_text()
+    if re.search(r"see the release runbook", text):
+        assert list(REPO.rglob("*runbook*")), "CHANGELOG cites a runbook that does not exist"

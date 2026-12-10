@@ -78,9 +78,11 @@ PermissionDeniedError role 'member' lacks permission 'api_key:issue'
   [`serve_mcp.py`](mcp.md#starting-it). The cockpit's Settings tab lists keys
   but cannot create or revoke them.
 
-`actor_role` is an argument supplied by the caller. `issue` and `revoke` check
-it against the role matrix, but they cannot know whether it is true: code that
-calls them is trusted to pass the real role of whoever is acting.
+`actor_role` is an argument supplied by the caller. With `actor_key_id` set,
+`issue` and `revoke` require that key to be a live key of `workspace_id` whose
+stored role equals `actor_role`, and `issue` refuses a role ranked above the
+actor's. With `actor_key_id=None` (the bootstrap path) the caller is trusted.
+`revoke` only revokes live keys of `workspace_id`. *(read)*
 
 ## Roles and permissions
 

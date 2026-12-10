@@ -7,23 +7,62 @@ discipline laid out in [SPEC §15.1](SPEC.md).
 
 ## [Unreleased]
 
-Open §16 questions Q-18 (proactive anomaly surfacing), Q-19 (insight routing
-intelligence), Q-20 (Stage 2 counterfactual replay reorder) are filed with
-proposed defaults, gated on human greenlight. M3 deep-differentiation work —
-counterfactual replay (Stage 2), the Helm chart, and the marquee framework
-examples — is in progress and tracked against [SPEC §15](SPEC.md).
+Nothing has been tagged, released or published yet (see [1.0.0] below).
 
-## [1.0.0] — 2026-06-06 — Public release packaging
+### On `main` since the 1.0.0 packaging prep
 
-First public, installable cut. This is a packaging-and-onboarding release on
-top of the M2 feature set: it makes `pip install hfao` and the closed
-eval-trace loop runnable by anyone, with no API keys and no cloud account.
-The M3 deep-differentiation items above remain in progress — this release does
-**not** claim them as done.
+- Stage 2 counterfactual replay with three Tier-1 drivers (§8.1, Q-20).
+- Anomaly insights: `Insight` schema, `AnomalyEngine`, cockpit/MCP surfaces
+  (Q-18).
+- Insight routing: `InsightRouter` and the `Subscription` model (Q-19).
+- Helm chart and Docker Compose shapes (§6.1).
+- Seven example apps, the §14.3 perf gates (`tests/perf`, `make perf`) and
+  the mkdocs-material docs site (Q-7).
 
-**Test gate at v1.0.0:** 270 passed / 6 skipped on the non-acceptance suite
-(`uv run pytest -m "not acceptance"`); the skips are the ClickHouse
-testcontainer + optional Presidio paths.
+### Fixed
+
+- A subsystem audit against SPEC.md; each fix carries a regression test and
+  cites its SPEC section (`git log`). Highlights: the ingest server entry
+  point (it answered HTTP 500 to every request), OTLP/JSON hex ids, MCP role
+  checks and read-only gating, project scoping of user SQL, `llm_judge`
+  sending the rubric, exact `paired_t` / `sign_test` p-values.
+- Deployment: runtime packages the code imports directly are declared in
+  `pyproject.toml`; the Python Dockerfiles build and their entrypoints run a
+  real command; the ClickHouse DSN uses the HTTP port; the Helm chart's
+  defaults are honest; CI runs the §14.1 coverage gate and builds the images.
+
+### Resolved §16 questions
+
+- **Q-20** (2026-06-03) — Stage 2 counterfactual replay pulled forward.
+- **Q-18** (2026-06-04) — proactive anomaly surfacing.
+- **Q-19** (2026-06-04) — insight routing intelligence.
+
+### Filed (pending a ruling)
+
+- **Q-22 … Q-40** — gaps found by the audit whose fix needs a decision the
+  spec does not make (ingest auth, Compose/DuckDB ownership, Postgres control
+  plane, where workers run, cockpit auth, and others). They are listed in
+  [SPEC §16](SPEC.md) with proposed defaults and are not implemented.
+
+What still does not work is listed in
+[docs/known-limitations.md](docs/known-limitations.md).
+
+**Test gate:** 737 passed / 6 skipped / 1 xfailed (83.9% coverage) on the §14.1 hard gate
+(`uv run pytest tests/acceptance --strict-markers -v --cov=packages/hfao
+--cov-fail-under=80`); the skips are ClickHouse and optional Presidio paths.
+
+## [1.0.0] — unreleased (packaging prepared 2026-06-06; not tagged or published)
+
+Prepared as the first public, installable cut: a packaging-and-onboarding
+step on top of the M2 feature set, aimed at making the closed eval-trace loop
+runnable with no API keys and no cloud account. It has not been tagged or
+published, so `pip install hfao` does not work yet. The M3
+deep-differentiation items were still in progress when this entry was
+written — it does **not** claim them as done.
+
+**Test gate when this entry was written:** 270 passed / 6 skipped on the full
+suite. (The command was recorded as `uv run pytest -m "not acceptance"`; no
+test carries an `acceptance` marker, so that expression selects every test.)
 
 ### Added
 
@@ -38,22 +77,26 @@ testcontainer + optional Presidio paths.
 - **`scripts/demo_seed_eval.py`** — idempotent seeder for the demo's
   deterministic `goldens` dataset (`expected_output == input`). Inlines the
   project/workspace bootstrap so it has no dependency on the non-packaged
-  `apps/` tree and runs from a bare `pip install hfao`.
+  `apps/` tree.
 
 ### Packaging
 
-- Confirmed `pyproject.toml` is publish-ready: distribution name `hfao`,
-  version `1.0.0`, runtime dependencies pinned to floors, the `hfao` console
-  script entry point, and the `presidio` / `dev` extras. The wheel ships
-  `packages/hfao` (the `apps/` cockpit tree stays a source-checkout concern,
-  as before).
+- `pyproject.toml`: distribution name `hfao`, version `1.0.0`, runtime
+  dependencies pinned to floors, the `hfao` console script entry point, and
+  the `presidio` / `dev` extras. The wheel ships `packages/hfao` only; the
+  `apps/` cockpit tree is a source-checkout concern, so `hfao up` needs a
+  checkout. (Several directly imported packages were later found to be
+  undeclared, which broke a clean wheel install; fixed under [Unreleased].)
 
 ### Not in this release (owner credentials / irreversible)
 
-- No PyPI upload, no `git tag v1.0.0`, no Hugging Face Space deploy. Those
-  steps need the owner's publishing credentials; see the release runbook.
+- No PyPI upload, no `git tag v1.0.0`, no Hugging Face Space deploy, no
+  container images pushed. Each needs the owner's credentials: build with
+  `uv build` and upload to PyPI, tag the release commit `v1.0.0`, push the
+  `ghcr.io/f8n-ai/hfao-*` images, and deploy the Space. There is no release
+  runbook in this repository.
 
-## [0.5.0] — 2026-06-02 — M2: Phase 1 feature parity + Experiment primitive
+## [0.5.0] — 2026-06-02 — M2: Phase 1 feature parity + Experiment primitive (milestone; not tagged)
 
 The closed eval-trace loop is operational end-to-end. Every §15.2 Week-1
 through Week-8 line is on `main` except the Q-10a-gated experiment runner,
@@ -143,13 +186,13 @@ The audit trail of every design decision since launch lives in §16.1:
 - **Q-14** (2026-04-19) — AgentXAgent stays in a separate repo.
 - **Q-17** (2026-05-29) — Week 6 ordering.
 
-### Filed (pending greenlight)
+### Filed (pending greenlight at the time; all three resolved since, see [Unreleased])
 
 - **Q-18** — proactive anomaly surfacing (`Insight` schema + `AnomalyEngine`).
 - **Q-19** — insight routing intelligence (`Subscription` model).
 - **Q-20** — pull Stage 2 counterfactual replay forward from Week 11.
 
-## [0.1.0] — M1: Walking skeleton
+## [0.1.0] — M1: Walking skeleton (milestone; not tagged)
 
 Initial release. OTLP ingest, DuckDB hot tier, cockpit renders a trace,
 MCP returns `list_traces` / `get_trace`, single-binary deploy via

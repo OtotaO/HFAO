@@ -26,7 +26,7 @@ into a pass/fail gate for CI.
 | `regex_match` | 1.0 if the pattern is found in the output | `metadata["pattern"]` |
 | `json_schema_match` | 1.0 if the output validates against a JSON Schema. Uses `jsonschema` when installed, otherwise a minimal `type` / `required` check | `metadata["schema"]`, else `expected_output` |
 | `levenshtein_ratio` | similarity between output and expected output, 0–1 | `output`, `expected_output` |
-| `llm_judge` | see [the caveat below](#llm_judge-does-not-send-the-rubric) | `metadata["rubric"]` |
+| `llm_judge` | 0–1 from a model graded on a rubric ([details](#llm_judge)) | `metadata["rubric"]` |
 | `latency_p95` | 1.0 at or under 1000 ms, falling linearly to 0.0 at twice that | `metadata["latencies_ms"]` or `metadata["duration_ms"]` |
 | `cost_per_call` | higher when further under a 0.05 USD budget; 0.0 above it | `metadata["cost_usd"]` |
 | `tool_use_correct` | longest common subsequence of tool names ÷ longest sequence | `metadata["actual_tool_calls"]`, `expected_output["tool_calls"]` or `metadata["expected_tool_calls"]` |
@@ -163,52 +163,22 @@ the exit status fail the job. Options are listed in the
 [CLI reference](reference/cli.md#hfao-eval-run). The same run is available to
 agents as the MCP tool [`run_eval`](reference/mcp-tools.md).
 
-## `llm_judge` does not send the rubric
+## `llm_judge`
 
-`llm_judge` requires a rubric (`metadata["rubric"]`), and builds a prompt from
-the rubric, input, output and expected output — but the prompt is not passed
-to the judge. The evaluator calls `judge.attribute([], [])` and uses the first
-returned confidence as the score. Demonstrated with a judge that records its
-arguments:
+`llm_judge` requires a rubric (`metadata["rubric"]`, or `rubric=` on
+`LLMJudgeEvaluator`). It renders the rubric, input, output and expected output
+into a prompt and sends it, with a fixed system prompt, to a rubric judge
+(`score(system_prompt, user_prompt) -> str`). The reply is parsed as
+`{"value": ..., "reason": ...}`. A judge error, an unparsable reply or a
+missing value gives `Score.value = None` with the reason in `comment`.
+*(read)*
 
-```python
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-
-from hfao.compute.causal.judge import JudgeHypothesis
-from hfao.compute.eval import EvalContext
-from hfao.compute.eval.builtin import LLMJudgeEvaluator
-from hfao.schema.events import Observation
-
-
-@dataclass
-class RecordingJudge:
-    model: str = "recording"
-    calls: list[tuple[int, int]] = field(default_factory=list)
-
-    def attribute(
-        self, observations: Sequence[Observation], candidates: Sequence[Observation]
-    ) -> list[JudgeHypothesis]:
-        self.calls.append((len(observations), len(candidates)))
-        return [JudgeHypothesis(observation_id="x", confidence=0.8, reason="fixed")]
-
-
-judge = RecordingJudge()
-evaluator = LLMJudgeEvaluator(rubric="Is the answer polite?", judge=judge)
-good = evaluator(EvalContext(input="hi", output="Hello, happy to help!"))
-bad = evaluator(EvalContext(input="hi", output="Go away."))
-print(good.value, bad.value, good.source, good.judge_model)
-print(judge.calls)
-```
-
-```text
-0.8 0.8 LLM_JUDGE recording
-[(0, 0), (0, 0)]
-```
-
-Until that is fixed, an `llm_judge` score does not reflect the output being
-judged. If you need a model-graded metric today, register your own evaluator
-that calls your model and returns a `Score` with `source="LLM_JUDGE"`.
+The judge follows the configured provider (`HFAO_JUDGE_PROVIDER` /
+`HFAO_JUDGE_MODEL`); a causal judge passed in is adapted to the rubric judge
+for the same provider and model. `DeterministicRubricJudge` is the
+network-free judge for tests: it cannot read a rubric, so it grades
+canonicalised equality with the expected output and returns `None` when
+there is none.
 
 ## Online sampling
 

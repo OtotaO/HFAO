@@ -42,7 +42,7 @@ Every observability primitive HFAO stores — traces, observations, scores, caus
 
 ### 3. Closed eval-trace loop
 
-Traces → dataset items → evaluator inputs → scores → monitor triggers → traces, in **one system with one schema**, not glued across three SaaS products. A failed production trace becomes a golden-set item with one click in the cockpit (or one `hfao` CLI call). The next eval run scores against it. A regression flips a monitor. The monitor's alert links back to the trace it's protecting against.
+Traces → dataset items → evaluator inputs → scores → monitor triggers → traces, in **one system with one schema**. A failed production trace can become a golden-set item from Python (`ControlPlane.add_dataset_item`); the cockpit has no "Add to dataset" button yet. The next eval run scores against it. A regression flips a monitor. The monitor's alert links back to the trace it's protecting against.
 
 ---
 
@@ -54,10 +54,10 @@ Traces → dataset items → evaluator inputs → scores → monitor triggers �
 |---|---|---|
 | **Causal attribution** ([§8.1](SPEC.md)) | Ranked decisive-error hypotheses per failing trace with confidence + evidence + per-edge `replay_supported` flag. *Hypotheses, not verdicts.* | `hfao.compute.causal` |
 | **Eval engine** ([§8.2](SPEC.md)) | 8 built-in evaluators (`exact_match`, `regex_match`, `json_schema_match`, `levenshtein_ratio`, `llm_judge`, `latency_p95`, `cost_per_call`, `tool_use_correct`) + CI gates + judge calibration | `hfao.compute.eval` |
-| **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot, refreshed every 60s | `hfao.compute.cost` |
+| **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot (the 60s refresh worker is not started by any entrypoint yet, §16 Q-28) | `hfao.compute.cost` |
 | **NL→SQL monitors** ([§8.4](SPEC.md)) | "Alert when error rate > 5% over 1h" → frozen SQL → threshold breach → webhook | `hfao.compute.monitor` |
 | **Cockpit** ([§10](SPEC.md)) | Single-file Gradio UI: Home, Traces, Trace detail, Live tail, Datasets, Prompts, Evals, Annotations, Monitors, Costs, Settings, Ask HFAO | `apps/cockpit/cockpit.py` |
-| **MCP server** ([§9](SPEC.md)) | FastMCP Streamable HTTP at `:4319/mcp` — every read tool + gated `score_observation` write | `hfao.mcp_server` |
+| **MCP server** ([§9](SPEC.md)) | FastMCP Streamable HTTP at `:4319/mcp` — read tools plus role-gated write tools; started separately ([docs/mcp.md](docs/mcp.md)) | `hfao.mcp_server` |
 | **Retention** ([§6.4](SPEC.md)) | Per-project hot-tier + body purge on a configurable cadence | `hfao.compute.retention` |
 
 ### Deployment shapes
@@ -66,20 +66,26 @@ One codebase. Three shapes per [SPEC §6.1](SPEC.md):
 
 | Shape | Hot tier | Control plane | Warm tier |
 |---|---|---|---|
-| **Single-file (HF Space)** — `pip install hfao && hfao up` ([not yet on PyPI](#quickstart)) | DuckDB embedded | SQLite | optional HF Buckets via DuckLake |
-| **Docker Compose** — `docker compose up` | ClickHouse | Postgres | HF Buckets via DuckLake |
-| **Kubernetes** (Helm chart) | ClickHouse Cloud | managed Postgres | HF Buckets / S3 / R2 |
+| **Single-file** — `PYTHONPATH=. uv run hfao up` from a source checkout ([Quickstart](#quickstart)) | DuckDB embedded | SQLite | manual Parquet export |
+| **Docker Compose, DuckDB** — `docker compose up` | DuckDB embedded | SQLite | manual Parquet export |
+| **Docker Compose, ClickHouse** — `docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up` | ClickHouse | Postgres (not implemented yet, §16 Q-26) | manual Parquet export |
+| **Kubernetes** (Helm chart; no published images yet) | ClickHouse Cloud | managed Postgres (not implemented yet, §16 Q-26) | manual Parquet export |
+
+The DuckLake catalog and automatic warm-tier sync arrive in v1.1 (§16 Q-13). Neither Compose shape has been run end to end; the DuckDB shape has a known file-lock conflict between its two containers (§16 Q-25). See [docs/known-limitations.md](docs/known-limitations.md).
 
 ---
 
 ## Quickstart
 
-> **Current state:** not yet published to PyPI. Install from source: `git clone https://github.com/OtotaO/HFAO.git && cd HFAO && uv sync`. The `pip install hfao` path below works once the PyPI publish lands.
+> **Current state:** not published to PyPI, and the wheel does not include the cockpit (`apps/`), so run HFAO from a source checkout.
 
 ```bash
-pip install hfao              # or `uv pip install hfao`
-hfao up                        # → cockpit at :7860, OTLP at :4318, MCP at :4319/mcp
+git clone https://github.com/OtotaO/HFAO.git && cd HFAO && uv sync
+PYTHONPATH=. uv run hfao up                 # cockpit at :7860 (Gradio; includes Gradio's MCP export)
+uv run python -m hfao.ingest.server         # OTLP/HTTP at :4318, a separate process
 ```
+
+`hfao up` starts only the cockpit. OTLP ingest is its own process, and the HFAO MCP server (`:4319/mcp`) is started from Python as shown in [docs/mcp.md](docs/mcp.md). Whether one command should boot all three is pending (SPEC §16 Q-25, Q-28). With the DuckDB backend only one process can hold the database file, so run CLI commands against it only while the ingest server is stopped.
 
 Then in your agent code:
 
@@ -93,7 +99,7 @@ hfao.init(project="my-agent")
 # already installed for your framework.
 ```
 
-Traces typically appear in the cockpit within a couple of seconds (SPEC §7.2 sets a 2s max batch age). End-to-end latency has not been benchmarked. The MCP server lets Claude/Cursor query it.
+Traces typically appear in the cockpit within a couple of seconds (SPEC §7.2 sets a 2s max batch age). End-to-end latency has not been benchmarked. Once started, the MCP server lets MCP clients query the same data.
 
 ### CI integration
 
@@ -110,13 +116,13 @@ hfao parquet export ./warm --from 2026-05-01 --to 2026-05-31 \
     --hf-bucket f8n-ai/hfao-warm
 ```
 
-Hourly partitions land at `hf://buckets/f8n-ai/hfao-warm/hfao/v1/events/project_id=…/year=…/month=…/day=…/hour=…/part-0.parquet`, readable from any DuckDB via the standard DuckLake catalog.
+Shards are written locally as plain hive-partitioned Parquet under `hfao/v1/events/project_id=…/year=…/month=…/day=…/hour=…/part-0.parquet`. With `--hf-bucket NAME` they are uploaded to a Hugging Face **dataset repository** named `NAME` (not yet an HF Bucket), readable with e.g. `read_parquet('…/**/*.parquet', hive_partitioning = true)`. There is no DuckLake catalog until the v1.1 auto-sync (SPEC §16 Q-13). Pass both `--from` and `--to` ([known limitation](docs/known-limitations.md#warm-tier-is-manual)).
 
 ### Retention
 
 ```bash
 hfao retention set my-agent --hot-days 30 --bodies-days 90
-hfao retention run                  # one-shot pass; or run as a daemon worker
+hfao retention run                  # one-shot pass (no daemon entrypoint yet, §16 Q-28)
 ```
 
 ---
@@ -143,8 +149,8 @@ DuckDB (single-binary) / ClickHouse (Docker / K8s)      ←──── batched 
        │                          │                                                 │
        │                          │                                                 ▼
        ▼                          ▼                                       on-demand Parquet
-HF Buckets warm tier         compute plane                                  (`hfao parquet export`,
-(DuckLake catalog)        ┌──────────────────┐                              auto-sync in v1.1)
+Parquet warm tier            compute plane                                  (`hfao parquet export`,
+(DuckLake in v1.1)        ┌──────────────────┐                              auto-sync in v1.1)
                           │ causal attribution (§8.1)
                           │ eval engine (§8.2)
                           │ cost rollups (§8.3)
@@ -168,9 +174,9 @@ This repository is built against [SPEC.md](SPEC.md) v1.0.0:
 |---|---|---|
 | **M1 — Walking skeleton** | `v0.1.0` | ✅ OTLP ingest, DuckDB hot tier, cockpit, MCP `list_traces`/`get_trace`, single-binary deploy |
 | **M2 — Phase 1 feature parity + Experiment primitive** | `v0.5.0` | ✅ Causal attribution · eval engine · cost rollups · monitors · retention · Parquet export · experiment runner with paired statistics. The closed eval-trace loop is operational end-to-end. |
-| **M3 — Phase 2 differentiation** | `v1.0.0` | ⏳ Counterfactual replay (Stage 2), Helm chart, marquee examples |
+| **M3 — Phase 2 differentiation** | `v1.0.0` | ✅ Counterfactual replay (Stage 2), Helm chart, Compose shapes, examples · ⏳ deployment shapes not yet runnable end to end (§16 Q-25, Q-26, Q-28) |
 
-✅ = implemented on `main`. No version has been tagged, released or published yet.
+✅ = implemented on `main`. No version has been tagged, released or published yet. Known gaps between the code and SPEC.md are listed in [docs/known-limitations.md](docs/known-limitations.md).
 
 The [§16 Open Questions](SPEC.md) ledger is the source of truth for every deviation from the original plan. Treat that file as the audit trail for "why does v1 look like this?"
 

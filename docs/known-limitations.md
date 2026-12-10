@@ -10,39 +10,36 @@ disagree, which of them should change is a question for SPEC §16.
 
 ## Running the services
 
-### Ingest server entry point
+### Ingest server is a separate process
 
-`python -m hfao.ingest.server` starts, but answers **HTTP 500 to every
-request**, including `GET /health`, with the locked dependency set
-(granian 2.8.9). The server log shows:
+`python -m hfao.ingest.server` serves OTLP/HTTP on `:4318` (`GET /health`
+returned 200 and a posted span was stored). `hfao up` does not start it, nor
+does any other CLI command; run it as its own process. Whether `hfao up`
+should host ingest in-process is SPEC §16 Q-25 (pending).
 
-```text
-TypeError: granian_app() takes 0 positional arguments but 3 were given
-```
-
-This module is also the entrypoint of `docker/ingest.Dockerfile`.
-
-Workaround: serve the same Starlette app with uvicorn, as
-[Getting started](getting-started.md#send-real-spans-over-otlp) does. That
-path returned HTTP 200 and stored spans.
+It runs one Granian worker, not `cpu_count()` as SPEC §7.1 says: with the
+in-memory buffer and one DuckDB file, more workers would conflict (§16 Q-24,
+pending). *(read)*
 
 ### Nothing starts the MCP server
 
 No CLI command, Dockerfile, Compose service or Helm template runs
-`hfao.mcp_server.serve`. `docker-compose.yml` and the Helm chart publish port
+`hfao.mcp_server.serve`. `docker-compose.yml` and the Helm chart expose port
 4319 on the cockpit container, whose entrypoint is the cockpit only. Start the
 server yourself: [MCP server](mcp.md#starting-it).
 
 ### Container entrypoints
 
-- `docker/cockpit.Dockerfile` runs `python -m hfao.cli up`, and
-  `docker/worker.Dockerfile` runs `python -m hfao.cli worker`. `hfao/cli.py`
-  has no `if __name__ == "__main__"` block: `python -m hfao.cli --version`
-  printed nothing and exited 0. The installed console script (`hfao …`) works.
-- There is no `worker` command in the CLI
-  ([CLI reference](reference/cli.md)). *(read)*
+- `docker/cockpit.Dockerfile` runs the `hfao up` console script.
+  `python -m hfao.cli …` still does nothing: `hfao/cli.py` has no
+  `if __name__ == "__main__"` block, so `python -m hfao.cli --version`
+  printed nothing and exited 0.
+- `docker/worker.Dockerfile` runs `hfao worker`, which does not exist
+  ([CLI reference](reference/cli.md)); the container exits with
+  "No such command". Where workers run is SPEC §16 Q-28 (pending).
 
-The images themselves were not built or run (no Docker daemon available).
+The images were not built or run here (no Docker daemon). CI builds them;
+see `.github/workflows/test.yml`.
 
 ### `hfao up` needs the repository root on the import path
 
@@ -51,6 +48,8 @@ The images themselves were not built or run (no Docker daemon available).
 works.
 
 ### Background workers are never started
+
+Covered by SPEC §16 Q-28 (pending).
 
 `CostRollupWorker`, `MonitorWorker`, `AnomalyWorker` and `RetentionWorker`
 exist as classes, and no shipped entrypoint instantiates them. *(read)*
@@ -69,7 +68,14 @@ edges exist only for traces you ran it on.
 
 `ControlPlane("postgresql://…")` raises `NotImplementedError`. The ClickHouse
 Compose overlay and the Helm chart's example values both configure a
-PostgreSQL DSN (SPEC §6.1 specifies Postgres for those shapes).
+PostgreSQL DSN (SPEC §6.1 specifies Postgres for those shapes), so neither
+shape starts as shipped. SPEC §16 Q-26 (pending).
+
+### The DuckDB Compose shape shares one database file
+
+`docker-compose.yml` runs the cockpit and ingest containers on the same
+DuckDB file; DuckDB allows one writer process, so the second opener fails on
+the file lock. SPEC §16 Q-25 (pending). *(read)*
 
 ### Default control-plane path is inconsistent
 
@@ -80,15 +86,15 @@ With `HFAO_CONTROL_PLANE_DSN` unset, `hfao migrate` initialises
 
 ### Body store is local filesystem only
 
-`LocalBodyStore("s3://hfao-bodies")` creates a local directory named `s3:`.
+`LocalBodyStore("s3://hfao-bodies")` creates a local directory named `s3:`;
+a URI root is not rejected.
 There is no S3, MinIO or HF Bucket store, and no per-project body encryption
 (SPEC §6.6, §13.5).
 
 ### Most CLI commands ignore `HFAO_BACKEND=clickhouse`
 
 `query`, `seed`, `ingest send`, `parquet export` and `retention run` always
-open DuckDB. *(read)* `hfao retention run --project` is accepted and ignored.
-*(read)*
+open DuckDB. *(read)*
 
 ### Warm tier is manual
 
@@ -97,21 +103,27 @@ No automatic Parquet sync or DuckLake catalog; `storage/parquet_sync.py` and
 SPEC §16 Q-13, listed here so nobody looks for the worker.
 `HFAO_HF_BUCKET` is not read by anything.
 
+`hfao parquet export`:
+
+- `--hf-bucket NAME` uploads the shards to a Hugging Face **dataset
+  repository** named `NAME` (`HfApi.upload_file(..., repo_type="dataset")`),
+  not to an HF Bucket, and prints `hf://NAME/hfao/v1/events/`. *(read)*
+- `--from 2026-12-01` without `--to` fails with
+  `TypeError: can't compare offset-naive and offset-aware datetimes`; pass
+  both bounds.
+
 ### Unverified deployment shapes
 
 ClickHouse, Redis, Docker Compose and Helm were not run for these docs.
+No images are published; the Helm chart's default image tags will not pull
+until you build and push your own.
 
 ## Ingest
 
-### OTLP/JSON ids are stored in a different form
-
-A JSON request with `"traceId": "5b8efff798038103d269b633813fc60c"` was
-accepted and stored under `e5bf1e7df7fbf7cd37f35d37776ebd6fadf7f35ddf73ad1c`:
-the hex string is decoded as base64. Protobuf requests are unaffected.
-
 ### No authentication on ingest
 
-`/v1/traces` and `/v1/logs` accept requests without credentials. *(read)*
+`/v1/traces` and `/v1/logs` accept requests without credentials and trust the
+client-supplied project id. *(read)* SPEC §16 Q-22 (pending).
 
 ### OTLP/gRPC is not implemented
 
@@ -119,16 +131,15 @@ the hex string is decoded as base64. Protobuf requests are unaffected.
 
 ### SDK score and prompt do not round-trip
 
-Two SDK helpers emit attributes that the server-side normalizer does not read:
+Two SDK helpers emit attributes that the server-side normalizer does not
+fully read: *(read)*
 
-- `hfao.score("helpfulness", value=0.9)` was stored as a score with
-  `value=None` and `source="LLM_JUDGE"`. The SDK writes the number under
-  `gen_ai.evaluation.score.value` and the source under `hfao.score.source`;
-  the normalizer reads `gen_ai.evaluation.score` and always records
-  `LLM_JUDGE`.
-- `hfao.prompt(...)` sets `hfao.prompt.*` span attributes; the stored
-  observation's `prompt_name`, `prompt_version` and `prompt_label` stayed
-  `None`.
+- `hfao.score(...)`: the value (`gen_ai.evaluation.score.value`) is read, but
+  the source the SDK writes under `hfao.score.source` is not; every
+  OTLP-ingested score is recorded as `source="LLM_JUDGE"`.
+- `hfao.prompt(...)` sets `hfao.prompt.*` span attributes; the normalizer
+  does not map them to the observation's `prompt_name`, `prompt_version` and
+  `prompt_label`.
 
 Scores written through the storage backend, the eval engine or the MCP tool
 `score_observation` are stored correctly.
@@ -140,12 +151,15 @@ See [Cost](cost.md).
 
 ### Other gaps
 
-- `event_version` is always 1 for OTLP-ingested spans. *(read)*
 - `OTEL_SEMCONV_STABILITY_OPT_IN` is not read. *(read)*
-- The MCP `_meta` trace-context fallback patch is a stub. *(read)*
+- The MCP `_meta` trace-context fallback patch is a stub. *(read)* SPEC §16
+  Q-40 (pending).
 - `HFAO_REDACTION_PROFILE` has no effect; the `ip` pattern is off by default
   (`server at 10.0.0.12` passed through unredacted).
-- There is no Prometheus counter for backpressure (SPEC §7.3). *(read)*
+- There is no Prometheus counter for backpressure (SPEC §7.3). *(read)* SPEC
+  §16 Q-24 (pending).
+- `/v1/logs` acknowledges `gen_ai.*.message` log events and discards them.
+  *(read)* SPEC §16 Q-23 (pending).
 
 ## Analysis
 
@@ -154,52 +168,50 @@ See [Cost](cost.md).
 `select_judge` returns the configured provider's judge even when its SDK is
 not installed; the import error appears on first use and the pipeline then
 reports `skipped_judge=True`. See
-[Causal attribution](causal/index.md#judges).
+[Causal attribution](causal/index.md#judges). SPEC §16 Q-29 (pending).
 
-### `llm_judge` evaluator ignores the rubric and the output
+### Monitors use keyword templates with the shipped judges
 
-It calls the judge with an empty trace. Two different outputs received the
-same score. See [Evals](evals.md#llm_judge-does-not-send-the-rubric).
-`LLMSQLGenerator` for monitors has the same shape and falls back to keyword
-templates. *(read)*
+`LLMSQLGenerator` only calls a judge that implements `complete(system, user)`;
+none of the shipped judges does, so NL descriptions are compiled with the
+keyword templates (labelled `llm_fallback:keyword_template`). *(read)*
 
 ### Stored causal edges can overwrite each other
 
 Edges are keyed by `(project, trace, source, target, method)`, so two `STATIC`
 edges between the same pair of observations collapse to one on write. Six
 edges were returned by the pipeline and five were read back. See
-[Causal attribution](causal/index.md#reading-edges).
+[Causal attribution](causal/index.md#reading-edges). SPEC §16 Q-30 (pending);
+re-run semantics are Q-31 (pending).
 
 ### Failure trigger checks status only
 
 `should_attribute` looks for `status == "error"`; a low `success` score does
 not trigger attribution (SPEC §8.1 lists both). *(read)*
 
-### Default anomaly probes are ClickHouse-only
-
-`DEFAULT_PROBES` use `toStartOfHour`; on DuckDB they raise a catalog error
-that the engine logs and skips.
-
 ### Eval runs are not stored
 
 `EvalRun` is returned to the caller and not persisted; only its scores are.
 *(read)* There is no online-eval worker. *(read)*
 
-### Experiment p-values use normal approximations
+### Wilcoxon p-values use a normal approximation
 
+`wilcoxon_signed_rank` (the default paired test) uses a normal approximation
+without continuity or tie correction; `paired_t` and `sign_test` are exact.
 See [Experiments](experiments.md#the-statistics). *(read)*
 
 ## Surfaces
 
-### MCP tools do not check roles
+### MCP server accepts API keys only
 
-A key with role `viewer` called `score_observation` successfully. Workspace
-isolation and read-only mode are enforced; the role matrix is not. `run_eval`
-is not blocked by read-only mode.
+HF OAuth and OIDC session exchange (SPEC §9.3 modes 2–3) are not implemented;
+SPEC §16 Q-35 (pending). `search_traces` is keyword search only (Q-36,
+pending). `run_eval` sends requests to a caller-chosen `runtime_url` with no
+host restriction (Q-32, pending). *(read)*
 
 ### The cockpit has no authentication
 
-No login of any kind, and with the default `--mcp-server` its handlers —
+SPEC §16 Q-39 (pending). No login of any kind, and with the default `--mcp-server` its handlers —
 including five that write — are published as unauthenticated Gradio MCP
 tools, along with handlers that have no `cockpit.*` name (37 tools were
 listed). See [Cockpit](cockpit.md).
@@ -219,8 +231,15 @@ surface calls. *(read)* There is no users or membership model. *(read)*
 
 ### Audit coverage is partial
 
-API-key issue and revoke, `score_observation` and the cockpit's write
-functions are audited. Other writes are not. *(read)*
+API-key issue and revoke, the MCP write tools (`score_observation`,
+`create_subscription`, `run_eval`) and the cockpit's write functions are
+audited. Other writes are not. *(read)*
+
+### Webhooks can reach private addresses
+
+Monitor and routing webhooks POST to any URL, including loopback and
+link-local addresses; email channels are not delivered. SPEC §16 Q-33 and
+Q-34 (pending). *(read)*
 
 ## Framework coverage
 

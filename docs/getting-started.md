@@ -99,45 +99,13 @@ batch.
 
 To exercise the actual wire path you need the ingest app listening on `:4318`.
 
-!!! warning "The packaged server entry point does not work"
-    `python -m hfao.ingest.server` starts Granian but answers every request,
-    including `GET /health`, with HTTP 500
-    (`TypeError: granian_app() takes 0 positional arguments but 3 were given`).
-    Until that is fixed, serve the same ASGI app with uvicorn as shown below.
-    Details are in [Known limitations](known-limitations.md#ingest-server-entry-point).
-
-Save this as `serve_ingest.py`. It wires the same components
-`hfao.ingest.server.serve` does — DuckDB backend, in-memory buffer, background
-writer, ASGI app — and hands the app to uvicorn, which is already a dependency:
-
-```python
-"""Serve HFAO's OTLP/HTTP ingest app with uvicorn (single-binary shape)."""
-
-import uvicorn
-
-from hfao.config import HFAOConfig
-from hfao.ingest.buffer import make_buffer
-from hfao.ingest.server import IngestWriter, create_app
-from hfao.storage.duckdb_backend import DuckDBBackend
-
-config = HFAOConfig.from_env()
-backend = DuckDBBackend(config.duckdb_path)
-backend.init_schema()
-buffer = make_buffer(config.redis_url)
-writer = IngestWriter(backend=backend, buffer=buffer)
-writer.start()
-app = create_app(backend=backend, buffer=buffer, config=config)
-
-if __name__ == "__main__":
-    try:
-        uvicorn.run(app, host=config.ingest_host, port=config.ingest_port)
-    finally:
-        writer.stop()
-        backend.close()
-```
+`python -m hfao.ingest.server` serves the OTLP/HTTP app under Granian,
+reading the `HFAO_*` variables set above (`HFAO_INGEST_HOST` /
+`HFAO_INGEST_PORT` default to `0.0.0.0:4318`). `hfao up` does not start it;
+it is a separate process.
 
 ```console
-$ uv run python serve_ingest.py &
+$ uv run python -m hfao.ingest.server &
 $ curl -s http://localhost:4318/health
 {"status":"ok"}
 ```
@@ -202,10 +170,10 @@ earlier run of the same script:
   `__main__.lookup` (`TOOL`), all with `session_id="sess-1"` and
   `user_id="alice"`.
 - The e-mail address in the tool output was stored as `[REDACTED:email]`.
-- One score row named `helpfulness` with the comment — but with `value` empty
-  and `source` set to `LLM_JUDGE`, and none of the three observations had
-  `prompt_name` set. `hfao.score()` and `hfao.prompt()` emit attributes the
-  normalizer does not read yet; see
+- One score row named `helpfulness` with the comment — but with `source` set
+  to `LLM_JUDGE`, and none of the three observations had `prompt_name` set.
+  (In that run `value` was empty too; the normalizer now reads the value the
+  SDK writes, but not the source or the prompt attributes.) See
   [Known limitations](known-limitations.md#sdk-score-and-prompt-do-not-round-trip).
 
 ## Open the cockpit
@@ -229,7 +197,7 @@ answered HTTP 200 five seconds after launch.
 
 `hfao up` starts **only the cockpit**. It does not start the OTLP endpoint on
 `:4318` or the HFAO MCP server on `:4319`; those are separate processes
-(`serve_ingest.py` above, and [MCP server](mcp.md)). The cockpit has no login,
+(`python -m hfao.ingest.server` above, and [MCP server](mcp.md)). The cockpit has no login,
 and by default it also publishes its handlers — including the ones that write —
 as Gradio MCP tools. Keep `--host 127.0.0.1`, and pass `--no-mcp-server` unless
 you want that export. See [Cockpit](cockpit.md).

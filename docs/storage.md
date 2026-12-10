@@ -137,17 +137,16 @@ Both commands are quoted from the Compose files' own headers. They were not
 executed. From reading the images' entrypoints against checks that *were* run,
 expect these problems:
 
-- `docker/ingest.Dockerfile` starts `python -m hfao.ingest.server`, which
-  answered HTTP 500 to every request when run locally
-  ([details](known-limitations.md#ingest-server-entry-point)).
-- `docker/cockpit.Dockerfile` starts `python -m hfao.cli up`. Run locally,
-  `python -m hfao.cli --version` printed nothing and exited 0, because the
-  module has no `__main__` guard
-  ([details](known-limitations.md#container-entrypoints)).
+- In the base file, the cockpit and ingest containers open the same DuckDB
+  file, and DuckDB admits one writing process
+  ([details](known-limitations.md#the-duckdb-compose-shape-shares-one-database-file)).
 - Port 4319 is published, but no shipped entrypoint starts the MCP server
   ([details](known-limitations.md#nothing-starts-the-mcp-server)).
 - The overlay sets `HFAO_CONTROL_PLANE_DSN=postgresql://…`, which
-  `ControlPlane` rejects.
+  `ControlPlane` rejects
+  ([details](known-limitations.md#control-plane-is-sqlite-only)).
+- The `worker` image's command, `hfao worker`, does not exist
+  ([details](known-limitations.md#container-entrypoints)).
 
 ### Kubernetes / Helm (not run)
 
