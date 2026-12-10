@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from hfao.schema.events import (
     CostBreakdown,
@@ -25,6 +25,11 @@ from hfao.schema.events import (
 )
 from hfao.schema.otlp import Span, SpanEvent
 from hfao.schema.scores import Score
+
+_ScoreSource = Literal["ANNOTATION", "LLM_JUDGE", "HEURISTIC", "EXTERNAL"]
+_SCORE_SOURCES: frozenset[str] = frozenset(
+    ("ANNOTATION", "LLM_JUDGE", "HEURISTIC", "EXTERNAL")
+)
 
 # ---- OTel GenAI operation.name → HFAO observation type ----
 
@@ -93,26 +98,47 @@ def normalize_scores(span: Span) -> list[Score]:
     for ev in span.events:
         if ev.name != "gen_ai.evaluation.result":
             continue
-        score_name = str(ev.attributes.get("gen_ai.evaluation.name", "evaluation"))
-        raw_value = ev.attributes.get("gen_ai.evaluation.score")
+        ev_attrs = ev.attributes
+        score_name = str(ev_attrs.get("gen_ai.evaluation.name", "evaluation"))
+        # hfao.score() emits ``gen_ai.evaluation.score.value`` / ``.label``;
+        # plain OTel emitters may use the bare ``gen_ai.evaluation.score``.
+        raw_value = ev_attrs.get("gen_ai.evaluation.score.value")
+        if raw_value is None:
+            raw_value = ev_attrs.get("gen_ai.evaluation.score")
         value: float | None
         try:
             value = float(raw_value) if raw_value is not None else None
         except (TypeError, ValueError):
             value = None
-        judge_model = ev.attributes.get("gen_ai.response.model") or ev.attributes.get(
-            "gen_ai.request.model"
+        label = ev_attrs.get("gen_ai.evaluation.score.label")
+        string_value = (
+            _to_str_or_none(label)
+            if label is not None
+            else (None if value is not None else _to_str_or_none(raw_value))
         )
-        explanation = ev.attributes.get("gen_ai.evaluation.explanation")
+        source_raw = ev_attrs.get("hfao.score.source")
+        source: _ScoreSource = (
+            cast("_ScoreSource", source_raw)
+            if source_raw in _SCORE_SOURCES
+            else "LLM_JUDGE"
+        )
+        judge_model = (
+            ev_attrs.get("hfao.score.judge_model")
+            or ev_attrs.get("gen_ai.response.model")
+            or ev_attrs.get("gen_ai.request.model")
+        )
+        explanation = ev_attrs.get("gen_ai.evaluation.explanation")
         out.append(
             Score(
                 project_id=project_id,
-                trace_id=trace_id,
-                observation_id=observation_id,
+                trace_id=str(ev_attrs.get("hfao.trace_id") or trace_id),
+                observation_id=str(
+                    ev_attrs.get("hfao.observation_id") or observation_id
+                ),
                 name=score_name,
                 value=value,
-                string_value=None if value is not None else _to_str_or_none(raw_value),
-                source="LLM_JUDGE",
+                string_value=string_value,
+                source=source,
                 comment=_to_str_or_none(explanation),
                 judge_model=_to_str_or_none(judge_model),
                 calibration_bias=0.0,
@@ -182,6 +208,7 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
     else:
         tags = [str(t) for t in cast("list[Any]", tags_raw)]
     metadata = _extract_metadata(span.attributes)
+    prompt_name, prompt_version, prompt_label = _prompt_fields(span)
     return {
         "project_id": project_id,
         "trace_id": trace_id,
@@ -198,7 +225,31 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
         "status_message": status_message,
         "tags": tags,
         "metadata": metadata,
+        "prompt_name": prompt_name,
+        "prompt_version": prompt_version,
+        "prompt_label": prompt_label,
     }
+
+
+def _prompt_fields(span: Span) -> tuple[str | None, int | None, str | None]:
+    """Lift ``hfao.prompt.{name,version,label}`` (set by ``hfao.prompt()``)
+    into the §4.1 ``prompt_name`` / ``prompt_version`` / ``prompt_label``."""
+
+    def _get(key: str) -> Any:  # noqa: ANN401 — OTLP attribute boundary
+        v = span.attributes.get(key)
+        return v if v is not None else span.resource_attributes.get(key)
+
+    raw_version = _get("hfao.prompt.version")
+    version: int | None
+    try:
+        version = int(raw_version) if raw_version is not None else None
+    except (TypeError, ValueError):
+        version = None
+    return (
+        _to_str_or_none(_get("hfao.prompt.name")),
+        version,
+        _to_str_or_none(_get("hfao.prompt.label")),
+    )
 
 
 def _resolve_session_id(

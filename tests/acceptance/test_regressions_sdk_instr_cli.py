@@ -11,15 +11,26 @@ import os
 import random
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
+import hfao
 import pytest
 from hfao.cli import _duckdb_path_for, _export_duckdb_parquet, _synthetic_span, app
 from hfao.config import HFAOConfig
-from hfao.ingest.normalize import normalize
+from hfao.ingest.normalize import normalize, normalize_scores
+from hfao.ingest.otlp_http import parse_traces
+from hfao.schema.otlp import Span as OtlpSpan
+from hfao.schema.otlp import SpanEvent
+from hfao.sdk.context import HFAOContext
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from typer.testing import CliRunner
 
 _PKG_ROOT = Path(__file__).resolve().parents[2] / "packages"
@@ -414,3 +425,166 @@ def test_query_and_dashboard_escape_rich_markup_in_data(
     assert d.exit_code == 0, repr(d.exception)
     assert "mistral [/INST] turn" in d.stdout
     assert "m [/INST]" in d.stdout
+
+
+# ---------------------------------------------------------------------------
+# SDK fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sdk() -> Iterator[tuple[HFAOContext, InMemorySpanExporter]]:
+    """Fresh HFAO context on a private provider + in-memory exporter."""
+    hfao.reset_for_testing()
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = hfao.init(
+        project="regress",
+        tracer_provider=provider,
+        auto_instrument=False,
+        patch_mcp=False,
+    )
+    yield ctx, exporter
+    hfao.reset_for_testing()
+
+
+SDK = tuple[HFAOContext, InMemorySpanExporter]
+
+
+def _wire_roundtrip(spans: list[ReadableSpan]) -> list[OtlpSpan]:
+    body = encode_spans(spans).SerializeToString()
+    return parse_traces(body, "application/x-protobuf")
+
+
+# ---------------------------------------------------------------------------
+# hfao.score() survives ingest (finding 2)
+# ---------------------------------------------------------------------------
+
+
+def test_sdk_score_roundtrips_through_ingest(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    tracer = ctx.tracer_provider.get_tracer("t")
+    with tracer.start_as_current_span("llm.generate"):
+        hfao.score(
+            "quality",
+            value=0.82,
+            string_value="good",
+            source="HEURISTIC",
+            judge_model="m",
+        )
+        hfao.score("lab", string_value="pass", source="ANNOTATION")
+        hfao.score("late", value=1.0, observation_id="obs-123", trace_id="t" * 32)
+
+    [span] = _wire_roundtrip(list(exporter.get_finished_spans()))
+    scores = {s.name: s for s in normalize_scores(span)}
+
+    q = scores["quality"]
+    assert q.value == pytest.approx(0.82)
+    assert q.string_value == "good"
+    assert q.source == "HEURISTIC"
+    assert q.judge_model == "m"
+    assert q.observation_id == span.span_id
+
+    lab = scores["lab"]
+    assert lab.value is None
+    assert lab.string_value == "pass"
+    assert lab.source == "ANNOTATION"
+
+    late = scores["late"]
+    assert late.source == "EXTERNAL"
+    assert late.observation_id == "obs-123"
+    assert late.trace_id == "t" * 32
+
+
+def test_legacy_otel_evaluation_score_key_still_supported() -> None:
+    now = datetime.now(timezone.utc)
+    span = OtlpSpan(
+        trace_id="a" * 32,
+        span_id="b" * 16,
+        name="judge",
+        start_time=now,
+        end_time=now,
+        events=[
+            SpanEvent(
+                name="gen_ai.evaluation.result",
+                timestamp=now,
+                attributes={
+                    "gen_ai.evaluation.name": "relevance",
+                    "gen_ai.evaluation.score": 0.5,
+                    "gen_ai.response.model": "judge-1",
+                },
+            )
+        ],
+    )
+    [s] = normalize_scores(span)
+    assert s.value == pytest.approx(0.5)
+    assert s.string_value is None
+    assert s.source == "LLM_JUDGE"
+    assert s.judge_model == "judge-1"
+
+
+# ---------------------------------------------------------------------------
+# hfao.prompt() lands in prompt_name / version / label (finding 3)
+# ---------------------------------------------------------------------------
+
+
+def test_sdk_prompt_is_lifted_into_observation(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    tracer = ctx.tracer_provider.get_tracer("t")
+    with tracer.start_as_current_span(
+        "llm", attributes={"openinference.span.kind": "LLM"}
+    ):
+        hfao.prompt("summarise", version=3, label="production")
+
+    [span] = _wire_roundtrip(list(exporter.get_finished_spans()))
+    [obs] = normalize(span)
+    assert obs.prompt_name == "summarise"
+    assert obs.prompt_version == 3
+    assert obs.prompt_label == "production"
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"gen_ai.operation.name": "chat"},
+        {"openinference.span.kind": "LLM"},
+        {"some.other": "x"},
+    ],
+    ids=["otel_genai", "openinference", "generic"],
+)
+def test_prompt_fields_on_every_normalizer_path(attrs: dict[str, Any]) -> None:
+    now = datetime.now(timezone.utc)
+    tagged = OtlpSpan(
+        trace_id="a" * 32,
+        span_id="b" * 16,
+        name="s",
+        start_time=now,
+        end_time=now,
+        attributes={
+            **attrs,
+            "hfao.prompt.name": "p",
+            "hfao.prompt.version": "7",
+            "hfao.prompt.label": "staging",
+        },
+    )
+    [obs] = normalize(tagged)
+    assert (obs.prompt_name, obs.prompt_version, obs.prompt_label) == (
+        "p",
+        7,
+        "staging",
+    )
+    plain = OtlpSpan(
+        trace_id="a" * 32,
+        span_id="c" * 16,
+        name="s",
+        start_time=now,
+        end_time=now,
+        attributes=dict(attrs),
+    )
+    [obs2] = normalize(plain)
+    assert (obs2.prompt_name, obs2.prompt_version, obs2.prompt_label) == (
+        None,
+        None,
+        None,
+    )
