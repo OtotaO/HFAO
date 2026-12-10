@@ -24,7 +24,7 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -69,22 +69,43 @@ class OIDCIdentity:
 
 
 def discover(config: OIDCConfig, *, client: httpx.Client | None = None) -> OIDCDiscovery:
-    """Fetch the OIDC discovery document for ``config.issuer``."""
+    """Fetch the OIDC discovery document for ``config.issuer``.
+
+    The document's ``issuer`` must equal the configured issuer (OIDC
+    Discovery 1.0 §4.3; a trailing slash is tolerated), otherwise
+    :class:`OIDCError` is raised -- ID tokens are later checked against
+    ``discovery.issuer``, so an unchecked document would let the provider
+    substitute a different issuer and JWKS.
+    """
     url = config.issuer.rstrip("/") + "/.well-known/openid-configuration"
-    return _discover(url, client)
+    doc = _discover(url, client)
+    if doc.issuer.rstrip("/") != config.issuer.rstrip("/"):
+        raise OIDCError(
+            f"discovery issuer mismatch: expected {config.issuer!r}, got {doc.issuer!r}"
+        )
+    return doc
 
 
 def _discover(url: str, client: httpx.Client | None) -> OIDCDiscovery:
     own = client is None
     http = client or httpx.Client(timeout=5.0)
     try:
-        resp = http.get(url)
+        try:
+            resp = http.get(url)
+        except httpx.HTTPError as exc:
+            raise OIDCError(f"discovery failed: {exc}") from exc
         if resp.status_code != 200:
             raise OIDCError(f"discovery failed: HTTP {resp.status_code}")
-        doc: dict[str, Any] = resp.json()
+        try:
+            body: object = resp.json()
+        except ValueError as exc:
+            raise OIDCError("discovery doc is not valid JSON") from exc
     finally:
         if own:
             http.close()
+    if not isinstance(body, dict):
+        raise OIDCError("discovery doc is not a JSON object")
+    doc = cast(dict[str, Any], body)
     try:
         return OIDCDiscovery(
             issuer=str(doc["issuer"]),
@@ -143,6 +164,8 @@ def exchange_code_for_tokens(
     http = client or httpx.Client(timeout=5.0)
     try:
         resp = http.post(discovery.token_endpoint, data=payload)
+    except httpx.HTTPError as exc:
+        raise OIDCError(f"token exchange failed: {exc}") from exc
     finally:
         if own:
             http.close()
@@ -150,10 +173,13 @@ def exchange_code_for_tokens(
         raise OIDCError(
             f"token exchange failed: HTTP {resp.status_code} {resp.text[:200]}"
         )
-    tokens: dict[str, Any] = resp.json()
-    if "id_token" not in tokens:
+    try:
+        body: object = resp.json()
+    except ValueError as exc:
+        raise OIDCError("token response is not valid JSON") from exc
+    if not isinstance(body, dict) or "id_token" not in body:
         raise OIDCError("token response did not include id_token")
-    return tokens
+    return cast(dict[str, Any], body)
 
 
 def _jwks_client_for(jwks_uri: str) -> pyjwt.PyJWKClient:
@@ -172,15 +198,19 @@ def verify_id_token(
     config: OIDCConfig,
     discovery: OIDCDiscovery,
     *,
-    nonce: str | None = None,
+    nonce: str,
 ) -> OIDCIdentity:
     """Verify ``id_token`` against the JWKS and return the identity claims.
 
-    Enforces signature, ``iss``, ``aud``, ``exp``, and (when provided) ``nonce``.
+    Enforces signature, ``iss``, ``aud``, ``exp`` and ``nonce``. ``nonce`` is
+    required: it is the value sent in the authorization request
+    (:func:`make_nonce`), and skipping the check would disable replay
+    protection. Every failure -- including a malformed token -- raises
+    :class:`OIDCError`.
     """
     try:
         key = _jwks_client_for(discovery.jwks_uri).get_signing_key_from_jwt(id_token)
-    except pyjwt.PyJWKClientError as exc:
+    except pyjwt.PyJWTError as exc:
         raise OIDCError(f"jwks lookup failed: {exc}") from exc
     try:
         claims: dict[str, Any] = pyjwt.decode(
@@ -193,7 +223,7 @@ def verify_id_token(
         )
     except pyjwt.PyJWTError as exc:
         raise OIDCError(f"id_token verification failed: {exc}") from exc
-    if nonce is not None and claims.get("nonce") != nonce:
+    if claims.get("nonce") != nonce:
         raise OIDCError("id_token nonce mismatch (possible replay)")
     return OIDCIdentity(
         issuer=str(claims["iss"]),

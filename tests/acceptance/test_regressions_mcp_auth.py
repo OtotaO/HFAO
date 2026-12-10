@@ -2,8 +2,26 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import jwt as pyjwt
 import pytest
-from hfao.auth import api_keys
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from hfao.auth import api_keys, oidc
+from hfao.auth.hf_oauth import HFOAuthError
+from hfao.auth.hf_oauth import verify_token as hf_verify_token
+from hfao.auth.oidc import (
+    OIDCConfig,
+    OIDCDiscovery,
+    OIDCError,
+    discover,
+    exchange_code_for_tokens,
+    verify_id_token,
+)
 from hfao.auth.rbac import Permission, PermissionDeniedError
 from hfao.mcp_server.where import WhereFragmentError, validate_where_fragment
 from hfao.storage.control_plane import ControlPlane
@@ -184,3 +202,133 @@ def test_issue_refuses_role_mismatch() -> None:
             name="claimed",
         )
     assert all(k["role"] != "owner" for k in env.cp.list_api_keys(workspace_id=env.a))
+
+
+# --------------------------------------------------------------------------- #
+# OIDC / HF OAuth error contracts and issuer / nonce checks (§13.3)
+# --------------------------------------------------------------------------- #
+
+_ISSUER = "https://idp.example"
+_OIDC = OIDCConfig(
+    issuer=_ISSUER, client_id="cid", client_secret="s", redirect_uri="http://app/cb"
+)
+_DISCOVERY = OIDCDiscovery(
+    issuer=_ISSUER,
+    authorization_endpoint=f"{_ISSUER}/auth",
+    token_endpoint=f"{_ISSUER}/token",
+    jwks_uri="http://127.0.0.1:9/jwks",
+    userinfo_endpoint=None,
+)
+
+
+def _mock(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _refuse(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+def _html(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, text="<html>oops</html>")
+
+
+def _json(body: object) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    return handler
+
+
+def _discovery_doc(issuer: str) -> dict[str, str]:
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/auth",
+        "token_endpoint": f"{issuer}/token",
+        "jwks_uri": f"{issuer}/jwks",
+    }
+
+
+@pytest.mark.parametrize("token", ["garbage", "", "a.b.c"])
+def test_verify_id_token_malformed_raises_oidc_error(token: str) -> None:
+    with pytest.raises(OIDCError):
+        verify_id_token(token, _OIDC, _DISCOVERY, nonce="n")
+
+
+@pytest.mark.parametrize("handler", [_refuse, _html, _json([])])
+def test_oidc_http_failures_raise_oidc_error(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    with pytest.raises(OIDCError):
+        discover(_OIDC, client=_mock(handler))
+    with pytest.raises(OIDCError):
+        exchange_code_for_tokens(_OIDC, _DISCOVERY, code="c", client=_mock(handler))
+
+
+def test_oidc_discovery_rejects_issuer_mismatch() -> None:
+    evil = _mock(_json(_discovery_doc("https://evil.example")))
+    with pytest.raises(OIDCError, match="issuer mismatch"):
+        discover(_OIDC, client=evil)
+
+
+def test_oidc_discovery_tolerates_trailing_slash() -> None:
+    doc = discover(_OIDC, client=_mock(_json(_discovery_doc(_ISSUER + "/"))))
+    assert doc.issuer == _ISSUER + "/"
+
+
+def _signed_token(nonce: str | None) -> tuple[str, pyjwt.PyJWK]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    now = datetime.now(tz=timezone.utc)
+    claims: dict[str, object] = {
+        "iss": _ISSUER,
+        "aud": "cid",
+        "sub": "u1",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=5)).timestamp()),
+    }
+    if nonce is not None:
+        claims["nonce"] = nonce
+    token = pyjwt.encode(claims, pem, algorithm="RS256", headers={"kid": "k1"})
+    jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    return token, pyjwt.PyJWK(jwk, algorithm="RS256")
+
+
+class _FixedJWKS:
+    def __init__(self, key: pyjwt.PyJWK) -> None:
+        self._key = key
+
+    def get_signing_key_from_jwt(self, _token: str) -> pyjwt.PyJWK:
+        return self._key
+
+
+@pytest.mark.parametrize("token_nonce", ["other", None])
+def test_verify_id_token_enforces_nonce(
+    monkeypatch: pytest.MonkeyPatch, token_nonce: str | None
+) -> None:
+    token, key = _signed_token(token_nonce)
+    monkeypatch.setattr(oidc, "_jwks_client_for", lambda _uri: _FixedJWKS(key))
+    with pytest.raises(OIDCError, match="nonce"):
+        verify_id_token(token, _OIDC, _DISCOVERY, nonce="expected")
+    good, good_key = _signed_token("expected")
+    monkeypatch.setattr(oidc, "_jwks_client_for", lambda _uri: _FixedJWKS(good_key))
+    assert verify_id_token(good, _OIDC, _DISCOVERY, nonce="expected").subject == "u1"
+
+
+@pytest.mark.parametrize("handler", [_refuse, _html, _json([]), _json({})])
+def test_hf_verify_token_failures_raise_hf_error(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    with pytest.raises(HFOAuthError):
+        hf_verify_token("hf_x", client=_mock(handler), url="https://hub.example/whoami")
+
+
+def test_hf_verify_token_skips_malformed_orgs() -> None:
+    body = {"name": "alice", "orgs": ["junk", {"name": "acme"}, {"x": 1}]}
+    user = hf_verify_token("hf_x", client=_mock(_json(body)), url="https://hub.example/w")
+    assert user.name == "alice"
+    assert user.orgs == ("acme",)
