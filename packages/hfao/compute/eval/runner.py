@@ -17,8 +17,12 @@ Plus :func:`parse_gate` and :func:`evaluate_gate` for the CLI's
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
+import secrets
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -41,8 +45,11 @@ if TYPE_CHECKING:
 # --------------------------------------------------------------------------- #
 
 _GATE_OPERATORS = (">=", "<=", "==", "!=", ">", "<")
+# Names may contain '-' / '.' (custom evaluators registered via
+# ``register()``); no operator contains either, so the split stays unambiguous.
+# The threshold is anything ``float()`` accepts that is finite.
 _GATE_RE = re.compile(
-    r"^\s*([A-Za-z_][\w]*)\s*(>=|<=|==|!=|>|<)\s*([-+]?\d*\.?\d+)\s*$"
+    r"^\s*([A-Za-z_][\w.\-]*)\s*(>=|<=|==|!=|>|<)\s*(\S+)\s*$"
 )
 
 
@@ -68,14 +75,21 @@ _OPS: dict[str, Callable[[float, float], bool]] = {
 
 def parse_gate(expression: str) -> Gate:
     """Parse a gate like ``exact_match>=0.9`` into a :class:`Gate`."""
+    invalid = ValueError(
+        f"invalid gate {expression!r}: expected '<name><op><threshold>' "
+        f"with op in {_GATE_OPERATORS}"
+    )
     match = _GATE_RE.match(expression)
     if not match:
-        raise ValueError(
-            f"invalid gate {expression!r}: expected '<name><op><threshold>' "
-            f"with op in {_GATE_OPERATORS}"
-        )
+        raise invalid
     name, op, threshold_raw = match.group(1), match.group(2), match.group(3)
-    return Gate(name=name, op=op, threshold=float(threshold_raw))
+    try:
+        threshold = float(threshold_raw)
+    except ValueError:
+        raise invalid from None
+    if not math.isfinite(threshold):
+        raise invalid
+    return Gate(name=name, op=op, threshold=threshold)
 
 
 def evaluate_gate(gate: Gate, summary: dict[str, float]) -> tuple[bool, str]:
@@ -95,6 +109,20 @@ def evaluate_gate(gate: Gate, summary: dict[str, float]) -> tuple[bool, str]:
 
 Runtime = Callable[[EvalContext], Any]
 
+_TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def eval_trace_id(run_id: str, item_id: str) -> str:
+    """Deterministic 32-hex (OTel-shaped) trace id for one (run, item) call."""
+    return hashlib.sha256(f"{run_id}:{item_id}".encode()).hexdigest()[:32]
+
+
+def with_measured_duration(metadata: dict[str, Any], elapsed_ms: float) -> dict[str, Any]:
+    """Add the measured runtime latency unless the item already carries one."""
+    if "duration_ms" in metadata or "latencies_ms" in metadata:
+        return metadata
+    return {**metadata, "duration_ms": elapsed_ms}
+
 
 def http_runtime(url: str, *, timeout: float = 30.0) -> Runtime:
     """Build a runtime that POSTs each input to ``url`` and returns the output.
@@ -103,13 +131,23 @@ def http_runtime(url: str, *, timeout: float = 30.0) -> Runtime:
     to reply with ``{"output": ...}`` (JSON); the value of ``output`` is
     returned as-is. Any non-200 response returns ``None`` (the evaluators
     handle missing output gracefully).
+
+    When the runner has minted a trace id for the call
+    (``ctx.metadata["trace_id"]``, 32 lowercase hex), it is propagated as a
+    W3C ``traceparent`` header so an OTel-instrumented agent's spans land
+    under that trace through normal OTLP ingest.
     """
 
     def _call(ctx: EvalContext) -> Any:
+        headers: dict[str, str] = {}
+        trace_id = ctx.metadata.get("trace_id")
+        if isinstance(trace_id, str) and _TRACE_ID_RE.match(trace_id):
+            headers["traceparent"] = f"00-{trace_id}-{secrets.token_hex(8)}-01"
         try:
             resp = httpx.post(
                 url,
                 json={"input": ctx.input, "metadata": ctx.metadata},
+                headers=headers,
                 timeout=timeout,
             )
             if resp.status_code != 200:
@@ -155,9 +193,18 @@ def run_offline(
     """Run every dataset item through ``runtime`` then each evaluator.
 
     The Scores produced carry ``eval_run_id`` so the cockpit's read-only Evals
-    tab (PR #10) can aggregate them. The :class:`EvalRun` itself is **not**
-    persisted in v1 — that's the Week-8 ``eval_runs`` table; for now we
-    return it for the caller to surface in-memory.
+    tab (PR #10) can aggregate them. Each (run, item) gets its own trace id
+    (:func:`eval_trace_id`), passed to the runtime as
+    ``ctx.metadata["trace_id"]`` and stamped on that item's Scores — never
+    the dataset item's source production trace. The runtime call is timed
+    into ``metadata["duration_ms"]`` unless the item already carries latency
+    data. The :class:`EvalRun` itself is returned in-memory and not
+    persisted (there is no eval_runs table in the §4 DDL).
+
+    ``summary`` only holds metrics with at least one numeric score, so a
+    gate on a metric with no data fails ("summary missing metric") instead
+    of passing or failing against an invented 0.0. ``failure_reason`` notes
+    an empty dataset, runtime errors and the failing gate comparison.
 
     ``runtime`` may be a callable, an HTTP URL string, or ``None`` (defaults
     to :func:`echo_runtime`).
@@ -182,45 +229,60 @@ def run_offline(
     all_scores: list[Score] = []
     per_metric: dict[str, list[float]] = {ev.name: [] for ev in resolved}
 
+    runtime_errors = 0
+    last_runtime_error = ""
+
     for item in items:
+        trace_id = eval_trace_id(run_id, str(item["id"]))
         ctx = EvalContext(
             input=maybe_json(item["input"]),
             output=None,
             expected_output=maybe_json(item.get("expected_output")),
             metadata=maybe_json_dict(item.get("metadata") or "{}") | {
                 "dataset_item_id": item["id"],
+                "trace_id": trace_id,
+                "eval_run_id": run_id,
             },
         )
+        t0 = time.perf_counter()
         try:
             output = runtime_fn(ctx)
+            metadata = ctx.metadata
         except Exception as exc:  # noqa: BLE001 — record but keep going
             output = None
-            ctx = EvalContext(
-                input=ctx.input,
-                output=None,
-                expected_output=ctx.expected_output,
-                metadata={**ctx.metadata, "runtime_error": str(exc)},
-            )
+            runtime_errors += 1
+            last_runtime_error = str(exc)
+            metadata = {**ctx.metadata, "runtime_error": str(exc)}
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ctx = EvalContext(
             input=ctx.input,
             output=output,
             expected_output=ctx.expected_output,
-            metadata=ctx.metadata,
+            metadata=with_measured_duration(metadata, elapsed_ms),
         )
         for evaluator in resolved:
             raw = evaluator(ctx)
-            score = _attach_run_fields(raw, project_id, run_id, item)
+            score = _attach_run_fields(raw, project_id, run_id, trace_id)
             all_scores.append(score)
             if score.value is not None:
                 per_metric[evaluator.name].append(score.value)
 
     summary = {
-        name: (sum(vs) / len(vs)) if vs else 0.0
-        for name, vs in per_metric.items()
+        name: sum(vs) / len(vs) for name, vs in per_metric.items() if vs
     }
+    reasons: list[str] = []
+    if not items:
+        reasons.append("dataset has no items")
+    if runtime_errors:
+        reasons.append(
+            f"runtime failed on {runtime_errors}/{len(items)} items: "
+            f"{last_runtime_error}"
+        )
     gate_passed: bool | None = None
     if gate is not None:
-        gate_passed, _ = evaluate_gate(gate, summary)
+        gate_passed, gate_reason = evaluate_gate(gate, summary)
+        if not gate_passed:
+            reasons.append(f"gate failed: {gate_reason}")
 
     eval_run = EvalRun(
         id=run_id,
@@ -235,6 +297,7 @@ def run_offline(
         gate_passed=gate_passed,
         runtime_url=runtime_url,
         sample_count=len(items),
+        failure_reason="; ".join(reasons) or None,
     )
 
     if persist and all_scores:
@@ -266,13 +329,18 @@ def maybe_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _attach_run_fields(
-    score: Score, project_id: str, run_id: str, item: dict[str, Any]
+    score: Score, project_id: str, run_id: str, trace_id: str
 ) -> Score:
-    """Stamp project / trace / eval_run_id onto an evaluator-emitted score."""
+    """Stamp project / trace / eval_run_id onto an evaluator-emitted score.
+
+    ``trace_id`` is the eval call's own trace (:func:`eval_trace_id`), not the
+    dataset item's ``source_trace_id``: scoring a new runtime's output onto a
+    historical production trace would misattribute it.
+    """
     return Score(
         project_id=project_id,
-        trace_id=item.get("source_trace_id") or item["id"],
-        observation_id=item.get("source_observation_id"),
+        trace_id=trace_id,
+        observation_id=None,
         name=score.name,
         value=score.value,
         string_value=score.string_value,
@@ -304,9 +372,11 @@ def should_sample_online(
 
     ``sample_pct`` in [0, 100]. Uses the first 6 hex chars of ``trace_id`` as
     a uniform random key, so the same trace either is or isn't sampled across
-    workers without coordination. Non-hex trace_ids fall back to ``hash``.
+    workers without coordination. Non-hex trace_ids fall back to a SHA-256
+    digest (process-independent, unlike the salted built-in ``hash``). A NaN
+    ``sample_pct`` samples nothing.
     """
-    if sample_pct <= 0:
+    if not sample_pct > 0:  # also rejects NaN
         return False
     if sample_pct >= 100:
         return True
@@ -314,7 +384,10 @@ def should_sample_online(
     bucket = (
         int(head, 16) % 10000
         if len(head) >= 6
-        else (hash(trace_id) & 0xFFFFFFFF) % 10000
+        else int.from_bytes(
+            hashlib.sha256(trace_id.encode("utf-8")).digest()[:4], "big"
+        )
+        % 10000
     )
     threshold = int((sample_pct / 100.0) * 10000)
     return bucket < threshold
@@ -411,6 +484,7 @@ def _eval_run_to_dict(run: EvalRun) -> dict[str, Any]:
         "gate_passed": run.gate_passed,
         "runtime_url": run.runtime_url,
         "sample_count": run.sample_count,
+        "failure_reason": run.failure_reason,
     }
 
 
@@ -430,7 +504,9 @@ def filter_traces_for_eval(
     This is intentionally minimal — full SQL filtering goes through the backend
     (``StorageBackend.list_traces(..., where_sql=...)``). The Python fallback
     only handles equality predicates on top-level fields, e.g.
-    ``status = 'error'``. Anything else returns the input list unchanged.
+    ``status = 'error'``. Any other predicate is **not applied**: the input
+    list is returned unfiltered (fails open), so callers must not rely on this
+    helper to enforce an arbitrary ``where_sql``.
     """
     eq = re.match(r"^\s*(\w+)\s*=\s*'([^']*)'\s*$", where_sql or "")
     if not eq:
@@ -444,6 +520,7 @@ __all__ = [
     "OfflineResult",
     "Runtime",
     "echo_runtime",
+    "eval_trace_id",
     "evaluate_gate",
     "filter_traces_for_eval",
     "http_runtime",

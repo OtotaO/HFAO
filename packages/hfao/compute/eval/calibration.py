@@ -1,11 +1,10 @@
 """Judge ↔ human alignment for LLM-judge evaluators (SPEC §8.2).
 
 Tracks how far an ``LLM_JUDGE`` evaluator's scores drift from human
-``ANNOTATION`` scores on the *same* (trace, observation, name) tuple. The
-:func:`compute_bias` helper returns a ``Score.calibration_bias`` value the
-runner persists onto judge-emitted scores so downstream consumers (cockpit
-Evals tab, MCP get_trace) can show the calibrated value alongside the raw
-one.
+``ANNOTATION`` scores on the *same* (trace, observation, name) tuple.
+:func:`compute_bias` / :func:`apply_bias` are helpers for computing and
+applying a ``Score.calibration_bias``; no runner invokes them yet, so
+persisted judge scores carry the raw value with ``calibration_bias = 0.0``.
 
 Bias is a simple shift, not a regression model: judge_value - human_value
 averaged over recent paired samples. The cockpit / MCP read side surfaces
@@ -67,7 +66,9 @@ def compute_bias(
             continue
         diffs = [j - h for j, h in samples]
         mean_diff = sum(diffs) / len(diffs)
-        rmse = (sum((d - mean_diff) ** 2 for d in diffs) / len(diffs)) ** 0.5
+        # Root-mean-square of the judge − human differences (not their
+        # standard deviation): a constant offset is a real error, not zero.
+        rmse = (sum(d * d for d in diffs) / len(diffs)) ** 0.5
         out[(name, model)] = CalibrationReport(
             name=name,
             judge_model=model,
@@ -81,11 +82,10 @@ def compute_bias(
 def apply_bias(score: Score, bias: float) -> Score:
     """Return a copy of ``score`` with ``calibration_bias`` set and ``value`` shifted.
 
-    The shifted value is clamped to [0.0, 1.0]; the raw value is not modified
-    (callers must persist *both* the original and the calibrated copy if they
-    want the raw available — the runner persists only the calibrated copy in
-    v1 since `Score.calibration_bias` survives the round trip and the raw can
-    be recovered as `value + calibration_bias`).
+    The shifted value is clamped to [0.0, 1.0]; the input ``score`` is not
+    modified. ``value + calibration_bias`` recovers the raw value only when
+    the shift was not clamped, so callers that need the raw must persist the
+    original score as well.
     """
     if score.value is None:
         return score
