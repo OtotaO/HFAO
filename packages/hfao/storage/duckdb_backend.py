@@ -46,11 +46,29 @@ _CONNECTION_SETUP = (
 )
 
 
+class DuckDBFileLockedError(duckdb.IOException):
+    """Another process holds the DuckDB file's write lock (§6.1).
+
+    Embedded DuckDB admits one read-write process per file. Subclasses
+    ``duckdb.IOException`` so existing handlers keep working.
+    """
+
+
 class DuckDBBackend:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.RLock()
-        self._con = duckdb.connect(self._path)
+        try:
+            self._con = duckdb.connect(self._path)
+        except duckdb.IOException as e:
+            if "lock" not in str(e).lower():
+                raise
+            raise DuckDBFileLockedError(
+                f"DuckDB file {self._path!r} is locked by another process. "
+                "In the single-binary shape only one HFAO process may open "
+                "it (e.g. stop `hfao up` / the ingest server before running "
+                f"this command). DuckDB said: {e}"
+            ) from e
         for stmt in _CONNECTION_SETUP:
             self._con.execute(stmt)
 
@@ -136,12 +154,16 @@ class DuckDBBackend:
     def search_traces_text(
         self, project_id: str, query: str, limit: int = 50
     ) -> list[dict[str, Any]]:
-        like = f"%{query}%"
+        # Keyword match on the literal query: escape the escape char first,
+        # then LIKE wildcards, so '%' / '_' match themselves (§9.2).
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         sql = """
         SELECT DISTINCT trace_id, name, start_time
         FROM events_current
         WHERE project_id = ?
-          AND (input ILIKE ? OR output ILIKE ? OR name ILIKE ?)
+          AND (input ILIKE ? ESCAPE '\\' OR output ILIKE ? ESCAPE '\\'
+               OR name ILIKE ? ESCAPE '\\')
         ORDER BY start_time DESC
         LIMIT ?
         """

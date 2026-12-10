@@ -307,3 +307,60 @@ def test_control_plane_annotation_queue_crud(tmp_path: Path) -> None:
     # Re-enqueue is idempotent on the (queue, trace, observation) key.
     cp.enqueue_annotation_item(queue_id=q["id"], trace_id="t2", observation_id="o9")
     assert len(cp.list_annotation_items(queue_id=q["id"])) == 2
+
+
+def test_duckdb_search_traces_text_escapes_like_wildcards(backend: DuckDBBackend) -> None:
+    """§9.2 keyword search matches '%', '_' and '\\' literally (Q-36)."""
+    backend.write_events(
+        [
+            _obs(trace_id="t1", observation_id="o1", input="hello"),
+            _obs(trace_id="t2", observation_id="o2", input="50% off"),
+            _obs(trace_id="t3", observation_id="o3", input="a_b"),
+            _obs(trace_id="t4", observation_id="o4", input="c:\\path"),
+        ]
+    )
+
+    def hits(q: str) -> set[str]:
+        return {h["trace_id"] for h in backend.search_traces_text("p1", q)}
+
+    assert hits("%") == {"t2"}
+    assert hits("_") == {"t3"}
+    assert hits("\\") == {"t4"}
+    assert hits("HELLO") == {"t1"}
+
+
+_LOCK_HOLDER = """
+import sys, time
+from hfao.storage.duckdb_backend import DuckDBBackend
+b = DuckDBBackend(sys.argv[1])
+b.init_schema()
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def test_duckdb_second_process_gets_clear_lock_error(tmp_path: Path) -> None:
+    """§6.1 single-file shape: a second opener gets an actionable error."""
+    import subprocess
+    import sys
+
+    import duckdb
+    from hfao.storage.duckdb_backend import DuckDBFileLockedError
+
+    db = tmp_path / "h.duckdb"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER, str(db)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "ready"
+        with pytest.raises(DuckDBFileLockedError) as exc:
+            DuckDBBackend(db)
+        assert str(db) in str(exc.value)
+        assert "another process" in str(exc.value)
+        assert isinstance(exc.value, duckdb.IOException)
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
