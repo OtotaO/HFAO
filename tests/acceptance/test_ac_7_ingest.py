@@ -8,6 +8,9 @@ Covers §7.5:
 - test_batch_flush_at_age
 - test_event_version_monotonic
 
+The ``hfao_ingest_backpressure_total`` counter (§7.3) is pinned as a
+strict xfail until §16 Q-24 is resolved.
+
 The sustained 500 rps perf gate (§7.5) lives under ``tests/perf/`` and
 is exercised separately; it is not part of the CI acceptance gate.
 """
@@ -18,8 +21,10 @@ import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+import msgspec
 import pytest
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
@@ -58,32 +63,92 @@ def _otlp_request(span_id_hex: str, model: str = "gpt-4o") -> bytes:
     return req.SerializeToString()
 
 
-def test_429_when_buffer_full(tmp_path: pytest.FixtureRequest) -> None:
-    # Tiny buffer so we can saturate it.
+def _obs_n(n: int, *, prefix: str = "o", trace_id: str = "t1") -> list[Observation]:
+    now = datetime.now(timezone.utc)
+    return [
+        Observation(
+            project_id="p1",
+            trace_id=trace_id,
+            observation_id=f"{prefix}{i}",
+            name="x",
+            type="GENERATION",
+            start_time=now,
+            ingested_at=now,
+        )
+        for i in range(n)
+    ]
+
+
+def _post(client: TestClient, span_id_hex: str) -> Any:  # noqa: ANN401 — httpx Response
+    return client.post(
+        "/v1/traces",
+        content=_otlp_request(span_id_hex),
+        headers={"content-type": "application/x-protobuf"},
+    )
+
+
+def test_429_when_buffer_full(tmp_path: Path) -> None:
+    """§7.3: HTTP 429 + ``Retry-After: 1`` once the buffer is >= 80% full.
+
+    Uses a real ``MemoryBuffer`` so the threshold computation itself is
+    exercised (queued observations + scores vs. capacity), not a stub.
+    """
     backend = DuckDBBackend(":memory:")
     backend.init_schema()
-
-    class _Buf(MemoryBuffer):
-        def near_full(self) -> bool:
-            return True
-
-    buf = _Buf(capacity=8)
+    buf = MemoryBuffer(capacity=100)
     # Use a per-test tempdir for the body store so the fixture works on
     # GitHub-hosted runners where the Docker default ``/data/bodies`` is
     # not writable.
     cfg = HFAOConfig(project="ingest-test", bodies_path=str(tmp_path / "bodies"))
     app = create_app(backend=backend, buffer=buf, config=cfg)
     with TestClient(app) as client:
-        r = client.post(
-            "/v1/traces",
-            content=_otlp_request("0011223344556677"),
-            headers={"content-type": "application/x-protobuf"},
-        )
+        # 78 queued items (78%) is below the threshold: accepted.
+        buf.put(_obs_n(78), [])
+        assert not buf.near_full()
+        ok = _post(client, "0011223344556677")
+        assert ok.status_code == 200
+        # The accepted span itself was queued: 79 items, still below 80%.
+        assert not buf.near_full()
+        ok2 = _post(client, "0011223344556678")
+        assert ok2.status_code == 200
+        # 80 items == 80% of capacity: backpressure engages.
+        assert buf.near_full()
+        r = _post(client, "0011223344556679")
     assert r.status_code == 429
     assert r.headers.get("Retry-After") == "1"
+    # The rejected request must not have been enqueued.
+    obs, _ = buf.drain(timeout=0.1)
+    assert len(obs) == 80
+    assert "0011223344556679" not in {o.observation_id for o in obs}
+    # Draining relieves backpressure.
+    assert not buf.near_full()
 
 
-def test_dlq_on_persistent_storage_failure() -> None:
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "SPEC §16 Q-24 (pending): §7.3 names hfao_ingest_backpressure_total"
+        "{project_id} but no library, /metrics route or label rule is decided."
+    ),
+)
+def test_backpressure_counter_incremented(tmp_path: Path) -> None:
+    """§7.3: every 429 increments ``hfao_ingest_backpressure_total``."""
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    buf = MemoryBuffer(capacity=1)
+    buf.put(_obs_n(1), [])
+    cfg = HFAOConfig(project="ingest-test", bodies_path=str(tmp_path / "bodies"))
+    app = create_app(backend=backend, buffer=buf, config=cfg)
+    with TestClient(app) as client:
+        assert _post(client, "0011223344556677").status_code == 429
+        metrics = client.get("/metrics")
+    assert metrics.status_code == 200
+    assert "hfao_ingest_backpressure_total" in metrics.text
+
+
+def test_dlq_on_persistent_storage_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class _FailingBackend:
         """StorageBackend stub that fails every write_events."""
 
@@ -139,8 +204,17 @@ def test_dlq_on_persistent_storage_failure() -> None:
         ) -> list[dict[str, Any]]:
             return []
 
+    calls: list[int] = []
+    real_write = _FailingBackend.write_events
+
+    def _counting_write(self: _FailingBackend, events: Iterable[Observation]) -> int:
+        calls.append(1)
+        return real_write(self, events)
+
+    _FailingBackend.write_events = _counting_write  # type: ignore[method-assign] — count retries
     backend: StorageBackend = _FailingBackend()
-    buf = MemoryBuffer()
+    dlq_dir = tmp_path / "dead-letter"
+    buf = MemoryBuffer(dlq_dir=dlq_dir)
     writer = IngestWriter(backend=backend, buffer=buf)
 
     now = datetime.now(timezone.utc)
@@ -152,52 +226,88 @@ def test_dlq_on_persistent_storage_failure() -> None:
         type="GENERATION",
         start_time=now,
         ingested_at=now,
+        input="payload",
     )
     buf.put([obs], [])
 
-    # Manually invoke the flush path (no sleep on the 100ms/500ms/2s retries;
-    # we monkeypatch time.sleep to skip the long waits).
-    original_sleep = time.sleep
-    try:
-        time.sleep = lambda _s: None  # type: ignore[assignment]
-        writer._flush([obs], [])  # pyright: ignore[reportPrivateUsage]
-    finally:
-        time.sleep = original_sleep
+    # Invoke the flush path directly, recording (not sleeping) the
+    # 100ms/500ms/2s back-off delays.
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    writer._flush([obs], [])  # pyright: ignore[reportPrivateUsage]
 
+    # §7.2: one initial attempt + 3 retries with 100ms / 500ms / 2s back-off.
+    assert len(calls) == 4
+    assert sleeps == [pytest.approx(0.1), pytest.approx(0.5), pytest.approx(2.0)]
     assert buf.dlq_size == 1
+    # §7.2 single-binary: the batch lands in the ``dead-letter/`` directory
+    # (survives a restart), and decodes back to the original observation.
+    files = sorted(dlq_dir.glob("*.msgpack"))
+    assert len(files) == 1
+    decoded = msgspec.msgpack.decode(files[0].read_bytes())
+    assert decoded["observations"][0]["observation_id"] == "o1"
+    assert decoded["observations"][0]["input"] == "payload"
+    assert decoded["scores"] == []
 
 
 def test_batch_flush_at_size() -> None:
-    """Batch drains grab everything available up to the size cap."""
+    """§7.2: a drained batch holds at most 10,000 observations."""
     buf = MemoryBuffer(capacity=1_000_000)
-    now = datetime.now(timezone.utc)
-    for i in range(5):
-        buf.put(
-            [
-                Observation(
-                    project_id="p1",
-                    trace_id="t1",
-                    observation_id=f"o{i}",
-                    name="x",
-                    type="GENERATION",
-                    start_time=now,
-                    ingested_at=now,
-                )
-            ],
-            [],
-        )
+    buf.put(_obs_n(5), [])
     obs, _ = buf.drain(timeout=0.1)
     assert [o.observation_id for o in obs] == [f"o{i}" for i in range(5)]
 
+    # One oversized put is split across drains at the 10k cap, in order.
+    buf.put(_obs_n(15_000), [])
+    first, _ = buf.drain(timeout=0.1)
+    second, _ = buf.drain(timeout=0.1)
+    assert len(first) == 10_000
+    assert len(second) == 5_000
+    assert first[0].observation_id == "o0"
+    assert second[0].observation_id == "o10000"
 
-def test_batch_flush_at_age() -> None:
-    """If no items arrive within ``timeout``, drain returns empty lists."""
+    # Two puts that together exceed the cap never merge into one batch.
+    buf.put(_obs_n(9_999, prefix="a"), [])
+    buf.put(_obs_n(9_999, prefix="b"), [])
+    a, _ = buf.drain(timeout=0.1)
+    b, _ = buf.drain(timeout=0.1)
+    assert len(a) <= 10_000 and len(b) <= 10_000
+    assert len(a) + len(b) == 19_998
+
+
+def test_batch_flush_at_age(tmp_path: Path) -> None:
+    """§7.2: a partial batch is flushed to storage within 2 s.
+
+    An empty drain blocks for ``timeout`` and returns nothing; a single
+    queued observation (far below the size cap) is persisted by the
+    writer within the 2 s age cap.
+    """
     buf = MemoryBuffer()
     started = time.monotonic()
     obs, scs = buf.drain(timeout=0.2)
     elapsed = time.monotonic() - started
     assert obs == [] and scs == []
     assert 0.15 <= elapsed <= 1.0
+
+    backend = DuckDBBackend(str(tmp_path / "age.duckdb"))
+    backend.init_schema()
+    writer = IngestWriter(backend=backend, buffer=buf)
+    writer.start()
+    try:
+        # Let the writer enter its idle drain wait first.
+        time.sleep(0.3)
+        put_at = time.monotonic()
+        buf.put(_obs_n(1), [])
+        found_at: float | None = None
+        while time.monotonic() - put_at < 5.0:
+            if backend.get_trace("p1", "t1"):
+                found_at = time.monotonic()
+                break
+            time.sleep(0.02)
+    finally:
+        writer.stop(timeout=5.0)
+    assert found_at is not None, "partial batch never flushed"
+    assert found_at - put_at <= 2.5
 
 
 def test_event_version_monotonic() -> None:
@@ -245,6 +355,39 @@ def test_event_version_monotonic() -> None:
     assert len(got) == 1
     assert got[0].status == "error"
     assert got[0].event_version == 2
+
+
+def test_event_version_monotonic_through_ingest(tmp_path: Path) -> None:
+    """§7.4: the ingest path assigns a monotonic ``event_version``.
+
+    The same OTLP span posted twice must get a strictly higher version the
+    second time, so the re-ingested row wins on both DuckDB and
+    ClickHouse ReplacingMergeTree (equal versions have no ordering).
+    """
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    buf = MemoryBuffer()
+    cfg = HFAOConfig(project="ingest-test", bodies_path=str(tmp_path / "bodies"))
+    app = create_app(backend=backend, buffer=buf, config=cfg)
+    with TestClient(app) as client:
+        assert _post(client, "0011223344556677").status_code == 200
+        first, _ = buf.drain(timeout=0.5)
+        assert client.post(
+            "/v1/traces",
+            content=_otlp_request("0011223344556677", model="gpt-4o-mini"),
+            headers={"content-type": "application/x-protobuf"},
+        ).status_code == 200
+        second, _ = buf.drain(timeout=0.5)
+    [v1] = first
+    [v2] = second
+    assert v1.observation_id == v2.observation_id
+    assert v2.event_version > v1.event_version
+    # Write newest first: the stored row must still be the higher version.
+    backend.write_events([v2])
+    backend.write_events([v1])
+    [stored] = backend.get_trace(v1.project_id, v1.trace_id)
+    assert stored.event_version == v2.event_version
+    assert stored.model == "gpt-4o-mini"
 
 
 def test_writer_protocol_safety() -> None:
