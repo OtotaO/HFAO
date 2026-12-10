@@ -33,6 +33,7 @@ import json
 import math
 import random
 import statistics
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from hfao.compute.eval.engine import EvalContext, Evaluator, resolve
-from hfao.compute.eval.runner import maybe_json
+from hfao.compute.eval.runner import maybe_json, with_measured_duration
 from hfao.schema.experiments import (
     PairedTest,
     Variant,
@@ -253,21 +254,19 @@ def _execute_runs(
                     expected_output=ctx_expected,
                     metadata=ctx_metadata | {"variant_id": variant.id, "trace_id": trace_id},
                 )
+                t0 = time.perf_counter()
                 try:
                     output = runtime(variant, run_ctx)
+                    run_metadata = run_ctx.metadata
                 except Exception as exc:  # noqa: BLE001 — capture per-run errors
                     output = None
-                    run_ctx = EvalContext(
-                        input=run_ctx.input,
-                        output=None,
-                        expected_output=run_ctx.expected_output,
-                        metadata={**run_ctx.metadata, "runtime_error": str(exc)},
-                    )
+                    run_metadata = {**run_ctx.metadata, "runtime_error": str(exc)}
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 run_ctx = EvalContext(
                     input=run_ctx.input,
                     output=output,
                     expected_output=run_ctx.expected_output,
-                    metadata=run_ctx.metadata,
+                    metadata=with_measured_duration(run_metadata, elapsed_ms),
                 )
 
                 scores_for_run: list[Score] = []

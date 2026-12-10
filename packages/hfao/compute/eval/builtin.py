@@ -64,6 +64,32 @@ def _empty_score(name: str, comment: str) -> Score:
     )
 
 
+def _no_data_score(name: str, comment: str) -> Score:
+    """A score for "nothing to measure": ``value=None`` (nullable per §4), so
+    missing data is not reported as the worst possible grade."""
+    return Score(
+        project_id="",
+        trace_id="",
+        observation_id=None,
+        name=name,
+        value=None,
+        source="HEURISTIC",
+        comment=comment,
+        timestamp=_now(),
+    )
+
+
+def _finite_float(raw: Any) -> float | None:
+    """``float(raw)`` if it parses and is finite, else ``None``."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def canonical_text(value: Any) -> str:
     """Canonical text for equality checks, symmetric on both sides.
 
@@ -600,9 +626,11 @@ class LatencyP95(Evaluator):
     """Score is 1 - normalised p95, lower latency = higher score.
 
     Reads ``ctx.metadata['latencies_ms']`` (list[float]) or
-    ``ctx.metadata['duration_ms']`` (single value). ``target_ms`` is the
-    "p95 budget"; latencies at or below it score 1.0, latencies double the
-    budget score 0.0, linear in between.
+    ``ctx.metadata['duration_ms']`` (single value; the runners fill it with
+    the measured runtime latency when the item carries none). ``target_ms``
+    is the "p95 budget"; latencies at or below it score 1.0, latencies double
+    the budget score 0.0, linear in between. Unparseable / non-finite samples
+    are skipped; with no usable sample the score value is ``None``.
     """
 
     target_ms: float = 1000.0
@@ -610,15 +638,21 @@ class LatencyP95(Evaluator):
     version: str = "v1"
 
     def __call__(self, ctx: EvalContext) -> Score:
-        samples: Sequence[float] | None = None
+        raw_samples: list[Any] = []
         raw = ctx.metadata.get("latencies_ms")
         if isinstance(raw, list) and raw:
-            raw_list = cast("list[Any]", raw)
-            samples = [float(x) for x in raw_list if x is not None]
+            raw_samples = cast("list[Any]", raw)
         elif ctx.metadata.get("duration_ms") is not None:
-            samples = [float(ctx.metadata["duration_ms"])]
+            raw_samples = [ctx.metadata["duration_ms"]]
+        samples: list[float] = [
+            v for v in (_finite_float(x) for x in raw_samples) if v is not None
+        ]
+        skipped = len(raw_samples) - len(samples)
         if not samples:
-            return _empty_score(self.name, "no latency samples in metadata")
+            comment = "no latency samples in metadata"
+            if skipped:
+                comment += f" ({skipped} unusable)"
+            return _no_data_score(self.name, comment)
         p95 = _percentile(samples, 0.95)
         if p95 <= self.target_ms:
             value = 1.0
@@ -633,7 +667,10 @@ class LatencyP95(Evaluator):
             name=self.name,
             value=value,
             source="HEURISTIC",
-            comment=f"p95={p95:.0f}ms target={self.target_ms:.0f}ms",
+            comment=(
+                f"p95={p95:.0f}ms target={self.target_ms:.0f}ms"
+                + (f" ({skipped} unusable samples skipped)" if skipped else "")
+            ),
             timestamp=_now(),
         )
 
@@ -644,7 +681,11 @@ def _percentile(values: Sequence[float], q: float) -> float:
     if len(values) == 1:
         return values[0]
     try:
-        return float(statistics.quantiles(values, n=100)[int(q * 100) - 1])
+        # "inclusive" interpolates within the observed range (min <= p <= max);
+        # the default "exclusive" method extrapolates past the max for small n.
+        return float(
+            statistics.quantiles(values, n=100, method="inclusive")[int(q * 100) - 1]
+        )
     except statistics.StatisticsError:
         return max(values)
 
@@ -659,7 +700,8 @@ class CostPerCall(Evaluator):
     """Score reflects how *under* budget the call was (lower cost → higher score).
 
     Reads ``ctx.metadata['cost_usd']``. ``budget_usd`` is the per-call ceiling
-    above which the score is 0.0.
+    above which the score is 0.0. Missing or non-numeric cost → ``value=None``
+    (no data), not 0.0.
     """
 
     budget_usd: float = 0.05
@@ -669,11 +711,10 @@ class CostPerCall(Evaluator):
     def __call__(self, ctx: EvalContext) -> Score:
         raw = ctx.metadata.get("cost_usd")
         if raw is None:
-            return _empty_score(self.name, "no cost_usd in metadata")
-        try:
-            cost = float(raw)
-        except (TypeError, ValueError):
-            return _empty_score(self.name, f"cost_usd not numeric: {raw!r}")
+            return _no_data_score(self.name, "no cost_usd in metadata")
+        cost = _finite_float(raw)
+        if cost is None:
+            return _no_data_score(self.name, f"cost_usd not numeric: {raw!r}")
         if cost <= 0:
             value = 1.0
         elif cost >= self.budget_usd:

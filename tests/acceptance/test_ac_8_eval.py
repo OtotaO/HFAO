@@ -11,10 +11,16 @@ sampler, the calibration helpers, and the CLI ``hfao eval run`` integration.
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hfao.compute.causal.judge import DeterministicJudge
@@ -536,3 +542,239 @@ def test_cli_eval_run_gate_exits_nonzero(
     )
     assert result.exit_code == 1
     assert "passed=False" in result.stdout
+
+
+# --------------------------------------------------------------------------- #
+# Regressions: offline runner, gate parser, sampler, latency / cost evaluators
+# --------------------------------------------------------------------------- #
+
+_HEX32 = re.compile(r"^[0-9a-f]{32}$")
+
+
+def test_eval_run_offline_scores_attach_to_run_trace_not_source(
+    backend: DuckDBBackend, control: ControlPlane
+) -> None:
+    ws = control.create_workspace(slug="w", name="W")
+    proj = control.create_project(workspace_id=ws["id"], slug="p", name="P")
+    ds = control.create_dataset(project_id=proj["id"], name="from-prod")
+    source = "a" * 32
+    control.add_dataset_item(
+        project_id=proj["id"], dataset_id=ds["id"], input="q1",
+        expected_output="x", source_trace_id=source,
+    )
+    control.add_dataset_item(
+        project_id=proj["id"], dataset_id=ds["id"], input="q2", expected_output="y",
+    )
+    seen: dict[str, str] = {}
+
+    def runtime(ctx: EvalContext) -> str:
+        seen[str(ctx.metadata["dataset_item_id"])] = str(ctx.metadata["trace_id"])
+        return "out"
+
+    trace_ids_by_run: list[set[str]] = []
+    for _ in range(2):
+        seen.clear()
+        result = run_offline(
+            backend=backend, control=control, project_id=proj["id"],
+            dataset_id=ds["id"], evaluators=["exact_match"], runtime=runtime,
+        )
+        ids = {s.trace_id for s in result.scores}
+        assert len(ids) == 2
+        for s in result.scores:
+            assert _HEX32.match(s.trace_id)
+            assert s.trace_id != source
+            assert s.observation_id is None
+        assert ids == set(seen.values())
+        trace_ids_by_run.append(ids)
+    assert trace_ids_by_run[0].isdisjoint(trace_ids_by_run[1])
+    assert backend.get_scores(proj["id"], source) == []
+
+
+def test_http_runtime_propagates_traceparent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from hfao.compute.eval import http_runtime
+
+    captured: dict[str, Any] = {}
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        captured.update(kwargs)
+        return httpx.Response(200, json={"output": "ok"})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    tid = "b" * 32
+    out = http_runtime("http://agent.invalid/run")(
+        EvalContext(input="x", output=None, metadata={"trace_id": tid})
+    )
+    assert out == "ok"
+    assert re.match(rf"^00-{tid}-[0-9a-f]{{16}}-01$", captured["headers"]["traceparent"])
+
+
+def test_eval_run_offline_measures_latency(
+    backend: DuckDBBackend, control: ControlPlane
+) -> None:
+    ws = control.create_workspace(slug="w", name="W")
+    proj = control.create_project(workspace_id=ws["id"], slug="p", name="P")
+    ds = control.create_dataset(project_id=proj["id"], name="lat")
+    control.add_dataset_item(project_id=proj["id"], dataset_id=ds["id"], input="q")
+
+    def slow(_ctx: EvalContext) -> str:
+        time.sleep(0.01)
+        return "a"
+
+    result = run_offline(
+        backend=backend, control=control, project_id=proj["id"],
+        dataset_id=ds["id"], evaluators=["latency_p95", "cost_per_call"],
+        runtime=slow, gate=parse_gate("latency_p95>=0.8"),
+    )
+    lat = next(s for s in result.scores if s.name == "latency_p95")
+    assert lat.value == 1.0
+    assert (lat.comment or "").startswith("p95=")
+    assert result.eval_run.gate_passed is True
+    # No cost data at all → no fake 0.0 in the summary; a gate on it fails.
+    cost = next(s for s in result.scores if s.name == "cost_per_call")
+    assert cost.value is None
+    assert "cost_per_call" not in result.eval_run.summary
+    passed, reason = evaluate_gate(parse_gate("cost_per_call>=0.5"), result.eval_run.summary)
+    assert passed is False and "missing metric" in reason
+
+
+def test_seeded_duration_is_not_overwritten_by_measurement(
+    backend: DuckDBBackend, control: ControlPlane
+) -> None:
+    ws = control.create_workspace(slug="w", name="W")
+    proj = control.create_project(workspace_id=ws["id"], slug="p", name="P")
+    ds = control.create_dataset(project_id=proj["id"], name="lat")
+    control.add_dataset_item(
+        project_id=proj["id"], dataset_id=ds["id"], input="q",
+        metadata={"duration_ms": "4321"},
+    )
+    result = run_offline(
+        backend=backend, control=control, project_id=proj["id"],
+        dataset_id=ds["id"], evaluators=["latency_p95"],
+    )
+    assert "p95=4321ms" in (result.scores[0].comment or "")
+
+
+def test_latency_and_cost_without_data_are_none() -> None:
+    assert LatencyP95()(EvalContext(input="x", output="y")).value is None
+    assert CostPerCall()(EvalContext(input="x", output="y")).value is None
+    bad_cost = EvalContext(input="x", output="y", metadata={"cost_usd": "n/a"})
+    assert CostPerCall()(bad_cost).value is None
+
+
+def test_latency_p95_does_not_extrapolate_past_max() -> None:
+    ev = LatencyP95(target_ms=1000.0)
+    ctx = EvalContext(input="x", output="y", metadata={"latencies_ms": [900, 950, 1000]})
+    assert ev(ctx).value == 1.0
+    two = ev(EvalContext(input="x", output="y", metadata={"latencies_ms": [100, 200]}))
+    match = re.search(r"p95=(\d+)ms", two.comment or "")
+    assert match is not None and int(match.group(1)) <= 200
+
+
+def test_latency_p95_tolerates_non_numeric_samples() -> None:
+    ev = LatencyP95(target_ms=1000.0)
+    for md in ({"latencies_ms": ["fast"]}, {"duration_ms": "n/a"}):
+        assert ev(EvalContext(input="x", output="y", metadata=md)).value is None
+    mixed = ev(
+        EvalContext(input="x", output="y", metadata={"latencies_ms": ["120", "fast", "130"]})
+    )
+    assert mixed.value == 1.0
+    assert "p95=130ms" in (mixed.comment or "")
+
+
+def test_eval_run_offline_survives_bad_duration_metadata(
+    backend: DuckDBBackend, control: ControlPlane
+) -> None:
+    ws = control.create_workspace(slug="w", name="W")
+    proj = control.create_project(workspace_id=ws["id"], slug="p", name="P")
+    ds = control.create_dataset(project_id=proj["id"], name="bad")
+    control.add_dataset_item(
+        project_id=proj["id"], dataset_id=ds["id"], input="a", expected_output="a",
+        metadata={"duration_ms": "n/a"},
+    )
+    control.add_dataset_item(
+        project_id=proj["id"], dataset_id=ds["id"], input="b", expected_output="b",
+    )
+    result = run_offline(
+        backend=backend, control=control, project_id=proj["id"],
+        dataset_id=ds["id"], evaluators=["exact_match", "latency_p95"],
+    )
+    assert len(result.scores) == 4
+    assert result.eval_run.summary["exact_match"] == 1.0
+
+
+def test_empty_dataset_gate_does_not_pass_vacuously(
+    backend: DuckDBBackend, control: ControlPlane
+) -> None:
+    ws = control.create_workspace(slug="w", name="W")
+    proj = control.create_project(workspace_id=ws["id"], slug="p", name="P")
+    ds = control.create_dataset(project_id=proj["id"], name="empty")
+    result = run_offline(
+        backend=backend, control=control, project_id=proj["id"],
+        dataset_id=ds["id"], evaluators=["exact_match"],
+        gate=parse_gate("exact_match<=0.5"),
+    )
+    assert result.eval_run.gate_passed is False
+    assert result.eval_run.status == "failed"
+    assert "exact_match" not in result.eval_run.summary
+    assert "no items" in (result.eval_run.failure_reason or "")
+
+
+def test_runtime_errors_surface_in_failure_reason(
+    backend: DuckDBBackend, control: ControlPlane, seeded: tuple[str, str]
+) -> None:
+    project_id, dataset_id = seeded
+
+    def down(_ctx: EvalContext) -> str:
+        raise RuntimeError("endpoint down")
+
+    result = run_offline(
+        backend=backend, control=control, project_id=project_id,
+        dataset_id=dataset_id, evaluators=["exact_match"], runtime=down,
+    )
+    reason = result.eval_run.failure_reason or ""
+    assert "2/2" in reason and "endpoint down" in reason
+
+
+def test_parse_gate_accepts_valid_thresholds_and_names() -> None:
+    assert parse_gate("exact_match>=1.").threshold == 1.0
+    assert parse_gate("exact_match>=1e-3").threshold == pytest.approx(0.001)
+    assert parse_gate("x>=-0.5").threshold == -0.5
+    assert parse_gate("my-eval>=0.5").name == "my-eval"
+    assert parse_gate("a.b<0.5").name == "a.b"
+    passed, _ = evaluate_gate(parse_gate("my-eval>=0.5"), {"my-eval": 0.6})
+    assert passed is True
+    for bad in ("x>=nan", "x>=inf", "x>=abc", "a>=1 and b>=2"):
+        with pytest.raises(ValueError, match="invalid gate"):
+            parse_gate(bad)
+
+
+def test_should_sample_online_non_hex_is_process_independent() -> None:
+    ids = [f"trace-{i}" for i in range(32)] + ["exp-abc-1-v1-0", "dsi_zzz"]
+    code = (
+        "import json, sys\n"
+        "from hfao.compute.eval import should_sample_online\n"
+        f"ids = {ids!r}\n"
+        "print(json.dumps([should_sample_online(trace_id=t, sample_pct=50) for t in ids]))\n"
+    )
+    outs = []
+    for seed in ("1", "2"):
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True, text=True, check=True,
+        )
+        outs.append(json.loads(proc.stdout))
+    local = [should_sample_online(trace_id=t, sample_pct=50) for t in ids]
+    assert outs[0] == outs[1] == local
+
+
+def test_should_sample_online_nan_pct_samples_nothing() -> None:
+    assert should_sample_online(trace_id="abcdef12", sample_pct=float("nan")) is False
+
+
+def test_should_sample_online_non_hex_rough_rate() -> None:
+    hits = sum(
+        should_sample_online(trace_id=f"trace-{i}", sample_pct=20) for i in range(4000)
+    )
+    assert 600 <= hits <= 1000
