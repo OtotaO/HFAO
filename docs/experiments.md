@@ -146,13 +146,13 @@ correction.
 | `paired_test=` | Implementation |
 | :-- | :-- |
 | `wilcoxon_signed_rank` (default) | two-sided; zero differences dropped; average ranks for ties; **normal approximation**, no continuity or tie correction |
-| `paired_t` | two-sided; the statistic uses the population standard deviation of the differences and is referred to the **normal** distribution, not Student's t |
-| `sign_test` | binomial, zero differences dropped |
+| `paired_t` | two-sided; sample standard deviation of the differences; exact Student's t tail at n−1 degrees of freedom |
+| `sign_test` | exact two-sided binomial, zero differences dropped |
 | `none` | no test |
 
-These are implemented in pure Python to avoid a SciPy dependency. The normal
-approximations are rough for small samples: with the six pairings above, an
-exact Wilcoxon test would not give the same p-value. Treat a small-sample
+These are implemented in pure Python to avoid a SciPy dependency. The
+Wilcoxon normal approximation is rough for small samples: with the six
+pairings above, an exact Wilcoxon test would not give the same p-value. Treat a small-sample
 p-value as indicative, and export the per-run scores if you need an exact
 test.
 

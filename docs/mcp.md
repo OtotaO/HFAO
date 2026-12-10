@@ -174,7 +174,7 @@ server:
 | :-- | :-- |
 | Missing or invalid key | The MCP `initialize` handshake still succeeds (HTTP 200). Every **tool call** fails with `authentication required: present a valid hfao_pat_ API key`. |
 | Project in another workspace, or unknown | Tool call fails (`unknown project: nope` for an unknown id). Keys are scoped to one workspace. |
-| Role of the key | **Not checked.** A key with role `viewer` successfully called `score_observation`. The [role matrix](auth.md#roles-and-permissions) is not applied to MCP tools. |
+| Role of the key | Checked against the [role matrix](auth.md#roles-and-permissions): `score_observation` needs `score:write`, `run_eval` needs `eval:run`, `create_subscription` needs `monitor:write`, and read tools need `trace:read`. *(read)* |
 | Revoked key | `api_keys.verify` returns nothing for a revoked key (checked at the library level, not through the server). |
 
 Since authentication happens per tool call, the tool *list* is visible to an
@@ -186,21 +186,19 @@ only credential it accepts.
 
 ## Read-only mode
 
-Set `HFAO_MCP_READ_ONLY=true` (also `1`, `yes`, `on`) to refuse the two tools
-that write annotations and subscriptions:
+Set `HFAO_MCP_READ_ONLY=true` (also `1`, `yes`, `on`) to refuse the tools
+that write:
 
 ```text
 Error calling tool 'score_observation': server is in read-only mode (HFAO_MCP_READ_ONLY=true)
 ```
 
-`create_subscription` has the same guard. `run_eval` does **not**: it executes
-a runtime and writes scores even in read-only mode. If you need a strictly
-read-only endpoint, put a filter in front of the server.
+`create_subscription` and `run_eval` have the same guard. *(read)*
 
 ## Audit
 
-`score_observation` writes an audit entry (actor = the API key id) to the
-workspace's audit log. See [Auth & RBAC](auth.md#audit-log).
+`score_observation`, `create_subscription` and `run_eval` write an audit
+entry (actor = the API key id) to the workspace's audit log. *(read)* See [Auth & RBAC](auth.md#audit-log).
 
 ## The cockpit's MCP export is a different thing
 

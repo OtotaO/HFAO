@@ -29,7 +29,7 @@ spec:
       containers:
         - name: ingest
           image: "{{ .Values.imageIngest.repository }}:{{ include "hfao.ingestImageTag" . }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          imagePullPolicy: {{ .Values.imageIngest.pullPolicy | default .Values.image.pullPolicy }}
           ports:
             - name: otlp-http
               containerPort: 4318
@@ -41,12 +41,14 @@ spec:
               value: "4318"
             {{- include "hfao.envCommon" . | nindent 12 }}
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /health
               port: otlp-http
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /health
               port: otlp-http
             initialDelaySeconds: 30
             periodSeconds: 30

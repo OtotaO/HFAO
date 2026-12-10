@@ -51,9 +51,7 @@ names. The code follows Appendix A.
 | `HFAO_INGEST_MAX_BODY_BYTES` | `4194304` (4 MiB) | larger request bodies get HTTP 413 |
 | `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` | `65536` (64 KiB) | `input` / `output` larger than this is [offloaded](../storage.md#body-offload) |
 
-The first two are used by `python -m hfao.ingest.server`, which is
-[not usable as shipped](../known-limitations.md#ingest-server-entry-point);
-the `serve_ingest.py` script in Getting started sets host and port itself.
+The first two are the bind address of `python -m hfao.ingest.server`.
 
 ## Path defaults and fallbacks
 

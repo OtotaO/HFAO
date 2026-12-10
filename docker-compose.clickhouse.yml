@@ -9,6 +9,13 @@
 # services. The shared ``hfao-data`` volume from the base compose stays for
 # the body offload (§6.6) only.
 #
+# HFAO talks to ClickHouse over its HTTP interface (clickhouse-connect), so
+# HFAO_CLICKHOUSE_DSN uses port 8123 (8443 with clickhouses:// for TLS /
+# ClickHouse Cloud), never the native-protocol port 9000.
+#
+# The Postgres control plane is not implemented yet: ControlPlane accepts
+# SQLite only (SPEC §16 Q-26, pending), so this shape does not start as is.
+#
 # Defaults are dev-grade. For production:
 #   - replace clickhouse-server with ClickHouse Cloud (set HFAO_CLICKHOUSE_DSN)
 #   - replace postgres with managed Postgres (set HFAO_CONTROL_PLANE_DSN)
@@ -32,6 +39,12 @@ services:
         hard: 262144
     volumes:
       - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "hfao", "--password", "hfao",
+             "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     restart: unless-stopped
 
   postgres:
@@ -45,6 +58,11 @@ services:
       POSTGRES_DB: hfao_control
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "hfao", "-d", "hfao_control"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     restart: unless-stopped
 
   redis:
@@ -54,38 +72,43 @@ services:
       - "6379:6379"
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     restart: unless-stopped
 
   # Reconfigure the cockpit container to use ClickHouse + Postgres + Redis.
   cockpit:
     environment:
       HFAO_BACKEND: clickhouse
-      HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:9000/hfao
+      HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:8123/hfao
       HFAO_CONTROL_PLANE_DSN: postgresql://hfao:hfao@postgres:5432/hfao_control
       HFAO_REDIS_URL: redis://redis:6379/0
       HFAO_BODIES_PATH: /data/bodies
     depends_on:
       clickhouse:
-        condition: service_started
+        condition: service_healthy
       postgres:
-        condition: service_started
+        condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
 
   ingest:
     environment:
       HFAO_BACKEND: clickhouse
-      HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:9000/hfao
+      HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:8123/hfao
       HFAO_CONTROL_PLANE_DSN: postgresql://hfao:hfao@postgres:5432/hfao_control
       HFAO_REDIS_URL: redis://redis:6379/0
       HFAO_BODIES_PATH: /data/bodies
     depends_on:
       clickhouse:
-        condition: service_started
+        condition: service_healthy
       postgres:
-        condition: service_started
+        condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   clickhouse-data:

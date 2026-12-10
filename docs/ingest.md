@@ -335,7 +335,9 @@ up to about two seconds after they are accepted.
 
 ## Running the endpoint
 
+`python -m hfao.ingest.server` boots Granian on `HFAO_INGEST_HOST` /
+`HFAO_INGEST_PORT` (default `0.0.0.0:4318`) and builds the backend, buffer and
+writer inside its worker process. It runs as a process of its own; `hfao up`
+does not start it ([Known limitations](known-limitations.md#ingest-server-is-a-separate-process)).
 See [Getting started](getting-started.md#send-real-spans-over-otlp) for a
-working `serve_ingest.py`, and
-[Known limitations](known-limitations.md#ingest-server-entry-point) for why
-`python -m hfao.ingest.server` is not usable as shipped.
+walkthrough.
