@@ -779,6 +779,7 @@ def eval_run(
 
     from hfao.compute.eval.runner import run_eval as _run_eval
     from hfao.config import HFAOConfig
+    from hfao.storage.control_plane import ControlPlane
 
     if dataset_opt is not None and dataset_arg is not None and dataset_opt != dataset_arg:
         raise typer.BadParameter(
@@ -794,13 +795,24 @@ def eval_run(
     if not evaluator_names:
         raise typer.BadParameter("at least one evaluator required")
     try:
-        result = _run_eval(
-            project=project_id,
-            dataset=dataset,
-            evaluators=evaluator_names,
-            runtime_url=runtime_url,
-            gate_expression=gate,
-        )
+        # Open the hot tier through the CLI's shared resolver (./hfao.duckdb
+        # unless HFAO_DUCKDB_PATH is set) so eval scores land in the store
+        # `hfao query` / `hfao dashboard` read.
+        with _open_backend(cfg) as backend:
+            control = ControlPlane(cfg.control_plane_dsn)
+            try:
+                control.init_schema()
+                result = _run_eval(
+                    project=project_id,
+                    dataset=dataset,
+                    evaluators=evaluator_names,
+                    runtime_url=runtime_url,
+                    gate_expression=gate,
+                    backend=backend,
+                    control=control,
+                )
+            finally:
+                control.close()
     except KeyError as exc:  # unknown dataset / evaluator
         raise typer.BadParameter(str(exc.args[0] if exc.args else exc)) from exc
     except ValueError as exc:  # malformed gate expression
