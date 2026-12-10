@@ -793,13 +793,18 @@ def eval_run(
     evaluator_names = [e.strip() for e in evaluators.split(",") if e.strip()]
     if not evaluator_names:
         raise typer.BadParameter("at least one evaluator required")
-    result = _run_eval(
-        project=project_id,
-        dataset=dataset,
-        evaluators=evaluator_names,
-        runtime_url=runtime_url,
-        gate_expression=gate,
-    )
+    try:
+        result = _run_eval(
+            project=project_id,
+            dataset=dataset,
+            evaluators=evaluator_names,
+            runtime_url=runtime_url,
+            gate_expression=gate,
+        )
+    except KeyError as exc:  # unknown dataset / evaluator
+        raise typer.BadParameter(str(exc.args[0] if exc.args else exc)) from exc
+    except ValueError as exc:  # malformed gate expression
+        raise typer.BadParameter(str(exc)) from exc
     console = Console()
     table = Table(title=f"Eval run {result['id']}")
     table.add_column("metric")

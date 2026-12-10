@@ -24,9 +24,9 @@ Every other listener is ``api_visibility="private"`` and is not exported.
 
 Deferrals (§16 Q-17) are surfaced honestly in the UI:
 
-- **Evals** tab renders past eval runs read-only from the ``scores`` table
-  (grouped by ``eval_run_id``); runs are launched via the MCP ``run_eval``
-  tool or ``hfao eval run``.
+- **Evals** tab launches offline eval runs (echo runtime; a cockpit
+  runtime URL waits on §16 Q-32) and lists past runs from the ``scores``
+  table (grouped by ``eval_run_id``); a failed gate is highlighted.
 - **Monitors** tab lists monitors and creates them through the §8.4
   ``hfao.compute.monitor`` engine; the NL→SQL preview uses the deterministic
   keyword-template generator (the LLM generator is opt-in).
@@ -466,7 +466,7 @@ def cockpit_set_prompt_label(
     return prompt
 
 
-# Evals (§10.2 tab 7) — read-only over scores until Week 8 runner lands.
+# Evals (§10.2 tab 7) — launch offline runs; list past runs from scores.
 
 
 def cockpit_evals_list(project: str) -> list[list[Any]]:
@@ -501,10 +501,81 @@ def cockpit_evals_list(project: str) -> list[list[Any]]:
 
 
 EVALS_DEFER_NOTICE = (
-    "Past eval runs are grouped here from the `scores` table by `eval_run_id`. "
-    "Launch new runs via the MCP `run_eval` tool or `hfao eval run` (CLI). "
-    "Multi-variant experiment tournaments (§16 Q-10) land in **Week 8**."
+    "Launch an offline eval run over a dataset below (echo runtime; runs "
+    "against a live agent runtime go through `hfao eval run --runtime-url` or "
+    "the MCP `run_eval` tool, see §16 Q-32). Past runs are grouped from the "
+    "`scores` table by `eval_run_id`."
 )
+
+
+def cockpit_launch_eval(
+    project: str,
+    dataset: str,
+    evaluators: str | list[str],
+    gate: str = "",
+) -> dict[str, Any]:
+    """Launch an offline eval run (§10.2 tab 7) and return the run dict.
+
+    ``evaluators`` is a list or a comma-separated string; ``gate`` an
+    optional §8.2 gate expression (e.g. ``exact_match>=0.9``). The run uses
+    the runner's echo runtime: an operator-supplied runtime URL from the
+    cockpit is not offered while §16 Q-32 (runtime_url restrictions) is
+    open. Raises ``ValueError`` / ``KeyError`` on bad input.
+    """
+    from hfao.compute.eval.runner import run_eval
+
+    project = project or DEFAULT_PROJECT
+    dataset = (dataset or "").strip()
+    if not dataset:
+        raise ValueError("dataset is required")
+    raw = evaluators.split(",") if isinstance(evaluators, str) else list(evaluators)
+    names = [e.strip() for e in raw if e and e.strip()]
+    if not names:
+        raise ValueError("at least one evaluator is required")
+    gate_expr = (gate or "").strip() or None
+    with _open_backend() as backend, _open_control_plane() as cp:
+        pid = _ensure_project(cp, project)
+        run = run_eval(
+            project=pid,
+            dataset=dataset,
+            evaluators=names,
+            runtime_url=None,
+            backend=backend,
+            control=cp,
+            gate_expression=gate_expr,
+        )
+        cp.record_audit(
+            workspace_id=cp.get_project(pid)["workspace_id"],
+            actor=COCKPIT_ACTOR,
+            action="launch_eval",
+            target=f"{pid}/{run['id']}",
+            details=json.dumps(
+                {"dataset": dataset, "evaluators": names, "gate": gate_expr}
+            ),
+        )
+    return run
+
+
+def format_eval_launch(run: dict[str, Any]) -> str:
+    """Markdown summary of a launched run; a failed gate is highlighted."""
+    summary = ", ".join(
+        f"{html.escape(str(k))}={float(v):.3f}"
+        for k, v in sorted(dict(run.get("summary") or {}).items())
+        if isinstance(v, int | float)
+    )
+    head = (
+        f"Run `{run['id']}` — status **{html.escape(str(run.get('status')))}**, "
+        f"{int(run.get('sample_count') or 0)} sample(s)"
+    )
+    if summary:
+        head += f" — {summary}"
+    if run.get("gate_expression"):
+        gate = html.escape(str(run["gate_expression"]))
+        if run.get("gate_passed") is False:
+            head += f"\n\n**❌ GATE FAILED:** `{gate}`"
+        else:
+            head += f"\n\n✅ Gate passed: `{gate}`"
+    return head
 
 
 # Annotations (§10.2 tab 8)
@@ -1694,14 +1765,35 @@ _EVALS_HEADERS = ["eval_run_id", "score_count", "mean_value", "started_at", "fin
 
 def _build_evals_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     gr.Markdown(EVALS_DEFER_NOTICE)
+    with gr.Row():
+        dataset_box = gr.Textbox(label="Dataset (id or name)", scale=2)
+        evaluators_box = gr.Textbox(
+            label="Evaluators (comma-separated)", value="exact_match", scale=2
+        )
+        gate_box = gr.Textbox(label="Gate (optional)", placeholder="exact_match>=0.9", scale=2)
+        launch_btn = gr.Button("Launch eval", variant="primary", scale=1)
+    launch_msg = gr.Markdown()
     table = gr.Dataframe(headers=_EVALS_HEADERS, interactive=False)
 
     def _list(p: str) -> list[list[Any]]:
         return cockpit_evals_list(p)
 
+    def _launch(p: str, d: str, e: str, g: str) -> tuple[str, list[list[Any]]]:
+        try:
+            run = cockpit_launch_eval(p, d, e, g)
+            return format_eval_launch(run), cockpit_evals_list(p)
+        except (ValueError, KeyError) as exc:
+            return f"⚠ {html.escape(str(exc))}", cockpit_evals_list(p)
+
     list_fn = _exported(_list, "cockpit.read.evals", "Past eval runs from the scores table.")
     project.change(list_fn, inputs=[project], outputs=[table], api_name="cockpit.read.evals")
     refresh_btn.click(list_fn, inputs=[project], outputs=[table], **_PRIVATE)
+    launch_btn.click(
+        _exported(_launch, "cockpit.write.launch_eval", "Launch an offline eval run."),
+        inputs=[project, dataset_box, evaluators_box, gate_box],
+        outputs=[launch_msg, table],
+        api_name="cockpit.write.launch_eval",
+    )
     return _Loader(list_fn, [project], [table])
 
 

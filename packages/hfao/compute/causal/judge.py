@@ -164,6 +164,25 @@ def select_judge(config: HFAOConfig) -> Judge:
     return _construct(config.judge_provider, _model_for(config.judge_provider, config))
 
 
+def select_usable_judge(config: HFAOConfig) -> Judge | None:
+    """Like :func:`select_judge`, but ``None`` when no rung is usable now.
+
+    Callers that have a non-LLM fallback of their own (the §8.4 monitor
+    NL→SQL keyword template) use this so they never hand work to a judge
+    that is certain to fail on first use.
+    """
+    seen: set[str] = set()
+    for provider in (config.judge_provider, "anthropic", "openai", "hf"):
+        if provider in seen:
+            continue
+        seen.add(provider)
+        try:
+            return _build_provider(provider, config)
+        except (ImportError, RuntimeError):
+            continue
+    return None
+
+
 def _model_overridden(config: HFAOConfig) -> bool:
     return config.judge_model != _DEFAULT_JUDGE_MODEL
 
@@ -239,15 +258,18 @@ class AnthropicJudge:
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
         prompt = _render_trace(observations, candidates)
+        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+
+    def complete(self, *, system: str, user: str) -> str:
+        """Plain-text completion (§8.4 monitor NL→SQL uses this)."""
         client = self._ensure_client()
         resp = client.messages.create(
             model=self.model,
             max_tokens=1024,
-            system=JUDGE_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": prompt}],
+            system=system,
+            messages=[{"role": "user", "content": user}],
         )
-        text = _extract_anthropic_text(resp)
-        return _parse_judge_json(text)
+        return _extract_anthropic_text(resp)
 
 
 @dataclass
@@ -269,17 +291,20 @@ class OpenAIJudge:
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
         prompt = _render_trace(observations, candidates)
+        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+
+    def complete(self, *, system: str, user: str) -> str:
+        """JSON-mode completion (§8.4 monitor NL→SQL uses this)."""
         client = self._ensure_client()
         resp = client.chat.completions.create(
             model=self.model,
             messages=[
-                {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
             ],
             response_format={"type": "json_object"},
         )
-        text = resp.choices[0].message.content or "{}"
-        return _parse_judge_json(text)
+        return resp.choices[0].message.content or "{}"
 
 
 @dataclass
@@ -303,17 +328,20 @@ class HFJudge:
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
         prompt = _render_trace(observations, candidates)
+        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+
+    def complete(self, *, system: str, user: str) -> str:
+        """Chat completion (§8.4 monitor NL→SQL uses this)."""
         client = self._ensure_client()
         resp = client.chat_completion(
             model=self.model,
             messages=[
-                {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
             ],
             max_tokens=1024,
         )
-        text = resp.choices[0].message.content or "{}"
-        return _parse_judge_json(text)
+        return resp.choices[0].message.content or "{}"
 
 
 # --------------------------------------------------------------------------- #
@@ -633,5 +661,6 @@ __all__ = [
     "OpenAIJudge",
     "TOP_K",
     "select_judge",
+    "select_usable_judge",
     "stage3_judge",
 ]

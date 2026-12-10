@@ -10,6 +10,7 @@ The DSN parser tests run unconditionally.
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
@@ -201,11 +202,14 @@ def backends(
 
 
 def test_clickhouse_protocol_conformance() -> None:
-    # Purely structural: does ClickHouseBackend satisfy the Protocol?
-    assert issubclass(ClickHouseBackend, object)
-    # Runtime check without a live server requires touching __init__ params;
-    # just confirm class-level methods exist per §6.2.
-    for method in (
+    """§6.2: ClickHouseBackend implements every StorageBackend method with
+    the Protocol's exact parameters (names, kinds, defaults).
+
+    Checked structurally because constructing the backend needs a live
+    server.
+    """
+    methods = [m for m in dir(StorageBackend) if not m.startswith("_")]
+    assert {
         "init_schema",
         "write_events",
         "write_scores",
@@ -217,8 +221,19 @@ def test_clickhouse_protocol_conformance() -> None:
         "get_scores",
         "cost_rollup",
         "execute_readonly_sql",
-    ):
-        assert callable(getattr(ClickHouseBackend, method))
+    } <= set(methods)
+    for method in methods:
+        impl = getattr(ClickHouseBackend, method, None)
+        assert callable(impl), method
+        want = [
+            (p.name, p.kind, p.default)
+            for p in inspect.signature(getattr(StorageBackend, method)).parameters.values()
+        ]
+        got = [
+            (p.name, p.kind, p.default)
+            for p in inspect.signature(impl).parameters.values()
+        ]
+        assert got == want, method
 
 
 @pytest.mark.skipif(not _CH_DSN, reason="HFAO_TEST_CLICKHOUSE_DSN not set")

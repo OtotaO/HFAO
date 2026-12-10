@@ -44,7 +44,7 @@ def cockpit_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
 
 
 def _seed(
-    tmp_path: Path, count: int = 5, *, force_chat: bool = False
+    tmp_path: Path, count: int = 5, *, force_chat: bool = False, fail_first: bool = False
 ) -> None:
     """Seed the configured backend with `count` synthetic traces.
 
@@ -70,7 +70,10 @@ def _seed(
         for i in range(count):
             operation = "chat" if force_chat and i == 0 else None
             span = _synthetic_span(
-                project_id=cfg.project, rng=rng, operation=operation
+                project_id=cfg.project,
+                rng=rng,
+                operation=operation,
+                status_fail=True if fail_first and i == 0 else None,
             )
             _ingest_one(
                 span,
@@ -80,6 +83,55 @@ def _seed(
                 project_id=cfg.project,
                 cost_usd=round(rng.uniform(0.001, 0.05), 6),
             )
+
+
+def _refresh_cost_rollup() -> float:
+    """Run the §8.3 rollup the worker would run; return the raw cost total."""
+    from hfao.cli import _open_backend
+    from hfao.config import HFAOConfig
+
+    with _open_backend(HFAOConfig.from_env()) as backend:
+        backend.refresh_cost_rollup()
+        [row] = backend.execute_readonly_sql(
+            "ac10", "SELECT sum(total_cost_usd) AS c, count() AS n FROM events_current"
+        )
+    assert row["n"] > 0
+    return float(row["c"])
+
+
+def _write_tool_trace() -> str:
+    """Write one TOOL observation with a tool call; return its trace id."""
+    from datetime import datetime, timezone
+
+    from hfao.cli import _open_backend
+    from hfao.config import HFAOConfig
+    from hfao.schema.events import Observation, ToolCall
+
+    now = datetime.now(timezone.utc)
+    trace_id = "ab" * 16
+    obs = Observation(
+        project_id="ac10",
+        trace_id=trace_id,
+        observation_id="cd" * 8,
+        name="execute_tool",
+        type="TOOL",
+        start_time=now,
+        end_time=now,
+        ingested_at=now,
+        tool_calls=[
+            ToolCall(
+                id="call_1",
+                name="web_search",
+                arguments='{"q": "weather in Paris"}',
+                result="sunny, 21C",
+            )
+        ],
+        tool_call_names=["web_search"],
+        event_version=1,
+    )
+    with _open_backend(HFAOConfig.from_env()) as backend:
+        backend.write_events([obs])
+    return trace_id
 
 
 def test_cockpit_boots_under_5s(cockpit_env: Path) -> None:
@@ -134,6 +186,18 @@ def test_trace_detail_renders_tool_accordion(cockpit_env: Path) -> None:
             chat_with_badge = detail["chat_messages"]
             break
     assert chat_with_badge, "no GENERATION trace found; chat badge missing"
+
+    # §10.3: a TOOL observation renders as a tool accordion with its name,
+    # arguments and result.
+    tool_trace = _write_tool_trace()
+    detail = cockpit.cockpit_trace_detail("ac10", tool_trace)
+    tool_msgs = [m["content"] for m in detail["chat_messages"] if "🔧" in m["content"]]
+    assert tool_msgs, detail["chat_messages"]
+    rendered = "\n".join(tool_msgs)
+    assert "web_search" in rendered
+    assert "<details" in rendered
+    assert "weather in Paris" in rendered
+    assert "sunny, 21C" in rendered
 
     # Empty trace returns the empty-state payload, not a crash.
     empty = cockpit.cockpit_trace_detail("ac10", "deadbeef" * 4)
@@ -259,14 +323,53 @@ def test_prompt_label_move_creates_audit_log(cockpit_env: Path) -> None:
 
 
 def test_eval_launch_returns_run_id(cockpit_env: Path) -> None:
-    """Checks the §16 Q-17 deferral, not a launch: the cockpit has no eval
-    launch button, so the runs list is empty until runs exist and the tab
-    says where launching lives."""
+    """§10.2 tab 7: launch an eval from the cockpit; the run id comes back,
+    the run shows in the runs list, and a failing gate is highlighted."""
+    _seed(cockpit_env, count=3, force_chat=True)
     cockpit = importlib.import_module("apps.cockpit.cockpit")
-    rows = cockpit.cockpit_evals_list("ac10")
-    assert rows == []
-    # Defer notice must call out Week 8 so the UI is honest.
-    assert "week 8" in cockpit.EVALS_DEFER_NOTICE.lower()
+    ds = cockpit.cockpit_create_dataset("ac10", "launch-ds")
+    for row in cockpit.cockpit_traces_table("ac10"):
+        cockpit.cockpit_add_dataset_item_from_trace("ac10", ds["id"], row[0])
+
+    run = cockpit.cockpit_launch_eval("ac10", ds["id"], "exact_match", gate="exact_match>=0")
+    assert run["id"].startswith("er_")
+    assert run["sample_count"] == 3
+    assert run["gate_passed"] is True
+    listed = {r[0]: r for r in cockpit.cockpit_evals_list("ac10")}
+    assert run["id"] in listed
+    assert listed[run["id"]][1] > 0  # score count
+
+    # By dataset *name*, with a gate that cannot pass: failure is reported
+    # and highlighted.
+    failing = cockpit.cockpit_launch_eval(
+        "ac10", "launch-ds", ["exact_match"], gate="exact_match>=1.01"
+    )
+    assert failing["id"] != run["id"]
+    assert failing["gate_passed"] is False
+    assert "GATE FAILED" in cockpit.format_eval_launch(failing)
+    assert "GATE FAILED" not in cockpit.format_eval_launch(run)
+
+    # Bad input is a clean error, not a crash.
+    with pytest.raises((ValueError, KeyError)):
+        cockpit.cockpit_launch_eval("ac10", "no-such-dataset", "exact_match")
+    with pytest.raises(ValueError):
+        cockpit.cockpit_launch_eval("ac10", ds["id"], " , ")
+
+    # The Evals tab exposes the launch handler as a §10.4 write endpoint.
+    assert "/cockpit.write.launch_eval" in cockpit.demo.get_api_info()["named_endpoints"]
+
+    # Every launch is audited.
+    from hfao.storage.control_plane import ControlPlane
+
+    cp = ControlPlane(f"sqlite:///{cockpit_env / 'control.db'}")
+    cp.init_schema()
+    ws_id = cp.get_project("ac10")["workspace_id"]
+    launches = [a for a in cp.list_audit(ws_id) if a["action"] == "launch_eval"]
+    assert {a["target"] for a in launches} == {
+        f"ac10/{run['id']}",
+        f"ac10/{failing['id']}",
+    }
+    cp.close()
 
 
 def test_monitor_create_nl_preview(cockpit_env: Path) -> None:  # noqa: ARG001
@@ -285,16 +388,28 @@ def test_monitor_create_nl_preview(cockpit_env: Path) -> None:  # noqa: ARG001
 
 def test_ask_hfao_returns_grounded_answer(cockpit_env: Path) -> None:
     """Ask HFAO routes 'failures' to error traces; 'cost' to a cost rollup."""
-    _seed(cockpit_env, count=8)
+    _seed(cockpit_env, count=8, fail_first=True)
+    _refresh_cost_rollup()
     cockpit = importlib.import_module("apps.cockpit.cockpit")
+    headers_idx = {name: i for i, name in enumerate(cockpit._TRACES_HEADERS)}
+    error_ids = [
+        r[0]
+        for r in cockpit.cockpit_traces_table("ac10")
+        if r[headers_idx["status"]] == "error"
+    ]
+    assert error_ids, "seed must contain a failing trace"
     answer = cockpit.cockpit_ask_hfao("ac10", "show me failures")
-    # Either no failures in the seed (then answer says so) or some are listed.
-    assert ("no error traces" in answer.lower()) or ("failing traces" in answer.lower())
+    assert "failing traces" in answer.lower()
+    for tid in error_ids:
+        assert tid in answer
     cost_answer = cockpit.cockpit_ask_hfao("ac10", "what's our cost")
-    assert "cost" in cost_answer.lower()
-    # Empty question gets a helpful prompt back.
+    assert cost_answer.startswith("Cost by model")
+    assert "$" in cost_answer
+    # Empty question gets the full help text back.
     empty = cockpit.cockpit_ask_hfao("ac10", "")
-    assert "ask something" in empty.lower()
+    assert empty == (
+        "Ask something like 'recent traces', 'failures', 'cost', or 'trace <id>'."
+    )
 
 
 def test_annotation_queue_create_and_list(cockpit_env: Path) -> None:
@@ -309,15 +424,29 @@ def test_annotation_queue_create_and_list(cockpit_env: Path) -> None:
 
 def test_costs_rollup_pivot_renders(cockpit_env: Path) -> None:
     _seed(cockpit_env, count=4)
+    total = _refresh_cost_rollup()
     cockpit = importlib.import_module("apps.cockpit.cockpit")
     rows = cockpit.cockpit_cost_rollup("ac10", ["model"], "7d")
     # Each row is [group_value, total_cost_usd, total_tokens, call_count].
+    assert rows, "cost pivot is empty after the rollup ran"
     assert all(len(r) == 4 for r in rows)
+    assert sum(r[1] for r in rows) == pytest.approx(total)
+    assert sum(r[3] for r in rows) == 4
+    assert len({r[0] for r in rows}) == len(rows)  # one row per model
 
 
-def test_settings_payload_redacts_keys(cockpit_env: Path) -> None:  # noqa: ARG001
+def test_settings_payload_redacts_keys(cockpit_env: Path) -> None:
+    from hfao.storage.control_plane import ControlPlane
+
+    cp = ControlPlane(f"sqlite:///{cockpit_env / 'control.db'}")
+    cp.init_schema()
+    ws = cp.create_workspace(slug="keys-ws", name="Keys")
+    raw, _ = cp.issue_api_key(workspace_id=ws["id"], role="admin", name="ci")
+    cp.close()
     cockpit = importlib.import_module("apps.cockpit.cockpit")
     payload = cockpit.cockpit_settings_payload()
+    assert len(payload["api_keys"]) == 1
+    assert raw not in repr(payload)
     # Snapshot includes config fields but never a raw key (only metadata).
     for key_meta in payload["api_keys"]:
         assert "key_hash" not in key_meta

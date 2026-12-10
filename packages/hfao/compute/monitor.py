@@ -214,7 +214,19 @@ LLM_SQL_SYSTEM_PROMPT = (
     "Allowed tables: events_current, scores, causal_edges, cost_daily. "
     "Return ONLY JSON: {\"sql\": \"SELECT ... AS value FROM ...\"}. The query "
     "MUST return exactly one row with one numeric column named `value`. "
-    "Use the configured window for time ranges."
+    "Use the configured window for time ranges: filter with "
+    "`start_time >= now() - INTERVAL '<n> <UNIT>'` on events_current. "
+    "Do not filter on project_id; the query is scoped to the project. "
+    "events_current columns: trace_id, observation_id, parent_observation_id, "
+    "session_id, user_id, environment, release, name, type, start_time, "
+    "end_time, duration_ms, status ('ok'|'error'|'unset'), status_message, "
+    "model, prompt_tokens, completion_tokens, total_tokens, input_cost_usd, "
+    "output_cost_usd, total_cost_usd, tool_call_names, agent_id, agent_role, "
+    "prompt_name, prompt_version, prompt_label, tags. "
+    "cost_daily columns: date, user_id, agent_id, model, prompt_name, "
+    "total_cost_usd, total_tokens, call_count. "
+    "scores columns: trace_id, observation_id, name, value, string_value, "
+    "source, timestamp."
 )
 
 
@@ -635,6 +647,21 @@ def _parse_iso(raw: Any) -> datetime:
 # --------------------------------------------------------------------------- #
 
 
+def default_sql_generator() -> KeywordTemplateGenerator | LLMSQLGenerator:
+    """§8.4: NL→SQL uses the configured judge model when one is usable.
+
+    With no usable judge (no SDK / credential for any rung of the Q-1
+    chain) the keyword template is used directly, as before.
+    """
+    from hfao.compute.causal.judge import select_usable_judge
+    from hfao.config import HFAOConfig
+
+    judge = select_usable_judge(HFAOConfig.from_env())
+    if judge is None:
+        return KeywordTemplateGenerator()
+    return LLMSQLGenerator(judge=judge)
+
+
 def create_monitor(
     control: ControlPlane,
     *,
@@ -652,9 +679,11 @@ def create_monitor(
 
     Per §8.4 the SQL is frozen at this point. Editing the SQL later is a
     deliberate update; the engine never regenerates it from the description.
+    Without an explicit ``generator`` the configured judge writes the SQL
+    (:func:`default_sql_generator`).
     """
     _validate_window(window)
-    gen = generator or KeywordTemplateGenerator()
+    gen = generator or default_sql_generator()
     sql = gen.generate(description=nl_description, window=window).sql
     return control.create_monitor(
         project_id=project_id,
@@ -735,6 +764,7 @@ __all__ = [
     "TextCompleter",
     "WebhookFn",
     "create_monitor",
+    "default_sql_generator",
     "http_webhook",
     "parse_window_seconds",
 ]
