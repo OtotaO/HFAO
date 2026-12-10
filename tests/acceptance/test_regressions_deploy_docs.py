@@ -309,3 +309,47 @@ def test_helm_bodies_path_example_is_a_local_path() -> None:
     )
     assert bodies is not None, "values.yaml: bodies.path example not found"
     assert "://" not in bodies.group(1), bodies.group(1)
+
+
+# --------------------------------------------------------------------------- #
+# CI gates (SPEC §14.1, §14.2)
+# --------------------------------------------------------------------------- #
+
+_HARD_GATE = (
+    "uv run pytest tests/acceptance --strict-markers -v "
+    "--cov=packages/hfao --cov-fail-under=80"
+)
+_WORKFLOW = REPO / ".github" / "workflows" / "test.yml"
+
+
+def _ci_runs() -> list[str]:
+    return [
+        " ".join(str(step["run"]).split())
+        for job in _yaml(_WORKFLOW)["jobs"].values()
+        for step in job.get("steps") or []
+        if isinstance(step, dict) and "run" in step
+    ]
+
+
+def test_ci_runs_the_spec_coverage_hard_gate() -> None:
+    """test.yml ran `pytest tests/acceptance -v` with no coverage gate."""
+    pytest_runs = [r for r in _ci_runs() if "pytest" in r]
+    assert pytest_runs, "test.yml runs no pytest step"
+    assert _HARD_GATE in pytest_runs, pytest_runs
+
+
+def test_ci_builds_every_python_image() -> None:
+    """No workflow built the Docker images, so Dockerfiles that could not
+    build stayed green (SPEC §14.2)."""
+    builds = " ".join(r for r in _ci_runs() if "docker build" in r)
+    assert builds, "test.yml has no docker build step"
+    matrix = {
+        str(img)
+        for job in _yaml(_WORKFLOW)["jobs"].values()
+        for img in ((job.get("strategy") or {}).get("matrix") or {}).get("image", [])
+    }
+    templated = "docker/${{ matrix.image }}.Dockerfile" in builds
+    for name in PY_DOCKERFILES:
+        assert f"docker/{name}.Dockerfile" in builds or (templated and name in matrix), (
+            f"no CI build for docker/{name}.Dockerfile"
+        )
