@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 
 import pytest
-from google.protobuf.json_format import MessageToJson
+from google.protobuf.json_format import MessageToJson, Parse
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
 from hfao.ingest.normalize import normalize, normalize_scores
@@ -99,7 +99,12 @@ def test_otlp_http_protobuf_accept(client: TestClient) -> None:
         headers={"content-type": "application/x-protobuf"},
     )
     assert r.status_code == 200
-    assert r.json() == {"accepted": 1}
+    assert r.headers["content-type"].startswith("application/x-protobuf")
+    resp = trace_service_pb2.ExportTraceServiceResponse()
+    resp.ParseFromString(r.content)
+    assert not resp.HasField("partial_success")
+    obs, _ = client.__dict__["_buffer"].drain(timeout=0.05)
+    assert len(obs) == 1
 
 
 def test_otlp_http_json_accept(client: TestClient) -> None:
@@ -110,7 +115,11 @@ def test_otlp_http_json_accept(client: TestClient) -> None:
         headers={"content-type": "application/json"},
     )
     assert r.status_code == 200
-    assert r.json() == {"accepted": 1}
+    assert r.headers["content-type"].startswith("application/json")
+    resp = Parse(r.content, trace_service_pb2.ExportTraceServiceResponse())
+    assert not resp.HasField("partial_success")
+    obs, _ = client.__dict__["_buffer"].drain(timeout=0.05)
+    assert len(obs) == 1
 
 
 def test_otel_genai_chat_completion_round_trip(client: TestClient) -> None:
@@ -255,7 +264,10 @@ def test_log_event_evaluation_becomes_score(client: TestClient) -> None:
         headers={"content-type": "application/x-protobuf"},
     )
     assert r.status_code == 200
-    assert r.json() == {"accepted": 1}
+    assert r.headers["content-type"].startswith("application/x-protobuf")
+    logs_resp = logs_service_pb2.ExportLogsServiceResponse()
+    logs_resp.ParseFromString(r.content)
+    assert not logs_resp.HasField("partial_success")
 
     _, scores = client.__dict__["_buffer"].drain(timeout=0.05)
     assert len(scores) == 1

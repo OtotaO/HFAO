@@ -6,6 +6,9 @@ reproduced against the shipped code and fails without its fix.
 
 from __future__ import annotations
 
+import asyncio
+import gzip
+import json
 import os
 import shutil
 import signal
@@ -25,6 +28,7 @@ import msgspec
 import pytest
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer, RedisBuffer, _Batch, make_buffer
+from hfao.ingest.otlp_http import parse_logs
 from hfao.ingest.redact import RedactionConfig, Redactor
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation, ToolCall
@@ -480,3 +484,258 @@ def test_redaction_covers_score_comment(
         assert "bob@example.com" not in blob
         assert "123-45-6789" not in blob
         assert "[REDACTED:email]" in blob
+
+
+# ---------------------------------------------------------------------------
+# §5.1 — OTLP/JSON hex ids, unknown fields
+# ---------------------------------------------------------------------------
+
+
+def _otlp_json_body(*, extra_field: bool = False) -> bytes:
+    span: dict[str, Any] = {
+        "traceId": _TRACE_HEX,
+        "spanId": _SPAN_HEX,
+        "parentSpanId": _PARENT_HEX,
+        "name": "chat",
+        "kind": 1,
+        "startTimeUnixNano": "1700000000000000000",
+        "endTimeUnixNano": "1700000000100000000",
+        "attributes": [
+            {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}}
+        ],
+        "links": [{"traceId": _TRACE_HEX, "spanId": _PARENT_HEX}],
+    }
+    if extra_field:
+        span["futureField"] = {"x": 1}
+    body = {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [
+                        {"key": "hfao.project_id", "value": {"stringValue": "regress"}}
+                    ]
+                },
+                "scopeSpans": [{"scope": {"name": "s"}, "spans": [span]}],
+            }
+        ]
+    }
+    return json.dumps(body).encode()
+
+
+def test_otlp_http_json_hex_ids(ingest_client: tuple[TestClient, MemoryBuffer]) -> None:
+    client, buffer = ingest_client
+    r = client.post(
+        "/v1/traces", content=_otlp_json_body(), headers={"content-type": "application/json"}
+    )
+    assert r.status_code == 200
+    [o_json], _ = _drain_all(buffer)
+    assert (o_json.trace_id, o_json.observation_id, o_json.parent_observation_id) == (
+        _TRACE_HEX,
+        _SPAN_HEX,
+        _PARENT_HEX,
+    )
+
+    r = client.post(
+        "/v1/traces",
+        content=_trace_request().SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 200
+    [o_pb], _ = _drain_all(buffer)
+    assert (o_pb.trace_id, o_pb.observation_id, o_pb.parent_observation_id) == (
+        o_json.trace_id,
+        o_json.observation_id,
+        o_json.parent_observation_id,
+    )
+
+
+def test_otlp_http_json_ignores_unknown_fields(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    r = client.post(
+        "/v1/traces",
+        content=_otlp_json_body(extra_field=True),
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 200
+    obs, _ = _drain_all(buffer)
+    assert len(obs) == 1
+
+
+def test_otlp_logs_json_hex_span_id() -> None:
+    body = {
+        "resourceLogs": [
+            {
+                "scopeLogs": [
+                    {
+                        "logRecords": [
+                            {
+                                "timeUnixNano": "1700000000000000000",
+                                "eventName": "gen_ai.user.message",
+                                "traceId": _TRACE_HEX,
+                                "spanId": _SPAN_HEX,
+                                "body": {"stringValue": "hi"},
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+    [(span_id, ev)] = parse_logs(json.dumps(body).encode(), "application/json")
+    assert span_id == _SPAN_HEX
+    assert ev.name == "gen_ai.user.message"
+
+
+# ---------------------------------------------------------------------------
+# §7.1 — streamed 4 MiB body limit, gzip Content-Encoding
+# ---------------------------------------------------------------------------
+
+_LIMIT = 4 * 1024 * 1024
+
+
+def _asgi_post(
+    app: Any,
+    path: str,
+    chunks: list[bytes],
+    headers: dict[str, str],
+) -> tuple[int, int]:
+    """POST ``chunks`` to the ASGI app; return (status, body chunks consumed)."""
+    consumed = 0
+    status: list[int] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal consumed
+        if consumed < len(chunks):
+            consumed += 1
+            return {
+                "type": "http.request",
+                "body": chunks[consumed - 1],
+                "more_body": consumed < len(chunks),
+            }
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            status.append(int(message["status"]))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": ("127.0.0.1", 1),
+        "server": ("127.0.0.1", 4318),
+    }
+    asyncio.run(app(scope, receive, send))
+    return status[0], consumed
+
+
+@pytest.fixture
+def wire_app(tmp_path: Path) -> tuple[Any, MemoryBuffer]:
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    buffer = MemoryBuffer()
+    cfg = HFAOConfig(project="acme", bodies_path=str(tmp_path / "bodies"))
+    return create_app(backend=backend, buffer=buffer, config=cfg), buffer
+
+
+def test_oversize_content_length_rejected_before_reading(
+    wire_app: tuple[Any, MemoryBuffer],
+) -> None:
+    app, _ = wire_app
+    status, consumed = _asgi_post(
+        app,
+        "/v1/traces",
+        [b"x" * 1024],
+        {"content-type": "application/x-protobuf", "content-length": str(_LIMIT + 1)},
+    )
+    assert status == 413
+    assert consumed == 0
+
+
+def test_chunked_body_cut_off_at_limit(wire_app: tuple[Any, MemoryBuffer]) -> None:
+    app, _ = wire_app
+    chunk = b"x" * (1024 * 1024)
+    chunks = [chunk] * 64  # 64 MiB offered, no Content-Length
+    status, consumed = _asgi_post(
+        app, "/v1/traces", chunks, {"content-type": "application/x-protobuf"}
+    )
+    assert status == 413
+    assert consumed <= _LIMIT // len(chunk) + 1
+
+
+def _gzip(data: bytes) -> bytes:
+    return gzip.compress(data)
+
+
+def test_gzip_traces_and_logs_accepted(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    r = client.post(
+        "/v1/traces",
+        content=_gzip(_trace_request().SerializeToString()),
+        headers={"content-type": "application/x-protobuf", "content-encoding": "gzip"},
+    )
+    assert r.status_code == 200
+    obs, _ = _drain_all(buffer)
+    assert len(obs) == 1
+
+    lreq = logs_service_pb2.ExportLogsServiceRequest()
+    lr = lreq.resource_logs.add().scope_logs.add().log_records.add()
+    lr.time_unix_nano = 1700000000_000_000_000
+    lr.span_id = bytes.fromhex(_SPAN_HEX)
+    lr.event_name = "gen_ai.evaluation.result"
+    a = lr.attributes.add()
+    a.key = "gen_ai.evaluation.score"
+    a.value.double_value = 0.5
+    r = client.post(
+        "/v1/logs",
+        content=_gzip(lreq.SerializeToString()),
+        headers={"content-type": "application/x-protobuf", "content-encoding": "gzip"},
+    )
+    assert r.status_code == 200
+    _, scores = _drain_all(buffer)
+    assert len(scores) == 1
+
+
+def test_gzip_bomb_and_bad_encodings(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, _ = ingest_client
+    pb = {"content-type": "application/x-protobuf"}
+    bomb = _gzip(b"\0" * (_LIMIT + 1))
+    assert len(bomb) < _LIMIT
+    r = client.post("/v1/traces", content=bomb, headers={**pb, "content-encoding": "gzip"})
+    assert r.status_code == 413
+    r = client.post("/v1/traces", content=b"abc", headers={**pb, "content-encoding": "br"})
+    assert r.status_code == 415
+    r = client.post(
+        "/v1/traces", content=b"not gzip at all", headers={**pb, "content-encoding": "gzip"}
+    )
+    assert r.status_code == 400
+
+
+def test_body_exactly_at_limit_is_read(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, _ = ingest_client
+    # Exactly at the limit passes the size gate (then fails to parse: 400).
+    r = client.post(
+        "/v1/traces", content=b"\xff" * _LIMIT, headers={"content-type": "application/x-protobuf"}
+    )
+    assert r.status_code == 400
+    r = client.post(
+        "/v1/traces",
+        content=b"\xff" * (_LIMIT + 1),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 413

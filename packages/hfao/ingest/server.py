@@ -20,10 +20,15 @@ import contextlib
 import logging
 import threading
 import time
+import zlib
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
+from google.protobuf.json_format import MessageToJson
+from google.protobuf.message import Message
+from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
+from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -167,6 +172,79 @@ def create_app(
     )
 
 
+def _too_busy() -> Response:
+    return JSONResponse(
+        {"error": "buffer near full"},
+        status_code=429,
+        headers={"Retry-After": "1"},
+    )
+
+
+async def _read_body(request: Request, limit: int) -> bytes | Response:
+    """Read the request body, enforcing ``limit`` while streaming.
+
+    - A declared ``Content-Length`` over the limit is rejected before any
+      byte is read; otherwise the stream is counted and cut off as soon as
+      it exceeds the limit (chunked uploads, lying Content-Length).
+    - ``Content-Encoding: gzip`` (standard OTLP/HTTP compression) is
+      inflated incrementally; the inflated size is held to the same limit
+      (zip-bomb guard). Corrupt gzip → 400; any other coding → 415.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+        except ValueError:
+            pass
+    encoding = (request.headers.get("content-encoding") or "identity").strip().lower()
+    if encoding not in ("identity", "gzip"):
+        return JSONResponse(
+            {"error": f"unsupported Content-Encoding: {encoding!r}"}, status_code=415
+        )
+    inflater = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16) if encoding == "gzip" else None
+    received = 0
+    chunks: list[bytes] = []
+    produced = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            received += len(chunk)
+            if received > limit:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+            if inflater is None:
+                chunks.append(chunk)
+                continue
+            out = inflater.decompress(chunk, limit + 1 - produced)
+            produced += len(out)
+            if produced > limit or inflater.unconsumed_tail:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+            chunks.append(out)
+        if inflater is not None:
+            out = inflater.flush()
+            produced += len(out)
+            if produced > limit:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+            chunks.append(out)
+            if not inflater.eof:
+                raise zlib.error("truncated gzip stream")
+    except zlib.error as e:
+        return JSONResponse({"error": f"malformed gzip body: {e}"}, status_code=400)
+    return b"".join(chunks)
+
+
+def _is_json(content_type: str) -> bool:
+    return (content_type or "").split(";", 1)[0].strip().lower() == "application/json"
+
+
+def _otlp_response(msg: Message, content_type: str) -> Response:
+    """Encode an Export*ServiceResponse in the request's encoding (OTLP/HTTP)."""
+    if _is_json(content_type):
+        return Response(MessageToJson(msg), media_type="application/json")
+    return Response(msg.SerializeToString(), media_type="application/x-protobuf")
+
+
 async def _handle_traces(
     request: Request,
     *,
@@ -176,16 +254,13 @@ async def _handle_traces(
     body_offloader: BodyOffloader,
 ) -> Response:
     if buffer.near_full():
-        return JSONResponse(
-            {"error": "buffer near full"},
-            status_code=429,
-            headers={"Retry-After": "1"},
-        )
-    body = await request.body()
-    if len(body) > config.ingest_max_body_bytes:
-        return JSONResponse({"error": "body too large"}, status_code=413)
+        return _too_busy()
+    body = await _read_body(request, config.ingest_max_body_bytes)
+    if isinstance(body, Response):
+        return body
+    content_type = request.headers.get("content-type", "")
     try:
-        spans = parse_traces(body, request.headers.get("content-type", ""))
+        spans = parse_traces(body, content_type)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     except Exception as e:  # noqa: BLE001
@@ -199,8 +274,12 @@ async def _handle_traces(
             redacted = redactor.redact_observation(obs)
             observations.append(body_offloader.offload(redacted))
         scores.extend(redactor.redact_score(s) for s in normalize_scores(sp))
+    # Re-check after the (awaited) body read: concurrent uploads may have
+    # filled the buffer meanwhile. No await between here and put().
+    if buffer.near_full():
+        return _too_busy()
     buffer.put(observations, scores)
-    return JSONResponse({"accepted": len(observations)})
+    return _otlp_response(trace_service_pb2.ExportTraceServiceResponse(), content_type)
 
 
 async def _handle_logs(
@@ -213,16 +292,13 @@ async def _handle_logs(
 ) -> Response:
     _ = backend  # reserved: log-to-score merging will hit backend directly
     if buffer.near_full():
-        return JSONResponse(
-            {"error": "buffer near full"},
-            status_code=429,
-            headers={"Retry-After": "1"},
-        )
-    body = await request.body()
-    if len(body) > config.ingest_max_body_bytes:
-        return JSONResponse({"error": "body too large"}, status_code=413)
+        return _too_busy()
+    body = await _read_body(request, config.ingest_max_body_bytes)
+    if isinstance(body, Response):
+        return body
+    content_type = request.headers.get("content-type", "")
     try:
-        pairs = parse_logs(body, request.headers.get("content-type", ""))
+        pairs = parse_logs(body, content_type)
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"error": f"malformed OTLP body: {e}"}, status_code=400)
 
@@ -232,8 +308,10 @@ async def _handle_logs(
     for span_id, ev in pairs:
         synthetic = _synthetic_span_for_event(span_id, ev, config.project)
         scores.extend(redactor.redact_score(s) for s in normalize_scores(synthetic))
+    if buffer.near_full():
+        return _too_busy()
     buffer.put([], scores)
-    return JSONResponse({"accepted": len(scores)})
+    return _otlp_response(logs_service_pb2.ExportLogsServiceResponse(), content_type)
 
 
 def _synthetic_span_for_event(span_id: str, ev: SpanEvent, project_id: str) -> Span:
