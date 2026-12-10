@@ -446,3 +446,125 @@ def test_span_tree_orphan_beside_real_root_rendered_once() -> None:
         assert out.count(f">{name}<") == 1, name
     # The child is nested under an expandable root node.
     assert out.index("<details") < out.index(">CHILD<")
+
+
+# ---- §10.4 export naming, first-paint loads, live Gradio round-trips --------
+
+_EXPORT_RE = re.compile(r"^/cockpit\.(read|write)\.[a-z_]+$")
+
+
+def test_only_prefixed_endpoints_are_exported(cockpit_env: Path) -> None:
+    from gradio.mcp import GradioMCPServer
+
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    named = set(cockpit.demo.get_api_info()["named_endpoints"])
+    assert named, "no endpoints exported"
+    assert all(_EXPORT_RE.match(n) for n in named), sorted(named)
+    assert "/_render" not in named
+    for expected in (
+        "/cockpit.read.trace_detail",
+        "/cockpit.read.ask_hfao",
+        "/cockpit.write.add_dataset_item_from_trace",
+        "/cockpit.read.subscriptions",
+    ):
+        assert expected in named
+    tools = set(GradioMCPServer(cockpit.demo).tool_to_endpoint)
+    assert tools, "no MCP tools"
+    assert all(re.match(r"^cockpit_(read|write)_[a-z_]+$", t) for t in tools), sorted(tools)
+
+
+def test_data_tabs_load_on_first_paint_without_build_time_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control = tmp_path / "control.db"
+    monkeypatch.setenv("HFAO_DUCKDB_PATH", str(tmp_path / "h.duckdb"))
+    monkeypatch.setenv("HFAO_CONTROL_PLANE_DSN", f"sqlite:///{control}")
+    monkeypatch.setenv("HFAO_BACKEND", "duckdb")
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("apps.cockpit.cockpit", None)
+    try:
+        cockpit = importlib.import_module("apps.cockpit.cockpit")
+        cockpit.build_blocks()
+        # Importing / building the UI does no DB I/O (no control.db side effect).
+        assert not control.exists()
+        assert not (tmp_path / "h.duckdb").exists()
+        config = cockpit.demo.get_config_file()
+        load_outputs: list[set[int]] = [
+            set(dep["outputs"])
+            for dep in config["dependencies"]
+            if any(t[1] == "load" for t in dep["targets"])
+        ]
+        labels = {
+            c["id"]: (c.get("props") or {}).get("label") for c in config["components"]
+        }
+        loaded_labels = {labels.get(i) for outs in load_outputs for i in outs}
+        assert "Traces (24h)" in loaded_labels  # Home cards
+        assert "Recent activity" in loaded_labels
+        # One load per data tab: Home, Traces, Datasets, Prompts, Evals,
+        # Annotations, Monitors (+alerts), Costs, Insights, Settings (+subs),
+        # plus the workspace selector.
+        assert len(load_outputs) >= 12
+    finally:
+        sys.modules.pop("apps.cockpit.cockpit", None)
+
+
+def test_costs_endpoint_carries_headers(cockpit_env: Path) -> None:
+    _seed(cockpit_env, count=2)
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    fn = next(
+        bf.fn for bf in cockpit.demo.fns.values() if bf.api_name == "cockpit.read.costs"
+    )
+    table, chart = fn("ac10", "model", "7d")
+    assert table["headers"] == ["model", "total_cost_usd", "total_tokens", "call_count"]
+    assert "hfao-cost-chart" in chart
+
+
+def test_traces_row_select_opens_trace_detail(cockpit_env: Path) -> None:
+    import gradio as gr
+
+    _seed(cockpit_env, count=2)
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    tid = cockpit.cockpit_traces_table("ac10")[0][0]
+    demo = cockpit.demo
+    select_fns = [
+        bf
+        for bf in demo.fns.values()
+        if any(t[1] == "select" for t in bf.targets)
+        and getattr(bf.fn, "__name__", "") == "_open_selected"
+    ]
+    assert len(select_fns) == 1
+    evt = gr.SelectData(None, {"index": [0, 0], "value": tid, "row_value": [tid]})
+    out = select_fns[0].fn("ac10", evt)
+    assert out[0] == tid
+    assert "hfao-span-tree" in out[1] and "No observations" not in out[1]
+    gr.Chatbot().postprocess(out[2])
+
+
+@pytest.fixture
+def live_client(cockpit_env: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
+    from gradio_client import Client
+
+    _seed(cockpit_env, count=3, force_chat=True)
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    cockpit.demo.launch(prevent_thread_lock=True, server_port=None, quiet=True)
+    try:
+        yield cockpit, Client(cockpit.demo.local_url, verbose=False)
+    finally:
+        cockpit.demo.close()
+
+
+def test_trace_detail_and_ask_hfao_through_gradio(live_client: Any) -> None:
+    cockpit, client = live_client
+    tid = cockpit.cockpit_traces_table("ac10")[0][0]
+    tree, chat, _summary, _scores, _edges = client.predict(
+        "ac10", tid, api_name="/cockpit.read.trace_detail"
+    )
+    assert "hfao-span-tree" in tree
+    assert chat
+    empty = client.predict("ac10", "", api_name="/cockpit.read.trace_detail")
+    assert empty[1]
+    _msg, history = client.predict(
+        "recent traces", [], "ac10", api_name="/cockpit.read.ask_hfao"
+    )
+    assert len(history) == 2

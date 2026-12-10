@@ -6,7 +6,9 @@ Evals, Monitors, Ask HFAO) land alongside those tabs in the Week 6
 commit.
 
 The tests drive the cockpit through its handler functions and the
-component renderers — no Playwright, no live HTTP. The §10.6
+component renderers. Round trips through Gradio itself (gradio_client
+against a launched app, Chatbot postprocess, §10.4 export naming,
+first-paint loads) live in ``test_regressions_cockpit.py``. The §10.6
 ``test_cockpit_boots_under_5s`` test asserts the build-blocks step
 (the slow path on cold start) finishes inside the budget on the
 runner.
@@ -257,7 +259,9 @@ def test_prompt_label_move_creates_audit_log(cockpit_env: Path) -> None:
 
 
 def test_eval_launch_returns_run_id(cockpit_env: Path) -> None:
-    """Evals tab is read-only in Week 6 — list returns empty until runs exist."""
+    """Checks the §16 Q-17 deferral, not a launch: the cockpit has no eval
+    launch button, so the runs list is empty until runs exist and the tab
+    says where launching lives."""
     cockpit = importlib.import_module("apps.cockpit.cockpit")
     rows = cockpit.cockpit_evals_list("ac10")
     assert rows == []
