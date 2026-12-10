@@ -41,6 +41,9 @@ from pathlib import Path
 import httpx
 import pytest
 from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceResponse,
+)
 from perf_workload import PERF_PROJECT, ExportRequestFactory
 
 TARGET_SPANS_PER_S = 5_000  # §14.3
@@ -192,7 +195,11 @@ def _sender(
                 resp = client.post(f"{base_url}/v1/traces", content=body, headers=_OTLP_HEADERS)
                 status = str(resp.status_code)
                 if resp.status_code == 200:
-                    accepted = int(resp.json().get("accepted", 0))
+                    # §5.1: ExportTraceServiceResponse in the request's
+                    # encoding; spans not reported as rejected were accepted.
+                    reply = ExportTraceServiceResponse()
+                    reply.ParseFromString(resp.content)
+                    accepted = batch - int(reply.partial_success.rejected_spans)
             except httpx.HTTPError as e:
                 status = type(e).__name__
             done = time.perf_counter()

@@ -22,6 +22,9 @@ from hfao.storage import _sql_guard as guard
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
+# Rows per column-wise bulk INSERT statement.
+_BULK_CHUNK_ROWS = 10_000
+
 # §6.2 read-only surface. PRAGMA is not offered: it cannot be scoped by the
 # CTE rewrite (and never executed successfully behind it).
 _ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe", "desc")
@@ -58,6 +61,8 @@ class DuckDBBackend:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.RLock()
+        self._pk_cache: dict[str, list[int]] = {}
+        self._type_cache: dict[str, list[str]] = {}
         try:
             self._con = duckdb.connect(self._path)
         except duckdb.IOException as e:
@@ -81,31 +86,100 @@ class DuckDBBackend:
             self._con.execute(_DDL_PATH.read_text())
 
     def write_events(self, events: Iterable[Observation]) -> int:
-        rows = [_event_row(e) for e in events]
-        if not rows:
-            return 0
-        sql = f"INSERT OR REPLACE INTO events VALUES ({', '.join(['?'] * len(rows[0]))})"
-        with self._lock:
-            self._con.executemany(sql, rows)
-        return len(rows)
+        return self._upsert("events", [_event_row(e) for e in events])
 
     def write_scores(self, scores: Iterable[Score]) -> int:
-        rows = [_score_row(s) for s in scores]
-        if not rows:
-            return 0
-        sql = f"INSERT OR REPLACE INTO scores VALUES ({', '.join(['?'] * len(rows[0]))})"
-        with self._lock:
-            self._con.executemany(sql, rows)
-        return len(rows)
+        return self._upsert("scores", [_score_row(s) for s in scores])
 
     def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int:
-        rows = [_edge_row(e) for e in edges]
+        return self._upsert("causal_edges", [_edge_row(e) for e in edges])
+
+    def _upsert(self, table: str, rows: list[tuple[Any, ...]]) -> int:
+        """Bulk ``INSERT OR REPLACE`` (last row per primary key wins).
+
+        ``executemany`` issues one statement per row (~100 rows/s), far below
+        the §14.3 ingest budget. Rows are de-duplicated on the table's
+        primary key first (DuckDB refuses to touch one key twice in a single
+        statement), then written as multi-row VALUES chunks in one
+        transaction.
+        """
         if not rows:
             return 0
-        sql = f"INSERT OR REPLACE INTO causal_edges VALUES ({', '.join(['?'] * len(rows[0]))})"
         with self._lock:
-            self._con.executemany(sql, rows)
+            key_idx = self._pk_indices(table)
+            latest: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+            for r in rows:
+                latest[tuple(r[i] for i in key_idx)] = r
+            unique = list(latest.values())
+            per_chunk = _BULK_CHUNK_ROWS
+            stage = f"_hfao_stage_{table}"
+            self._con.execute("BEGIN TRANSACTION")
+            try:
+                # Stage into a constraint-free temp table, then upsert once:
+                # per-statement primary-key maintenance dominates otherwise.
+                self._con.execute(
+                    f"CREATE OR REPLACE TEMP TABLE {stage} AS "
+                    f"SELECT * FROM {table} LIMIT 0"
+                )
+                # Column-wise binding: one LIST parameter per column, expanded
+                # with unnest, then cast to the staged column types.
+                types = self._column_types(table)
+                cols_sql = ", ".join(f"unnest(CAST(? AS {t}[]))" for t in types)
+                for start in range(0, len(unique), per_chunk):
+                    chunk = unique[start : start + per_chunk]
+                    params: list[list[Any]] = []
+                    for i, t in enumerate(types):
+                        col = [r[i] for r in chunk]
+                        if t.startswith("MAP("):
+                            # Explicit key/value form: DuckDB mis-infers a
+                            # list mixing empty and non-empty dicts.
+                            col = [_as_duck_map(v) for v in col]
+                        params.append(col)
+                    self._con.execute(f"INSERT INTO {stage} SELECT {cols_sql}", params)
+                self._con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM {stage}")
+                self._con.execute(f"DROP TABLE {stage}")
+                self._con.execute("COMMIT")
+            except BaseException:
+                self._con.execute("ROLLBACK")
+                raise
         return len(rows)
+
+    def _column_types(self, table: str) -> list[str]:
+        cached = self._type_cache.get(table)
+        if cached is None:
+            cached = [
+                str(r[0])
+                for r in self._con.execute(
+                    "SELECT data_type FROM duckdb_columns() "
+                    "WHERE table_name = ? AND schema_name = 'main' ORDER BY column_index",
+                    [table],
+                ).fetchall()
+            ]
+            self._type_cache[table] = cached
+        return cached
+
+    def _pk_indices(self, table: str) -> list[int]:
+        cached = self._pk_cache.get(table)
+        if cached is not None:
+            return cached
+        cols = [
+            str(r[0])
+            for r in self._con.execute(
+                "SELECT column_name FROM duckdb_columns() "
+                "WHERE table_name = ? AND schema_name = 'main' ORDER BY column_index",
+                [table],
+            ).fetchall()
+        ]
+        pk_row = self._con.execute(
+            "SELECT constraint_column_names FROM duckdb_constraints() "
+            "WHERE table_name = ? AND schema_name = 'main' "
+            "AND constraint_type = 'PRIMARY KEY'",
+            [table],
+        ).fetchone()
+        pk = [str(c) for c in pk_row[0]] if pk_row is not None else cols
+        idx = [cols.index(c) for c in pk]
+        self._pk_cache[table] = idx
+        return idx
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         with self._lock:
@@ -480,6 +554,13 @@ class DuckDBBackend:
             "UNION SELECT lower(view_name) FROM duckdb_views()"
         )
         return {str(r[0]) for r in cur.fetchall()}
+
+
+def _as_duck_map(v: Any) -> Any:
+    if not isinstance(v, dict):
+        return v
+    d = cast("dict[Any, Any]", v)
+    return {"key": list(d.keys()), "value": list(d.values())}
 
 
 def _children(node: object) -> list[object]:

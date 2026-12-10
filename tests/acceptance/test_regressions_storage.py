@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
+import msgspec
 import pytest
 from hfao.compute.anomaly import DEFAULT_PROBES
 from hfao.compute.monitor import KeywordTemplateGenerator
@@ -645,3 +646,37 @@ def test_clickhouse_purge_propagates_errors_to_retention(tmp_path: Path) -> None
     assert "p1" not in result.per_project
     assert len(result.errors) == 1 and result.errors[0].startswith("p1:")
     cp.close()
+
+
+# --------------------------------------------------------------------------- #
+# Bulk upsert: §14.3 ingest throughput needs column-wise writes, not
+# executemany (~100 rows/s). Pins MAP columns mixing empty and non-empty
+# dicts, and last-write-wins on a primary key repeated within one batch.
+# --------------------------------------------------------------------------- #
+
+
+def test_bulk_write_mixed_maps_and_duplicate_keys() -> None:
+    import time
+
+    b = DuckDBBackend(":memory:")
+    b.init_schema()
+    rows = [
+        msgspec.structs.replace(
+            _obs("p1", f"t{i % 50}", f"o{i}", name=f"n{i}"),
+            metadata={"k": str(i)} if i % 2 else {},
+        )
+        for i in range(5000)
+    ]
+    # Same key as o0 later in the batch: the later row must win.
+    rows.append(msgspec.structs.replace(rows[0], name="replaced", event_version=2))
+    started = time.perf_counter()
+    b.write_events(rows)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 10.0, f"5,001-row write took {elapsed:.1f}s"
+
+    got = b.execute_readonly_sql("p1", "SELECT count(*) AS n FROM events_current")
+    assert got[0]["n"] == 5000
+    trace0 = {o.observation_id: o for o in b.get_trace("p1", "t0")}
+    assert trace0["o0"].name == "replaced"
+    assert trace0["o50"].metadata == {}
+    assert {o.observation_id: o for o in b.get_trace("p1", "t1")}["o1"].metadata == {"k": "1"}
