@@ -1,0 +1,6 @@
+# hfao is not on PyPI yet: install it from this repository (`uv sync` at the
+# repo root, or `pip install -e .`).
+# openinference-instrumentation-crewai instruments crewai >= 1.10.1 only; on older
+# releases it logs a warning and emits no spans.
+crewai>=1.10.1
+openinference-instrumentation-crewai
