@@ -7,6 +7,9 @@ behaviour. They sit beside the §8.5 AC subset in ``test_ac_8_causal.py`` /
 
 from __future__ import annotations
 
+import json
+import random
+import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 
@@ -203,3 +206,230 @@ def test_every_replay_supported_key_resolves_to_a_shipped_driver_key() -> None:
         register_driver(DeterministicReplayDriver(framework=key))
     for key in REPLAY_SUPPORTED_FRAMEWORKS:
         assert get_driver(key) is not None, key
+
+
+# --------------------------------------------------------------------------- #
+# Stage 1 substring matcher: exact and sub-quadratic
+# --------------------------------------------------------------------------- #
+
+
+def _brute_shares(a: str, b: str, min_len: int) -> bool:
+    if len(a) < min_len or len(b) < min_len:
+        return False
+    return any(b[i : i + min_len] in a for i in range(len(b) - min_len + 1))
+
+
+def test_shares_substring_matches_brute_force_on_boundaries() -> None:
+    from hfao.compute.causal.static import (
+        MIN_LEN,
+        shares_substring,
+    )
+
+    rng = random.Random(1234)
+
+    def rnd(n: int, alphabet: str = "abcdefghij") -> str:
+        return "".join(rng.choice(alphabet) for _ in range(n))
+
+    cases: list[tuple[str, str]] = []
+    for overlap in (MIN_LEN - 1, MIN_LEN, MIN_LEN + 1):
+        shared = "".join(chr(0x4E00 + i) for i in range(overlap))
+        # Prefixes put the overlap at the start, straddling 16-char block
+        # boundaries, and near the end of either string.
+        for pre_a in (0, 1, 15, 16, 17, 40):
+            for pre_b in (0, 7, 16, 33):
+                a = rnd(pre_a) + shared + rnd(20)
+                b = rnd(pre_b) + shared + rnd(5)
+                cases.extend([(a, b), (b, a)])
+        cases.append((shared, shared))
+        cases.append(("x" * 10 + shared, shared + "y"))
+        cases.append((rnd(50) + shared, shared))
+    cases.extend([("short", "short"), ("a" * 31, "a" * 31), ("a" * 40, "a" * 33)])
+    for _ in range(2000):
+        cases.append((rnd(rng.randint(0, 120)), rnd(rng.randint(0, 120))))
+    for _ in range(500):  # tiny alphabet -> many near-threshold runs
+        cases.append(
+            (rnd(rng.randint(30, 90), "ab"), rnd(rng.randint(30, 90), "ab"))
+        )
+    for a, b in cases:
+        assert shares_substring(a, b, MIN_LEN) == _brute_shares(a, b, MIN_LEN), (
+            a,
+            b,
+        )
+
+
+def test_stage1_static_200_spans_with_4k_bodies_under_2s() -> None:
+    """§14.3 gate: Stage 1 < 2s on a 200-span trace. ~4 KiB bodies with no
+    shared runs used to take minutes (quadratic sliding-window scan)."""
+    rng = random.Random(7)
+    letters = "abcdefghijklmnopqrstuvwxyz "
+    obs = [
+        _obs(
+            obs_id=f"g{i:03d}",
+            parent="root",
+            input="".join(rng.choice(letters) for _ in range(4096)),
+            output="".join(rng.choice(letters) for _ in range(4096)),
+            start_offset_ms=i,
+        )
+        for i in range(200)
+    ]
+    t0 = time.perf_counter()
+    stage1_static(obs)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"stage1_static took {elapsed:.2f}s"
+
+
+# --------------------------------------------------------------------------- #
+# Explicit handoffs resolve forward in time
+# --------------------------------------------------------------------------- #
+
+
+def _handoff_pairs(edges: list[CausalEdge]) -> set[tuple[str, str]]:
+    return {
+        (e.source_observation_id, e.target_observation_id)
+        for e in edges
+        if e.edge_type == "HANDOFF"
+    }
+
+
+def test_static_handoff_ping_pong_resolves_forward() -> None:
+    a1 = _obs(obs_id="a1", agent_id="A", handoff_target_agent_id="B")
+    b1 = _obs(
+        obs_id="b1", agent_id="B", handoff_target_agent_id="A", start_offset_ms=10
+    )
+    a2 = _obs(obs_id="a2", agent_id="A", start_offset_ms=20)
+    expected = {("a1", "b1"), ("b1", "a2")}
+    for order in ([a1, b1, a2], [a2, b1, a1], [b1, a2, a1]):
+        assert _handoff_pairs(stage1_static(order)) == expected
+
+
+def test_static_handoff_self_target_emits_no_edge() -> None:
+    s = _obs(obs_id="s", agent_id="A", handoff_target_agent_id="A")
+    assert _handoff_pairs(stage1_static([s])) == set()
+
+
+def test_static_handoff_target_only_in_past_emits_no_edge() -> None:
+    b0 = _obs(obs_id="b0", agent_id="B")
+    a1 = _obs(
+        obs_id="a1", agent_id="A", handoff_target_agent_id="B", start_offset_ms=10
+    )
+    assert _handoff_pairs(stage1_static([b0, a1])) == set()
+
+
+# --------------------------------------------------------------------------- #
+# TOOL_DEPENDENCY: TOOL input fallback and JSON-escaped arguments
+# --------------------------------------------------------------------------- #
+
+_QUOTE = "the quarterly revenue figure was restated to 4.2 million dollars"
+
+
+def _tool_dep_pairs(edges: list[CausalEdge]) -> list[tuple[str, str]]:
+    return [
+        (e.source_observation_id, e.target_observation_id)
+        for e in edges
+        if e.edge_type == "TOOL_DEPENDENCY"
+    ]
+
+
+def test_static_tool_dataflow_from_tool_input() -> None:
+    o1 = _obs(obs_id="o1", obs_type="RETRIEVAL", output=f"Found: {_QUOTE}.")
+    o2 = _obs(
+        obs_id="o2",
+        obs_type="TOOL",
+        name="fetch",
+        input=json.dumps({"q": _QUOTE}),
+        start_offset_ms=10,
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == [("o1", "o2")]
+
+
+def test_static_tool_dataflow_from_tool_input_with_empty_tool_call() -> None:
+    o1 = _obs(obs_id="o1", obs_type="RETRIEVAL", output=f"Found: {_QUOTE}.")
+    o2 = _obs(
+        obs_id="o2",
+        obs_type="TOOL",
+        name="fetch",
+        input=json.dumps({"q": _QUOTE}),
+        tool_calls=[ToolCall(id="", name="fetch", arguments="")],
+        start_offset_ms=10,
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == [("o1", "o2")]
+
+
+def test_static_tool_dataflow_no_duplicate_when_args_and_input_both_quote() -> None:
+    args = json.dumps({"q": _QUOTE})
+    o1 = _obs(obs_id="o1", obs_type="RETRIEVAL", output=f"Found: {_QUOTE}.")
+    o2 = _obs(
+        obs_id="o2",
+        obs_type="TOOL",
+        name="fetch",
+        input=args,
+        tool_calls=[ToolCall(id="c1", name="fetch", arguments=args)],
+        start_offset_ms=10,
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == [("o1", "o2")]
+
+
+def test_static_generation_input_is_not_a_tool_dependency() -> None:
+    o1 = _obs(obs_id="o1", obs_type="RETRIEVAL", parent="x", output=_QUOTE)
+    o2 = _obs(
+        obs_id="o2", obs_type="GENERATION", parent="y", input=_QUOTE, start_offset_ms=10
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == []
+
+
+_JA = "東京の本社で四半期の売上高が四百二十万ドルに修正されたと報告された件について"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _JA,
+        json.dumps([{"content": _JA}], ensure_ascii=False),
+    ],
+)
+def test_static_tool_dataflow_matches_json_escaped_non_ascii(output: str) -> None:
+    assert len(_JA) >= 32
+    o1 = _obs(obs_id="o1", obs_type="RETRIEVAL", output=output)
+    o2 = _obs(
+        obs_id="o2",
+        obs_type="TOOL",
+        tool_calls=[ToolCall(id="c", name="search", arguments=json.dumps({"q": _JA}))],
+        start_offset_ms=10,
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == [("o1", "o2")]
+
+
+def test_static_tool_dataflow_matches_escaped_quotes_and_newlines() -> None:
+    text = 'one says "hello"\ntwo says "world"\nthree "ends" it\nfour'
+    o1 = _obs(obs_id="o1", obs_type="RETRIEVAL", output=text)
+    o2 = _obs(
+        obs_id="o2",
+        obs_type="TOOL",
+        tool_calls=[ToolCall(id="c", name="t", arguments=json.dumps({"q": text}))],
+        start_offset_ms=10,
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == [("o1", "o2")]
+
+
+def test_static_tool_dataflow_json_views_no_false_positive() -> None:
+    o1 = _obs(
+        obs_id="o1",
+        obs_type="RETRIEVAL",
+        output=json.dumps({"doc": "completely unrelated body about gardening tips"}),
+    )
+    # Two short leaves that only form a long shared run when concatenated.
+    o2 = _obs(
+        obs_id="o2",
+        obs_type="TOOL",
+        tool_calls=[
+            ToolCall(
+                id="c",
+                name="t",
+                arguments=json.dumps(
+                    {"a": "completely unrelated", "b": " body about gardening"}
+                ),
+            )
+        ],
+        start_offset_ms=10,
+    )
+    assert _tool_dep_pairs(stage1_static([o1, o2])) == []
