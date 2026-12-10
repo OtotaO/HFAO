@@ -1,9 +1,10 @@
 """Causal-attribution pipeline (SPEC §8.1).
 
-Orchestrates Stage 1 (static dataflow) + Stage 3 (LLM judge) on a single
-trace and persists the resulting :class:`CausalEdge` records via the storage
-backend. Stage 2 (counterfactual replay) is Phase 2 — the gate exists here so
-the wiring is ready for week-11, but it does not run in v1.
+Orchestrates, in the §8.1 order, Stage 1 (static dataflow), then Stage 2
+(counterfactual replay, gated by ``PHASE >= 2`` — active since §16 Q-20 and
+ranked on the Stage 1 edges), then Stage 3 (LLM judge, which receives the
+static + replay-verified edges as hints) on a single trace, and persists the
+resulting :class:`CausalEdge` records via the storage backend.
 
 Triggers per §8.1:
 
@@ -116,13 +117,36 @@ def attribute_failure(
             skipped_judge=True,
         )
 
+    # §8.1 order: Stage 1 → (PHASE >= 2) Stage 2 on the static edges →
+    # Stage 3 with static + replay-verified edges as hints.
     static_edges = stage1_static(observations)
-    judge_obj = judge if judge is not None else select_judge(config)
 
+    stage2: Stage2Result = Stage2Result()
+    if PHASE >= 2:
+        try:
+            stage2 = stage2_counterfactual(
+                observations,
+                list(static_edges),
+                project_id=project_id,
+                trace_id=trace_id,
+            )
+        except Exception:  # noqa: BLE001 — Stage 2 is non-fatal
+            log.warning(
+                "stage2 counterfactual failed for trace %s; skipping",
+                trace_id,
+                exc_info=True,
+            )
+            stage2 = Stage2Result()
+
+    judge_obj = judge if judge is not None else select_judge(config)
     judge_edges: list[CausalEdge] = []
     skipped_judge = False
     try:
-        judge_edges = stage3_judge(observations, static_edges, judge=judge_obj)
+        judge_edges = stage3_judge(
+            observations,
+            list(static_edges) + list(stage2.edges),
+            judge=judge_obj,
+        )
     except Exception:  # noqa: BLE001 — judge failures must not break the pipeline
         # Skip Stage 3 on any judge error (network, API, context overflow,
         # JSON parse) but log it. Stage 1 edges still land. The caller can
@@ -131,21 +155,6 @@ def attribute_failure(
             "stage3 judge failed for trace %s; skipping", trace_id, exc_info=True
         )
         skipped_judge = True
-
-    stage2: Stage2Result = Stage2Result()
-    if PHASE >= 2:
-        # Stage 2 ranks against the static + judge edges (combined) so the
-        # most-confident hypotheses get replay-verified first.
-        hints = list(static_edges) + list(judge_edges)
-        try:
-            stage2 = stage2_counterfactual(
-                observations,
-                hints,
-                project_id=project_id,
-                trace_id=trace_id,
-            )
-        except Exception:  # noqa: BLE001 — Stage 2 is non-fatal
-            stage2 = Stage2Result()
 
     edges = list(static_edges) + list(judge_edges) + list(stage2.edges)
     if persist and edges:

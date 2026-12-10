@@ -2,7 +2,7 @@
 
   * :mod:`hfao.compute.causal.static`         — Stage 1, lexical/structural.
   * :mod:`hfao.compute.causal.judge`          — Stage 3, LLM judge.
-  * :mod:`hfao.compute.causal.counterfactual` — Stage 2 (Phase 2; empty in v1).
+  * :mod:`hfao.compute.causal.counterfactual` — Stage 2, counterfactual replay (§16 Q-20).
   * :mod:`hfao.compute.causal.pipeline`       — orchestrator + persistence.
   * :mod:`hfao.compute.causal.replay_support` — per-framework replay flag.
 """

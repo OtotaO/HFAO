@@ -26,8 +26,11 @@ from hfao.compute.causal import (
     stage1_static,
     stage3_judge,
 )
+from hfao.compute.causal import pipeline as causal_pipeline
 from hfao.compute.causal.counterfactual import (
     DeterministicReplayDriver,
+    ReplayOutcome,
+    Stage2Result,
     clear_drivers,
     get_driver,
     rank_for_replay,
@@ -644,3 +647,145 @@ def test_render_trace_includes_truncated_io() -> None:
     assert big.startswith(step["input"])
     assert 0 < len(step["input"]) <= _EXCERPT_CHARS
     assert step["output"] == "short out"
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline runs Stage 2 before Stage 3 (§8.1 pseudocode)
+# --------------------------------------------------------------------------- #
+
+
+def _lg(
+    obs_id: str,
+    *,
+    parent: str | None = None,
+    status: Status = "ok",
+    start_offset_ms: int = 0,
+) -> Observation:
+    return _obs(
+        obs_id=obs_id,
+        obs_type="AGENT",
+        parent=parent,
+        status=status,
+        start_offset_ms=start_offset_ms,
+        metadata={"framework": "langgraph", "langgraph.thread_id": f"t-{obs_id}"},
+    )
+
+
+def test_pipeline_runs_stage2_before_stage3_per_spec_8_1(
+    backend: DuckDBBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    register_driver(DeterministicReplayDriver(flips={"lg1": True}))
+    backend.write_events(
+        [_lg("root"), _lg("lg1", parent="root", status="error", start_offset_ms=10)]
+    )
+    calls: list[str] = []
+    stage2_hints: list[CausalEdge] = []
+    stage3_hints: list[CausalEdge] = []
+    real_stage2 = causal_pipeline.stage2_counterfactual
+    real_stage3 = causal_pipeline.stage3_judge
+
+    def rec_stage2(
+        observations: list[Observation],
+        hint_edges: list[CausalEdge],
+        *,
+        project_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> Stage2Result:
+        calls.append("stage2")
+        stage2_hints.extend(hint_edges)
+        return real_stage2(
+            observations, hint_edges, project_id=project_id, trace_id=trace_id
+        )
+
+    def rec_stage3(
+        observations: list[Observation],
+        hint_edges: list[CausalEdge],
+        *,
+        judge: DeterministicJudge,
+    ) -> list[CausalEdge]:
+        calls.append("stage3")
+        stage3_hints.extend(hint_edges)
+        return real_stage3(observations, hint_edges, judge=judge)
+
+    monkeypatch.setattr(causal_pipeline, "stage2_counterfactual", rec_stage2)
+    monkeypatch.setattr(causal_pipeline, "stage3_judge", rec_stage3)
+    result = attribute_failure(
+        backend,
+        project_id="p1",
+        trace_id="t1",
+        config=HFAOConfig(),
+        judge=DeterministicJudge(),
+        persist=False,
+    )
+    assert calls == ["stage2", "stage3"]
+    assert stage2_hints and all(e.method != "LLM_JUDGE" for e in stage2_hints)
+    assert any(e.method == "COUNTERFACTUAL_REPLAY" for e in stage3_hints)
+    assert result.stage2_flipped == 1
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2 counters and candidate filtering
+# --------------------------------------------------------------------------- #
+
+
+def test_rank_skips_non_replayable_before_truncation() -> None:
+    register_driver(DeterministicReplayDriver(flips={"lg6": True}))
+    blocked = [_lg(f"lg{i}", status="error") for i in range(1, 6)]
+    for o in blocked:
+        o.metadata.pop("langgraph.thread_id")
+    replayable = _lg("lg6", status="error")
+    obs = [*blocked, replayable]
+    hints = [_hint(o.observation_id, 0.9) for o in blocked] + [_hint("lg6", 0.5)]
+    ranked = rank_for_replay(obs, hints)
+    assert [c.observation.observation_id for c in ranked] == ["lg6"]
+    result = stage2_counterfactual(obs, hints)
+    assert [e.target_observation_id for e in result.edges] == ["lg6"]
+    assert result.candidates_evaluated == 1
+    assert result.candidates_skipped_unsupported == 5
+
+
+def test_stage2_evaluated_counts_only_attempted_replays() -> None:
+    register_driver(DeterministicReplayDriver())
+    o = _lg("lg1", status="error")
+    o.metadata.pop("langgraph.thread_id")
+    result = stage2_counterfactual([o], [_hint("lg1")])
+    assert result.candidates_evaluated == 0
+    assert result.candidates_skipped_unsupported == 1
+
+
+def test_stage2_empty_branch_reports_candidates_not_spans() -> None:
+    crew = [
+        _obs(obs_id=f"c{i}", obs_type="AGENT", metadata={"framework": "crewai"})
+        for i in range(7)
+    ]
+    assert stage2_counterfactual(crew, []).candidates_skipped_unsupported == 0
+    assert stage2_counterfactual(crew, [_hint("c0")]).candidates_skipped_unsupported == 1
+
+
+class _ErrorFlipDriver:
+    framework = "langgraph"
+
+    def can_replay(self, observation: Observation) -> bool:
+        del observation
+        return True
+
+    def replay(
+        self, *, trace: Sequence[Observation], candidate: Observation
+    ) -> ReplayOutcome:
+        del trace
+        return ReplayOutcome(
+            framework="langgraph",
+            observation_id=candidate.observation_id,
+            flipped=True,
+            new_status="ok",
+            evidence="x",
+            driver_error="resume failed",
+        )
+
+
+def test_stage2_no_edge_when_outcome_has_driver_error() -> None:
+    register_driver(_ErrorFlipDriver())
+    result = stage2_counterfactual([_lg("lg1", status="error")], [_hint("lg1")])
+    assert result.edges == []
+    assert any("resume failed" in e for e in result.driver_errors)
