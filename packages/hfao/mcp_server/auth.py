@@ -20,10 +20,12 @@ import base64
 import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar, Token
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from fastmcp.server.dependencies import get_http_headers
 from msgspec import Struct
+
+from hfao.auth.rbac import Permission, Role, can
 
 if TYPE_CHECKING:
     from hfao.storage.control_plane import ControlPlane
@@ -138,13 +140,36 @@ def authorize_project(control: ControlPlane, project_id: str) -> Identity:
     workspace. Raises :class:`AuthError` otherwise.
     """
     identity = require_identity(control)
+    # Unknown and foreign projects get the *same* error so a key cannot probe
+    # which project ids exist in other workspaces.
+    denied = AuthError(
+        f"project {project_id} is not in workspace {identity.workspace_slug}"
+    )
     try:
         project = control.get_project(project_id)
     except KeyError as exc:
-        raise AuthError(f"unknown project: {project_id}") from exc
+        raise denied from exc
     if project["workspace_id"] != identity.workspace_id:
+        raise denied
+    return identity
+
+
+def authorize_project_permission(
+    control: ControlPlane, project_id: str, permission: Permission
+) -> Identity:
+    """:func:`authorize_project` plus a §13.2 RBAC check.
+
+    The identity's role must grant ``permission``; an unknown role string is
+    denied (fail closed). Raises :class:`AuthError` in every denial case.
+    """
+    identity = authorize_project(control, project_id)
+    try:
+        allowed = can(cast(Role, identity.role), permission)
+    except KeyError:
+        allowed = False
+    if not allowed:
         raise AuthError(
-            f"project {project_id} is not in workspace {identity.workspace_slug}"
+            f"role {identity.role!r} lacks permission {permission.value!r}"
         )
     return identity
 
@@ -153,6 +178,7 @@ __all__ = [
     "AuthError",
     "Identity",
     "authorize_project",
+    "authorize_project_permission",
     "bind_identity",
     "current_identity",
     "require_identity",
