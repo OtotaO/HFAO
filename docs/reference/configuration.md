@@ -1,0 +1,102 @@
+# Configuration
+
+HFAO is configured through environment variables, read once per process by
+`hfao.config.HFAOConfig.from_env()`. There is no configuration file.
+
+This page lists every variable in SPEC Appendix A, checked one by one against
+`packages/hfao/config.py` and against the code that consumes each setting.
+Defaults in the table were read back from a process started with an empty
+environment.
+
+## Variables in SPEC Appendix A
+
+"Consumed by" says what actually uses the value. "Parsed only" means the value
+is read into `HFAOConfig` and nothing acts on it.
+
+| Variable | Default in code | Consumed by | Matches Appendix A? |
+| :-- | :-- | :-- | :-- |
+| `HFAO_BASE_URL` | `http://localhost:4318` | SDK exporter target (`{base_url}/v1/traces`) | yes |
+| `HFAO_API_KEY` | unset | SDK sends it as `Authorization: Bearer …` | yes — but the ingest endpoint does not check it ([Auth](../auth.md#where-each-check-is-enforced)) |
+| `HFAO_PROJECT` | `default` | SDK resource attribute; ingest default project; CLI and cockpit default project | yes |
+| `HFAO_ENVIRONMENT` | `production` | SDK resource attribute | yes |
+| `HFAO_BACKEND` | `duckdb` | ingest app, cockpit, eval runner, `hfao migrate` | partly — other CLI commands always use DuckDB ([Storage](../storage.md#hot-tier-clickhouse)). Any value other than `duckdb` or `clickhouse` raises `ValueError`. |
+| `HFAO_DUCKDB_PATH` | `/data/hfao.duckdb` | every DuckDB open | yes — with a fallback, see [below](#path-defaults-and-fallbacks) |
+| `HFAO_CLICKHOUSE_DSN` | unset | ClickHouse backend | yes (not run) |
+| `HFAO_CONTROL_PLANE_DSN` | `sqlite:///data/control.db` | control plane | **mismatch in effect** — see [below](#path-defaults-and-fallbacks). Only `sqlite:` DSNs are accepted. |
+| `HFAO_REDIS_URL` | unset (in-memory buffer) | ingest buffer | yes (Redis path not run) |
+| `HFAO_BODIES_PATH` | `/data/bodies` | body offload store; `hfao retention run` | **mismatch** — Appendix A also lists `s3://hfao-bodies`; only a local directory is implemented |
+| `HFAO_HF_BUCKET` | unset | **parsed only** | **mismatch** — nothing reads it; `hfao parquet export` takes `--hf-bucket` instead |
+| `HFAO_MCP_READ_ONLY` | `false` | MCP server write tools | yes — true for `1`, `true`, `yes`, `on` (case-insensitive). `run_eval` is not gated ([MCP](../mcp.md#read-only-mode)). |
+| `HFAO_JUDGE_PROVIDER` | `anthropic` | `select_judge` | yes — one of `anthropic`, `openai`, `hf`; anything else raises `ValueError` |
+| `HFAO_JUDGE_MODEL` | `claude-haiku-4-5` | `select_judge` | yes — passed unchanged to whichever provider is selected |
+| `HFAO_OIDC_ISSUER_URL` | unset | **parsed only** | **mismatch** — no code builds an OIDC flow from it ([Auth](../auth.md#single-sign-on)) |
+| `HFAO_OIDC_CLIENT_ID` | unset | **parsed only** | same |
+| `HFAO_OIDC_CLIENT_SECRET` | unset | **parsed only** | same |
+| `HFAO_REDACTION_PROFILE` | `standard` | shown on the cockpit Settings tab | **mismatch** — has no effect on redaction ([Ingest](../ingest.md#redaction)) |
+| `OTEL_SEMCONV_STABILITY_OPT_IN` | — | **not read by HFAO** | **mismatch** — Appendix A recommends `gen_ai_latest_experimental`; no HFAO code reads the variable. Your instrumentation library may. |
+
+A second naming inconsistency is inside the specification itself: SPEC §13.3
+calls the OIDC variables `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID` and
+`OIDC_CLIENT_SECRET`, while Appendix A and `config.py` use the `HFAO_OIDC_*`
+names. The code follows Appendix A.
+
+## Variables in the code but not in Appendix A
+
+`config.py` reads four more variables that Appendix A does not list:
+
+| Variable | Default | Meaning |
+| :-- | :-- | :-- |
+| `HFAO_INGEST_HOST` | `0.0.0.0` | bind address of the ingest server entry point |
+| `HFAO_INGEST_PORT` | `4318` | port of the ingest server entry point |
+| `HFAO_INGEST_MAX_BODY_BYTES` | `4194304` (4 MiB) | larger request bodies get HTTP 413 |
+| `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` | `65536` (64 KiB) | `input` / `output` larger than this is [offloaded](../storage.md#body-offload) |
+
+The first two are used by `python -m hfao.ingest.server`, which is
+[not usable as shipped](../known-limitations.md#ingest-server-entry-point);
+the `serve_ingest.py` script in Getting started sets host and port itself.
+
+## Path defaults and fallbacks
+
+The Appendix A defaults point at `/data`, which is right for the container
+images and usually not writable elsewhere. Different entry points react
+differently when a default is left unchanged:
+
+| Setting left at its default | `hfao` CLI | Cockpit | Ingest app, your own scripts |
+| :-- | :-- | :-- | :-- |
+| `HFAO_DUCKDB_PATH=/data/hfao.duckdb` | uses `./hfao.duckdb` | uses `./hfao.duckdb` | uses `/data/hfao.duckdb` |
+| `HFAO_CONTROL_PLANE_DSN=sqlite:///data/control.db` | `hfao migrate` uses `./hfao-control.db`; other commands use the DSN as given | uses the DSN as given | uses the DSN as given |
+
+"The DSN as given" is itself surprising: `sqlite:///data/control.db` has three
+slashes, which means a path **relative to the working directory**
+(`./data/control.db`), not `/data/control.db`. SPEC §6.1 gives the intended
+location as `/data/control.db`, and the Compose file uses the four-slash form
+`sqlite:////data/control.db`.
+
+The upshot is that with defaults, `hfao migrate` initialises one control-plane
+file and the cockpit opens another. Avoid the whole question by setting the
+three paths explicitly, as
+[Getting started](../getting-started.md#choose-where-data-lives) does:
+
+```bash
+export HFAO_DUCKDB_PATH="$PWD/.hfao/hfao.duckdb"
+export HFAO_CONTROL_PLANE_DSN="sqlite:///$PWD/.hfao/control.db"
+export HFAO_BODIES_PATH="$PWD/.hfao/bodies"
+```
+
+## Credentials for model providers
+
+HFAO has no variables for model API keys. The judges construct the provider
+SDKs' default clients, which read their own environment variables (the Compose
+file passes `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `HF_TOKEN` through for
+this purpose). No judge was run against a real provider for these docs.
+
+## Not configurable through the environment
+
+- Redaction kinds, hashing and Presidio: pass a `Redactor` to
+  `hfao.ingest.server.create_app`.
+- Batch size, flush interval, retry schedule and the backpressure threshold of
+  the ingest writer: constants in `hfao/ingest/server.py`.
+- Worker intervals (cost rollup, monitors, anomalies, retention): constructor
+  arguments of the worker classes.
+- Retention periods: per-project policies in the control plane
+  ([Retention](../retention.md)).

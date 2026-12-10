@@ -10,6 +10,32 @@ This guide is grounded in what the v1.0.0 ingest plane **actually** accepts toda
 Every claim cites a file. Where a Claude Code attribute does not yet map cleanly, that is
 stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-gaps)).
 
+!!! warning "Checked against the current tree when the docs site was built"
+    This guide predates the docs site and is kept as written. It was **not**
+    executed end to end (no Claude Code session was routed into HFAO for these
+    docs). Checks that were run against the tree bear on four of its steps:
+
+    - **`python -m hfao.ingest.server` does not serve requests** with the
+      locked dependencies; every request, including `/health`, returned
+      HTTP 500. Start the endpoint as shown in
+      [Getting started](getting-started.md#send-real-spans-over-otlp) instead.
+      The same module is the `ingest` container's entrypoint, so
+      `docker compose up` (not run here) is expected to hit the same problem.
+      See [Known limitations](known-limitations.md#ingest-server-entry-point).
+    - **Nothing listens on `:4319`** after `hfao up`, which is also what the
+      `cockpit` container runs. Start the MCP server yourself:
+      [MCP server](mcp.md#starting-it).
+    - **The cockpit's Settings tab cannot create a workspace, project or API
+      key.** It only lists keys. Issue a key from Python, as in
+      [MCP server](mcp.md#starting-it).
+    - **Stay on `http/protobuf`,** as the snippets below do. The guide says
+      `http/json` is also accepted; it is, but trace and span ids sent as
+      OTLP/JSON are stored in a different form from the one the exporter
+      logged ([Ingest](ingest.md#endpoints)).
+
+    Also: HFAO does not derive cost from spans. Token counts are stored; cost
+    stays zero for OTLP-ingested spans ([Cost](cost.md)).
+
 ---
 
 ## TL;DR
