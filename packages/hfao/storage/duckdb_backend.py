@@ -223,29 +223,45 @@ class DuckDBBackend:
         ``rn`` helper is excluded). The main connection has external access
         disabled, so rows are read there and written to Parquet from a
         short-lived private in-memory connection built from the same DDL.
+        Rows cross between the two connections as an Arrow C stream (the
+        PyCapsule protocol, so no pyarrow and no per-row Python objects) and
+        are cast to the DDL column types on the way out, so the shard schema
+        is exactly §4.2.
         """
-        with self._lock:
-            cur = self._con.execute(
-                "SELECT * EXCLUDE (rn) FROM events_current "
-                "WHERE project_id = ? AND start_time >= ? AND start_time < ?",
-                [project_id, start, end],
-            )
-            rows = cur.fetchall()
-        if not rows:
-            return 0
+        select = (
+            "SELECT * EXCLUDE (rn) FROM events_current "
+            "WHERE project_id = ? AND start_time >= ? AND start_time < ?"
+        )
+        params: list[object] = [project_id, start, end]
         safe_path = out_path.replace("'", "''")
-        writer = duckdb.connect(":memory:")
-        try:
-            writer.execute("SET TimeZone='UTC'")
-            writer.execute(_DDL_PATH.read_text())
-            writer.executemany(
-                f"INSERT INTO events VALUES ({', '.join(['?'] * len(rows[0]))})",
-                rows,
-            )
-            writer.execute(f"COPY events TO '{safe_path}' (FORMAT PARQUET)")
-        finally:
-            writer.close()
-        return len(rows)
+        with self._lock:
+            row = self._con.execute(
+                f"SELECT count(*) FROM ({select})", params
+            ).fetchone()
+            if row is None or int(row[0]) == 0:
+                return 0
+            writer = duckdb.connect(":memory:")
+            try:
+                writer.execute("SET TimeZone='UTC'")
+                writer.execute(_DDL_PATH.read_text())
+                cols = writer.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_name = 'events' ORDER BY ordinal_position"
+                ).fetchall()
+                casts = ", ".join(
+                    f'CAST("{name}" AS {dtype}) AS "{name}"' for name, dtype in cols
+                )
+                writer.register(
+                    "_hfao_export_src",
+                    _ArrowStream(self._con.sql(select, params=params)),
+                )
+                res = writer.execute(
+                    f"COPY (SELECT {casts} FROM _hfao_export_src) "
+                    f"TO '{safe_path}' (FORMAT PARQUET)"
+                ).fetchone()
+            finally:
+                writer.close()
+        return int(res[0]) if res is not None else 0
 
     def purge_old(
         self, project_id: str, *, before: datetime
@@ -408,6 +424,18 @@ def _children(node: object) -> list[object]:
     if isinstance(node, list):
         return list(cast("list[object]", node))
     return []
+
+
+class _ArrowStream:
+    """Expose a DuckDB relation through the Arrow PyCapsule stream protocol
+    so another connection can scan it (the relation object itself is bound
+    to its own connection). Needs no pyarrow."""
+
+    def __init__(self, rel: duckdb.DuckDBPyRelation) -> None:
+        self._rel = rel
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        return self._rel.__arrow_c_stream__(requested_schema)
 
 
 def _collect_cte_names(node: object) -> set[str]:

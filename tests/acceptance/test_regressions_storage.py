@@ -449,6 +449,35 @@ def test_parquet_export_matches_events_schema(tmp_path: Path, file_backed: bool)
         reopened.close()
 
 
+def test_parquet_export_streams_large_shard(tmp_path: Path) -> None:
+    """Export must not round-trip every row through Python (review finding:
+    fetchall + executemany ran at ~450 rows/s). 20k rows must export well
+    inside the budget and keep the full §4.2 schema."""
+    import time
+
+    b = DuckDBBackend(":memory:")
+    b.init_schema()
+    b.write_events([_obs("p1", "t1", "seed")])
+    b._con.execute(  # noqa: SLF001 — bulk fixture rows without the ingest path
+        "INSERT INTO events SELECT e.* REPLACE "
+        "('o' || r.range AS observation_id, 't' || (r.range % 97) AS trace_id) "
+        "FROM events e, range(20000) r"
+    )
+    out = tmp_path / "big.parquet"
+    t = time.perf_counter()
+    n = b.export_events_to_parquet(
+        "p1", start=_T0 - timedelta(hours=1), end=_T0 + timedelta(hours=1),
+        out_path=str(out),
+    )
+    elapsed = time.perf_counter() - t
+    b.close()
+    assert n == 20001
+    assert elapsed < 15.0, f"export took {elapsed:.1f}s for {n} rows"
+    check = duckdb.connect(":memory:")
+    got = check.execute(f"SELECT count(*) FROM read_parquet('{out}')").fetchone()
+    assert got == (20001,)
+
+
 # --------------------------------------------------------------------------- #
 # Timestamps are stored as UTC regardless of the host time zone
 # --------------------------------------------------------------------------- #
