@@ -269,6 +269,7 @@ async def _handle_traces(
 
     observations: list[Observation] = []
     scores: list[Score] = []
+    rejected = 0
     for sp in spans:
         # One poison span must not fail (500) and drop the whole export
         # batch: process each span fully, and buffer it only on success.
@@ -287,6 +288,7 @@ async def _handle_traces(
                 sp.trace_id,
                 sp.span_id,
             )
+            rejected += 1
             continue
         observations.extend(span_obs)
         scores.extend(span_scores)
@@ -295,7 +297,15 @@ async def _handle_traces(
     if buffer.near_full():
         return _too_busy()
     buffer.put(observations, scores)
-    return _otlp_response(trace_service_pb2.ExportTraceServiceResponse(), content_type)
+    resp = trace_service_pb2.ExportTraceServiceResponse()
+    if rejected:
+        # OTLP/HTTP: a partially accepted request MUST report the rejected
+        # count and an error message so the client knows data was dropped.
+        resp.partial_success.rejected_spans = rejected
+        resp.partial_success.error_message = (
+            f"{rejected} span(s) rejected: failed ingest processing (see server log)"
+        )
+    return _otlp_response(resp, content_type)
 
 
 async def _handle_logs(

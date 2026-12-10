@@ -793,6 +793,9 @@ def test_malformed_attribute_does_not_drop_batch(
         headers={"content-type": "application/x-protobuf"},
     )
     assert r.status_code == 200
+    # The hardened normalizer accepts the span, so nothing is rejected.
+    resp = trace_service_pb2.ExportTraceServiceResponse.FromString(r.content)
+    assert not resp.HasField("partial_success")
     obs, _ = _drain_all(buffer)
     by_id = {o.observation_id: o for o in obs}
     assert set(by_id) == {"0000000000000001", "0000000000000002"}
@@ -817,8 +820,60 @@ def test_offload_failure_isolated_to_span(
         headers={"content-type": "application/x-protobuf"},
     )
     assert r.status_code == 200
+    resp = trace_service_pb2.ExportTraceServiceResponse.FromString(r.content)
+    assert resp.partial_success.rejected_spans == 1
+    assert "rejected" in resp.partial_success.error_message
     obs, _ = _drain_all(buffer)
-    assert "0000000000000004" in {o.observation_id for o in obs}
+    ids = {o.observation_id for o in obs}
+    assert "0000000000000004" in ids
+    assert "0000000000000003" not in ids
+
+
+@pytest.mark.parametrize("json_body", [False, True], ids=["protobuf", "json"])
+def test_rejected_spans_reported_in_partial_success(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+    monkeypatch: pytest.MonkeyPatch,
+    json_body: bool,
+) -> None:
+    """OTLP/HTTP partial success: dropped spans are counted, not hidden."""
+    import hfao.ingest.server as server_mod
+
+    real = server_mod.normalize
+
+    def flaky(sp: Span, *, default_project_id: str) -> list[Observation]:
+        if sp.name == "poison":
+            raise RuntimeError("boom")
+        return real(sp, default_project_id=default_project_id)
+
+    monkeypatch.setattr(server_mod, "normalize", flaky)
+    client, buffer = ingest_client
+    req = _trace_request(span_hex="0000000000000005")
+    spans = req.resource_spans[0].scope_spans[0].spans
+    for hex_id in ("0000000000000006", "0000000000000007"):
+        sp = spans.add()
+        sp.trace_id = bytes.fromhex(_TRACE_HEX)
+        sp.span_id = bytes.fromhex(hex_id)
+        sp.name = "poison"
+        sp.start_time_unix_nano = 1700000000_000_000_000
+        sp.end_time_unix_nano = 1700000000_100_000_000
+    if json_body:
+        from google.protobuf.json_format import MessageToJson, Parse
+
+        body = MessageToJson(req).encode()
+        ctype = "application/json"
+    else:
+        body = req.SerializeToString()
+        ctype = "application/x-protobuf"
+    r = client.post("/v1/traces", content=body, headers={"content-type": ctype})
+    assert r.status_code == 200
+    if json_body:
+        resp = Parse(r.text, trace_service_pb2.ExportTraceServiceResponse())
+    else:
+        resp = trace_service_pb2.ExportTraceServiceResponse.FromString(r.content)
+    assert resp.partial_success.rejected_spans == 2
+    assert resp.partial_success.error_message
+    obs, _ = _drain_all(buffer)
+    assert {o.observation_id for o in obs} == {"0000000000000005"}
 
 
 @pytest.mark.parametrize(
