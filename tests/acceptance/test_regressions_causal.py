@@ -49,7 +49,7 @@ from hfao.compute.causal.judge import (
     _render_trace,  # pyright: ignore[reportPrivateUsage]  # private renderer under test
     _select_candidates,  # pyright: ignore[reportPrivateUsage]  # private helper under test
 )
-from hfao.config import HFAOConfig
+from hfao.config import HFAOConfig, JudgeProvider
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import (
     CostBreakdown,
@@ -987,3 +987,30 @@ def test_no_judge_available_skips_stage3(
     assert result.skipped_judge is True
     assert result.judge_edge_count == 0
     assert "stage3 judge failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [("openai", "gpt-4o"), ("hf", "meta-llama/Llama-3.1-8B-Instruct")],
+)
+def test_select_judge_anthropic_fallback_never_gets_foreign_model(
+    no_judge_env: pytest.MonkeyPatch, provider: JudgeProvider, model: str
+) -> None:
+    """HFAO_JUDGE_MODEL meant for another provider is not sent to Anthropic."""
+    _fake_installed(no_judge_env, "anthropic")
+    no_judge_env.setenv("ANTHROPIC_API_KEY", "a")
+    judge = select_judge(
+        HFAOConfig(judge_provider=provider, judge_model=model)
+    )
+    assert isinstance(judge, AnthropicJudge)
+    assert judge.model == "claude-haiku-4-5"
+
+
+def test_select_judge_anthropic_provider_keeps_custom_model(
+    no_judge_env: pytest.MonkeyPatch,
+) -> None:
+    _fake_installed(no_judge_env, "anthropic")
+    no_judge_env.setenv("ANTHROPIC_API_KEY", "a")
+    judge = select_judge(HFAOConfig(judge_model="claude-sonnet-4-5"))
+    assert isinstance(judge, AnthropicJudge)
+    assert judge.model == "claude-sonnet-4-5"

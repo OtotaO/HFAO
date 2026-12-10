@@ -134,9 +134,9 @@ def select_judge(config: HFAOConfig) -> Judge:
     its credential is present (``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` /
     a Hugging Face token). SDK clients are still built lazily on first use.
 
-    Each rung gets its own model: ``HFAO_JUDGE_MODEL`` when the user set it
-    (for the configured provider) and the Anthropic rung, otherwise the
-    provider's §8.1 default (``gpt-4o-mini`` for OpenAI). The HF rung has no
+    Each rung gets its own model: ``HFAO_JUDGE_MODEL`` for the configured
+    provider only, otherwise the rung's §8.1 / Q-1 default
+    (``claude-haiku-4-5`` for Anthropic, ``gpt-4o-mini`` for OpenAI). The HF rung has no
     specified default model (SPEC §16 Q-29), so it is used only when HF is
     the configured provider and ``HFAO_JUDGE_MODEL`` was set; no model id
     is invented.
@@ -169,9 +169,15 @@ def _model_overridden(config: HFAOConfig) -> bool:
 
 
 def _model_for(provider: str, config: HFAOConfig) -> str:
-    if provider == "anthropic":
-        return config.judge_model
-    if provider == config.judge_provider and _model_overridden(config):
+    """Model id for one rung of the chain.
+
+    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so it
+    is only ever handed to that provider; a fallback rung gets its own §8.1
+    / Q-1 default (Anthropic never receives e.g. ``gpt-4o``).
+    """
+    if provider == config.judge_provider and (
+        provider == "anthropic" or _model_overridden(config)
+    ):
         return config.judge_model
     return _PROVIDER_DEFAULT_MODEL.get(provider, config.judge_model)
 
