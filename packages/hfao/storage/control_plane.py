@@ -286,6 +286,13 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:24]}"
 
 
+def _like_escape(value: str) -> str:
+    """Escape ``value`` for a ``LIKE ... ESCAPE '\\'`` literal match."""
+    return (
+        value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+
+
 class ControlPlane:
     """SQLite-backed control plane.
 
@@ -1436,21 +1443,30 @@ class ControlPlane:
         *,
         workspace_id: str,
         action: str,
-        target_contains: str,
+        target_contains: str = "",
+        target_prefix: str = "",
     ) -> str | None:
         """Return the actor of the most recent matching audit-log entry.
 
         Backs the auto-resolved ``subscriber_id="auto:prompt_owner:<name>"``
         path the routing engine uses: the latest ``create_prompt_version``
         actor on a prompt is the default owner subscriber.
+
+        ``target_prefix`` anchors the match at the start of ``target`` (so
+        project ``demo`` never matches ``my-demo/...``); ``target_contains``
+        matches anywhere after it. Both are literal: LIKE wildcards
+        (``%``, ``_``) and the escape character in them are escaped.
         """
+        pattern = _like_escape(target_prefix) + "%"
+        if target_contains:
+            pattern += _like_escape(target_contains) + "%"
         with self._lock:
             row = self._con.execute(
                 "SELECT actor FROM audit_log "
                 "WHERE workspace_id = ? AND action = ? "
-                "AND target LIKE ? "
+                "AND target LIKE ? ESCAPE '\\' "
                 "ORDER BY at DESC LIMIT 1",
-                (workspace_id, action, f"%{target_contains}%"),
+                (workspace_id, action, pattern),
             ).fetchone()
         return row["actor"] if row else None
 

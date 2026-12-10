@@ -178,3 +178,49 @@ def test_router_route_accepts_insight_struct_and_returns_deliveries(
         severity="warning", payload={},
     )
     assert deliveries == direct.deliveries
+
+
+def test_auto_prompt_owner_not_matched_by_suffix_project(
+    control: ControlPlane, ws: str
+) -> None:
+    """Project ``demo`` must not resolve ``my-demo``'s prompt author."""
+    control.create_project_with_id(
+        project_id="my-demo", workspace_id=ws, slug="my-demo", name="my-demo"
+    )
+    control.create_project_with_id(
+        project_id="demo", workspace_id=ws, slug="demo", name="demo"
+    )
+    control.record_audit(
+        workspace_id=ws, actor="mallory@example.com",
+        action="create_prompt_version", target="my-demo/greet@v1",
+    )
+    control.upsert_subscription(
+        project_id="demo", subscriber_kind="user",
+        subscriber_id="auto:prompt_owner:greet",
+        channels=["https://hook.example/demo"],
+    )
+    router = InsightRouter(control=control, webhook=Webhook())
+    assert _route(router, "demo", ws).deliveries == []
+
+
+def test_auto_prompt_owner_treats_like_wildcards_literally(
+    control: ControlPlane, ws: str
+) -> None:
+    """``_`` / ``%`` in a project id or prompt name are not LIKE wildcards."""
+    control.record_audit(
+        workspace_id=ws, actor="mallory@example.com",
+        action="create_prompt_version", target="p1/greetXv1@v1",
+    )
+    control.upsert_subscription(
+        project_id="p1", subscriber_kind="user",
+        subscriber_id="auto:prompt_owner:greet_v1",
+        channels=["https://hook.example/p1"],
+    )
+    router = InsightRouter(control=control, webhook=Webhook())
+    assert _route(router, "p1", ws).deliveries == []
+    assert (
+        control.latest_audit_actor(
+            workspace_id=ws, action="create_prompt_version", target_prefix="p%/"
+        )
+        is None
+    )

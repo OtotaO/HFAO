@@ -155,7 +155,9 @@ def _resolve_auto_subscriber(
 
       * ``auto:prompt_owner:<prompt_name>`` — latest
         ``create_prompt_version`` actor on the named prompt **in the
-        routed project** (audit targets are ``<project_id>/<name>@v<n>``).
+        routed project** (audit targets are ``<project_id>/<name>@v<n>``;
+        the match is anchored at the start of the target and literal, so
+        project ``demo`` never resolves ``my-demo``'s author).
 
     Returns ``None`` when the auto-id can't be resolved (no audit history,
     unknown scheme, missing workspace) — the router skips that subscription
@@ -171,7 +173,7 @@ def _resolve_auto_subscriber(
         actor = control.latest_audit_actor(
             workspace_id=workspace_id,
             action="create_prompt_version",
-            target_contains=f"{project_id}/{arg}@",
+            target_prefix=f"{project_id}/{arg}@",
         )
         if actor:
             return f"user:{actor}"
