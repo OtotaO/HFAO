@@ -332,3 +332,54 @@ def test_eval_context_is_a_struct() -> None:
     assert isinstance(ctx, msgspec.Struct)
     assert ctx.expected_output is None
     assert ctx.metadata == {}
+
+
+# --------------------------------------------------------------------------- #
+# http_runtime: malformed 200 replies follow the documented "returns None"
+# contract instead of raising
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        (b'["x"]', None),
+        (b"not json", None),
+        (b'"just a string"', None),
+        (b'{"output": "ok"}', "ok"),
+    ],
+)
+def test_http_runtime_malformed_reply_returns_none(
+    content: bytes, expected: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from hfao.compute.eval import runner as runner_mod
+
+    def fake_post(url: str, **_k: Any) -> httpx.Response:
+        return httpx.Response(200, content=content)
+
+    monkeypatch.setattr(runner_mod.httpx, "post", fake_post)
+    rt = runner_mod.http_runtime("http://runtime.local/run")
+    assert rt(EvalContext(input="q", output=None)) == expected
+
+
+# --------------------------------------------------------------------------- #
+# Wilcoxon signed-rank: exact null distribution for small n (§16.2 verdicts)
+# --------------------------------------------------------------------------- #
+
+
+def test_wilcoxon_small_n_uses_exact_distribution() -> None:
+    from hfao.compute.eval.experiments import (
+        _wilcoxon_signed_rank,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    # Hollander & Wolfe depression data: exact two-sided p = 10/256.
+    x = [1.83, 0.50, 1.62, 2.48, 1.68, 1.88, 1.55, 3.06, 1.30]
+    y = [0.878, 0.647, 0.598, 2.05, 1.06, 1.29, 1.06, 3.14, 1.29]
+    assert _wilcoxon_signed_rank(x, y) == pytest.approx(10 / 256)
+    # n = 2, both positive: exact p = 2 * (1/4); the normal approx gave 0.18.
+    assert _wilcoxon_signed_rank([1.0, 1.0], [0.0, 0.0]) == pytest.approx(0.5)
+    # Ties: 10 equal |d| all positive -> 2 / 2**10 under the permutation null.
+    assert _wilcoxon_signed_rank([1.0] * 10, [0.0] * 10) == pytest.approx(2 / 1024)
+    # Symmetric in argument order.
+    assert _wilcoxon_signed_rank(y, x) == pytest.approx(10 / 256)

@@ -491,9 +491,37 @@ def _paired_test(a: list[float], b: list[float], test: PairedTest) -> float | No
     return None
 
 
+# Up to this many non-zero differences the exact null distribution is used;
+# beyond it the normal approximation is accurate.
+_WILCOXON_EXACT_MAX_N = 50
+
+
+def _wilcoxon_exact_p(doubled_ranks: list[int], w_plus_doubled: int) -> float:
+    """Exact two-sided p for W+ under H0 (each sign ± with probability 1/2).
+
+    Ranks are passed doubled so tied (average, half-integer) ranks stay
+    integral; with ties this is the exact conditional permutation
+    distribution given the observed ranks.
+    """
+    total = sum(doubled_ranks)
+    counts = [0] * (total + 1)
+    counts[0] = 1
+    for r in doubled_ranks:
+        for s in range(total, r - 1, -1):
+            counts[s] += counts[s - r]
+    n_outcomes = 2 ** len(doubled_ranks)
+    lower = sum(counts[: w_plus_doubled + 1])
+    upper = sum(counts[w_plus_doubled:])
+    return min(1.0, 2 * min(lower, upper) / n_outcomes)
+
+
 def _wilcoxon_signed_rank(a: list[float], b: list[float]) -> float | None:
-    """Two-sided p-value via the normal approximation. Drops zero-difference
-    pairs (the standard Wilcoxon convention)."""
+    """Two-sided Wilcoxon signed-rank p-value. Drops zero-difference pairs
+    (the standard Wilcoxon convention).
+
+    Small samples (≤ 50 non-zero differences, the usual LLM-eval case) use
+    the exact null distribution; larger ones the normal approximation.
+    """
     diffs = [x - y for x, y in zip(a, b, strict=True) if x != y]
     n = len(diffs)
     if n < 2:
@@ -511,6 +539,8 @@ def _wilcoxon_signed_rank(a: list[float], b: list[float]) -> float | None:
             ranks[k] = avg
         i = j + 1
     w_plus = sum(r for r, (_, d) in zip(ranks, abs_diffs, strict=True) if d > 0)
+    if n <= _WILCOXON_EXACT_MAX_N:
+        return _wilcoxon_exact_p([round(2 * r) for r in ranks], round(2 * w_plus))
     mean = n * (n + 1) / 4
     var = n * (n + 1) * (2 * n + 1) / 24
     if var <= 0:

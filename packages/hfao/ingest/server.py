@@ -38,10 +38,9 @@ from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import IngestBuffer, make_buffer
 from hfao.ingest.normalize import normalize, normalize_scores
-from hfao.ingest.otlp_http import parse_logs, parse_traces
+from hfao.ingest.otlp_http import parse_log_spans, parse_traces
 from hfao.ingest.redact import Redactor
 from hfao.schema.events import Observation
-from hfao.schema.otlp import Span, SpanEvent
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
 
@@ -324,35 +323,52 @@ async def _handle_logs(
         return body
     content_type = request.headers.get("content-type", "")
     try:
-        pairs = parse_logs(body, content_type)
+        records = parse_log_spans(body, content_type)
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"error": f"malformed OTLP body: {e}"}, status_code=400)
 
-    # Re-wrap the log events as synthetic spans carrying only the event so
-    # the normalizer's score extraction can reuse its existing logic.
+    # Each gen_ai.* record arrives as a synthetic span carrying the record's
+    # own trace/span ids and resource attributes, so project resolution
+    # matches /v1/traces (resource → record → server default).
     scores: list[Score] = []
-    for span_id, ev in pairs:
-        synthetic = _synthetic_span_for_event(span_id, ev, config.project)
-        scores.extend(
-            redactor.redact_score(s)
-            for s in normalize_scores(synthetic, default_project_id=config.project)
+    rejected = 0
+    unmerged = 0
+    for synthetic in records:
+        if synthetic.name != "gen_ai.evaluation.result":
+            # §5.1 message events (gen_ai.user.message, ...) are not merged
+            # into their parent observation yet (SPEC §16 Q-23 pending).
+            unmerged += 1
+            continue
+        if not synthetic.trace_id.strip("0") or not synthetic.span_id.strip("0"):
+            # A score with no trace id is unreachable through
+            # get_scores(project_id, trace_id); do not store it.
+            rejected += 1
+            continue
+        try:
+            scores.extend(
+                redactor.redact_score(s)
+                for s in normalize_scores(synthetic, default_project_id=config.project)
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("dropping log record that failed ingest processing")
+            rejected += 1
+    if unmerged:
+        log.warning(
+            "/v1/logs: %d gen_ai message record(s) acknowledged but not merged "
+            "into their parent observation (SPEC §16 Q-23)",
+            unmerged,
         )
     if buffer.near_full():
         return _too_busy()
     buffer.put([], scores)
-    return _otlp_response(logs_service_pb2.ExportLogsServiceResponse(), content_type)
-
-
-def _synthetic_span_for_event(span_id: str, ev: SpanEvent, project_id: str) -> Span:
-    return Span(
-        trace_id=str(ev.attributes.get("trace_id", "") or ""),
-        span_id=span_id,
-        name=ev.name,
-        start_time=ev.timestamp,
-        end_time=ev.timestamp,
-        attributes={"hfao.project_id": project_id},
-        events=[ev],
-    )
+    resp = logs_service_pb2.ExportLogsServiceResponse()
+    if rejected:
+        resp.partial_success.rejected_log_records = rejected
+        resp.partial_success.error_message = (
+            f"{rejected} log record(s) rejected: gen_ai.evaluation.result "
+            "needs a trace_id and span_id (or failed processing; see server log)"
+        )
+    return _otlp_response(resp, content_type)
 
 
 def _build_backend(config: HFAOConfig) -> StorageBackend:

@@ -270,14 +270,18 @@ def _tool_dependency(obs: list[Observation], ctx: _Ctx) -> list[CausalEdge]:
             fallback = ctx.input_of(target)
             if len(fallback.raw) >= MIN_LEN:
                 candidates.append((target.name, fallback))
+        linked: set[str] = set()  # sources already linked to this target
         for label, args in candidates:
             for prior in _lookback(obs, i):
                 if prior.observation_id == target.observation_id:
+                    continue
+                if prior.observation_id in linked:
                     continue
                 prior_output = ctx.output_of(prior)
                 if len(prior_output.raw) < MIN_LEN:
                     continue
                 if _shares_body(prior_output, args):
+                    linked.add(prior.observation_id)
                     out.append(
                         ctx.edge(
                             source=prior.observation_id,

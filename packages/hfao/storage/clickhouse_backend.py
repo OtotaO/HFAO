@@ -11,12 +11,13 @@ semantics documented in §4.2.
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import msgspec
 
@@ -160,7 +161,7 @@ class ClickHouseBackend:
 
     def init_schema(self) -> None:
         with self._lock:
-            self._client.command(f"CREATE DATABASE IF NOT EXISTS {self._database}")
+            self._client.command(f"CREATE DATABASE IF NOT EXISTS `{self._database}`")
             for stmt in _split_ddl(_DDL_PATH.read_text()):
                 self._client.command(stmt)
 
@@ -416,6 +417,13 @@ class ClickHouseBackend:
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
 
 
+# clickhouse-connect speaks HTTP(S) only. A ``clickhouse://`` DSN naming
+# the native-protocol port (the Appendix A example uses :9000) is mapped
+# to the server's matching HTTP port; http(s):// ports are used as given.
+_NATIVE_TO_HTTP_PORT = {9000: 8123, 9440: 8443}
+_DATABASE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def parse_dsn(dsn: str) -> dict[str, Any]:
     parsed = urlparse(dsn)
     scheme = parsed.scheme.lower()
@@ -423,14 +431,35 @@ def parse_dsn(dsn: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported ClickHouse DSN scheme: {scheme}")
     secure = scheme in {"clickhouses", "https"}
     default_port = 8443 if secure else 8123
+    port = parsed.port or default_port
+    if scheme in {"clickhouse", "clickhouses"}:
+        port = _NATIVE_TO_HTTP_PORT.get(port, port)
+    database = (parsed.path or "/default").lstrip("/") or "default"
+    if not _DATABASE_RE.match(database):
+        raise ValueError(
+            f"Invalid ClickHouse database name in DSN: {database!r} "
+            "(expected a single identifier of letters, digits, '_' or '-')"
+        )
     return {
         "host": parsed.hostname or "localhost",
-        "port": parsed.port or default_port,
-        "username": parsed.username or "default",
-        "password": parsed.password or "",
-        "database": (parsed.path or "/default").lstrip("/") or "default",
+        "port": port,
+        "username": unquote(parsed.username) if parsed.username else "default",
+        "password": unquote(parsed.password) if parsed.password else "",
+        "database": database,
         "secure": secure,
     }
+
+
+def _row_version(ts: datetime) -> int:
+    """Monotonic ReplacingMergeTree version for rows without one (§4.3).
+
+    Scores and causal edges carry no ``event_version`` field (§4.1), so
+    their wall-clock time in microseconds is used: a re-sent or recomputed
+    row with a later timestamp wins by version, not by merge order.
+    """
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return max(int(ts.timestamp() * 1_000_000), 0)
 
 
 def _split_ddl(text: str) -> list[str]:
@@ -559,7 +588,7 @@ def _score_row(s: Score) -> list[Any]:
         s.timestamp,
         s.annotator_id or "",
         s.eval_run_id or "",
-        1,  # event_version
+        _row_version(s.timestamp),  # event_version
     ]
 
 
@@ -576,7 +605,7 @@ def _edge_row(e: CausalEdge) -> list[Any]:
         e.replay_supported,
         e.judge_model or "",
         e.computed_at,
-        1,  # event_version
+        _row_version(e.computed_at),  # event_version
     ]
 
 

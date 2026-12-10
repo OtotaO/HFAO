@@ -8,9 +8,11 @@ Env-driven by ``HFAO_OIDC_ISSUER_URL`` / ``HFAO_OIDC_CLIENT_ID`` /
     3. token exchange — POST ``code`` to the token endpoint;
     4. ID-token verification — RS256 against the JWKS endpoint.
 
-The verified claims are then mapped to an :class:`OIDCIdentity` that callers
-(cockpit settings tab, MCP HTTP front) translate into an
-:class:`hfao.mcp_server.auth.Identity` by resolving the email's workspace.
+The verified claims are then mapped to an :class:`OIDCIdentity`. No surface
+consumes it yet: the cockpit and the MCP server do not call this module, and
+``HFAO_OIDC_*`` is parsed into :class:`hfao.config.HFAOConfig` but unused.
+Mapping an OIDC identity to a workspace and role needs the membership and
+session model of SPEC §16 Q-35 (pending).
 
 This module is **transport-agnostic**: it never starts an HTTP server or
 mutates state on disk. It calls out only via ``httpx`` (sync), so tests can

@@ -12,15 +12,18 @@ Triggers per §8.1:
   * any observation with ``status == "error"``;
   * a manual ``attribute_failure(...)`` call.
 
-The pipeline is **safe to re-run** on the same trace: the backend's
-``write_causal_edges`` uses the ``(project_id, trace_id, source, target,
-method)`` primary key with ``ReplacingMergeTree``-style dedup, so re-runs
-update edges rather than duplicate them.
+Re-runs **upsert** by the ``(project_id, trace_id, source, target,
+method)`` key (``INSERT OR REPLACE`` / ``ReplacingMergeTree``): an edge
+whose key is regenerated is updated, not duplicated. Edges from an earlier
+run whose key is *not* regenerated (e.g. a different judge verdict) are
+**not** removed; readers can only tell runs apart by ``computed_at``.
+Replace-vs-accumulate semantics are SPEC §16 Q-31 (pending).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
     from hfao.config import HFAOConfig
     from hfao.schema.causal import CausalEdge
     from hfao.schema.events import Observation
+    from hfao.schema.scores import Score
     from hfao.storage import StorageBackend
 
 
@@ -57,14 +61,20 @@ class AttributionResult:
     stage2_errors: tuple[str, ...] = ()
 
 
-def should_attribute(observations: list[Observation]) -> bool:
+def should_attribute(
+    observations: list[Observation], scores: Iterable[Score] = ()
+) -> bool:
     """Return True iff the trace looks like a failure worth attributing.
 
     Failure signals per §8.1:
-      * any observation has ``status == "error"``, or
-      * a success score < 0.5 exists (callers can pre-filter).
+      * any score has ``name == "success"`` and ``value < 0.5``, or
+      * any observation has ``status == "error"``.
     """
-    return any(o.status == "error" for o in observations)
+    if any(o.status == "error" for o in observations):
+        return True
+    return any(
+        s.name == "success" and s.value is not None and s.value < 0.5 for s in scores
+    )
 
 
 def attribute_failure(
@@ -108,7 +118,9 @@ def attribute_failure(
             judge_edge_count=0,
             skipped_judge=True,
         )
-    if not force and not should_attribute(observations):
+    if not force and not should_attribute(
+        observations, backend.get_scores(project_id, trace_id)
+    ):
         return AttributionResult(
             trace_id=trace_id,
             edges=[],

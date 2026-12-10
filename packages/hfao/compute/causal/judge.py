@@ -24,8 +24,10 @@ non-judge code paths.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -117,14 +119,32 @@ class DeterministicJudge:
         ]
 
 
+# §8.1 / Q-1 default model per provider rung. HFAO_JUDGE_MODEL's
+# Appendix A default names the Anthropic model; it is only passed to another
+# provider when the user overrode it.
+_DEFAULT_JUDGE_MODEL = "claude-haiku-4-5"
+_PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-4o-mini"}
+
+
 def select_judge(config: HFAOConfig) -> Judge:
     """Resolve the configured judge per §16 Q-1 fallback chain.
 
     Order: configured provider → Anthropic → OpenAI → HF Inference Provider.
-    Each constructor lazy-imports its SDK so we don't pay for it when unused.
-    A ``DeterministicJudge`` is returned only when no provider can be
-    constructed at all (e.g. all SDKs missing); the caller can detect this and
-    surface a notice rather than silently shipping a stub in production.
+    A rung is taken only when it is usable now: its SDK is importable and
+    its credential is present (``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` /
+    a Hugging Face token). SDK clients are still built lazily on first use.
+
+    Each rung gets its own model: ``HFAO_JUDGE_MODEL`` for the configured
+    provider only, otherwise the rung's §8.1 / Q-1 default
+    (``claude-haiku-4-5`` for Anthropic, ``gpt-4o-mini`` for OpenAI). The HF rung has no
+    specified default model (SPEC §16 Q-29), so it is used only when HF is
+    the configured provider and ``HFAO_JUDGE_MODEL`` was set; no model id
+    is invented.
+
+    When no rung is usable, the configured provider's judge is returned
+    unchanged; it fails on first use, so Stage 3 is skipped
+    (``skipped_judge=True``) rather than shipping stub ``LLM_JUDGE`` edges.
+    What should happen in that case is SPEC §16 Q-29 (pending).
     """
     chain: list[str] = [
         config.judge_provider,
@@ -141,17 +161,63 @@ def select_judge(config: HFAOConfig) -> Judge:
             return _build_provider(provider, config)
         except (ImportError, RuntimeError):
             continue
-    return DeterministicJudge()
+    return _construct(config.judge_provider, _model_for(config.judge_provider, config))
+
+
+def _model_overridden(config: HFAOConfig) -> bool:
+    return config.judge_model != _DEFAULT_JUDGE_MODEL
+
+
+def _model_for(provider: str, config: HFAOConfig) -> str:
+    """Model id for one rung of the chain.
+
+    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so it
+    is only ever handed to that provider; a fallback rung gets its own §8.1
+    / Q-1 default (Anthropic never receives e.g. ``gpt-4o``).
+    """
+    if provider == config.judge_provider and (
+        provider == "anthropic" or _model_overridden(config)
+    ):
+        return config.judge_model
+    return _PROVIDER_DEFAULT_MODEL.get(provider, config.judge_model)
+
+
+def _require_sdk(module: str) -> None:
+    if importlib.util.find_spec(module) is None:
+        raise ImportError(f"judge SDK {module!r} is not installed")
+
+
+def _require_env(var: str) -> None:
+    if not os.environ.get(var):
+        raise RuntimeError(f"{var} is not set")
+
+
+def _construct(provider: str, model: str) -> Judge:
+    if provider == "anthropic":
+        return AnthropicJudge(model=model)
+    if provider == "openai":
+        return OpenAIJudge(model=model)
+    if provider == "hf":
+        return HFJudge(model=model)
+    raise RuntimeError(f"unknown judge provider: {provider!r}")
 
 
 def _build_provider(provider: str, config: HFAOConfig) -> Judge:
+    """Construct ``provider``'s judge, or raise if it is not usable now."""
     if provider == "anthropic":
-        return AnthropicJudge(model=config.judge_model)
-    if provider == "openai":
-        return OpenAIJudge(model=config.judge_model)
-    if provider == "hf":
-        return HFJudge(model=config.judge_model)
-    raise RuntimeError(f"unknown judge provider: {provider!r}")
+        _require_sdk("anthropic")
+        _require_env("ANTHROPIC_API_KEY")
+    elif provider == "openai":
+        _require_sdk("openai")
+        _require_env("OPENAI_API_KEY")
+    elif provider == "hf":
+        if provider != config.judge_provider or not _model_overridden(config):
+            raise RuntimeError("no HF Inference Provider judge model configured")
+        from huggingface_hub import get_token
+
+        if get_token() is None:
+            raise RuntimeError("no Hugging Face token available")
+    return _construct(provider, _model_for(provider, config))
 
 
 @dataclass
@@ -285,7 +351,21 @@ def stage3_judge(
     candidates = _select_candidates(observations, hint_edges, k=k)
     if not candidates:
         return []
-    hypotheses = judge.attribute(observations, candidates)
+    # A judge may repeat an observation id; keep its highest-confidence
+    # hypothesis so the persisted edge (keyed without confidence) is the
+    # strongest one, then apply the k cap.
+    best: dict[str, JudgeHypothesis] = {}
+    for hyp in judge.attribute(observations, candidates):
+        try:
+            conf = float(hyp.confidence)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(conf):
+            continue
+        prev = best.get(hyp.observation_id)
+        if prev is None or conf > float(prev.confidence):
+            best[hyp.observation_id] = hyp
+    hypotheses = sorted(best.values(), key=lambda h: float(h.confidence), reverse=True)
     by_id = {o.observation_id: o for o in observations}
     project_id = observations[0].project_id
     trace_id = observations[0].trace_id

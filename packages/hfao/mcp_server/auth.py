@@ -1,17 +1,21 @@
 """MCP server authentication and workspace resolution.
 
-SPEC §9.3. Three auth modes:
-
-1. **API key** (default for self-host): ``Authorization: Bearer hfao_pat_...``.
-2. **HTTP Basic** ``(workspace_slug, api_key)``.
-3. **OIDC** (enterprise) — handled by the generic OIDC layer in ``hfao.auth``;
-   the resolved identity arrives here the same way an API key does.
+SPEC §9.3 names three auth modes: (1) API key, (2) HF OAuth, (3) OIDC.
+**Only API key is implemented.** The key may be presented as
+``Authorization: Bearer hfao_pat_...`` or, equivalently, as HTTP Basic
+``base64(workspace_slug:api_key)``; Basic is an alternate presentation of
+the same API key, not a separate mode. HF OAuth and OIDC are not wired to
+this server: any other bearer (an HF token, an OIDC ID token) resolves to no
+identity and the call fails closed. Wiring them needs the membership and
+session model of SPEC §16 Q-35 (pending); ``hfao.auth.hf_oauth`` and
+``hfao.auth.oidc`` are standalone helpers with no consumer yet.
 
 Every tool resolves the caller's workspace from the bound identity and refuses
 to read or write any project that does not belong to that workspace
-(workspace isolation, §9.3). Identity is carried in a :class:`contextvars.ContextVar`
-so the same code path serves both the ASGI middleware (one identity per HTTP
-request) and in-memory test calls (identity bound for the duration of a block).
+(workspace isolation, §9.3). Identity is carried in a :class:`contextvars.ContextVar`.
+Over HTTP it is resolved per tool call from the request's ``Authorization``
+header (via ``fastmcp``'s ``get_http_headers``); in-memory and test calls bind
+it for the duration of a block with :func:`bind_identity`.
 """
 
 from __future__ import annotations
@@ -50,7 +54,7 @@ def current_identity() -> Identity | None:
 
 @contextlib.contextmanager
 def bind_identity(identity: Identity | None) -> Iterator[None]:
-    """Bind ``identity`` for the duration of the block (ASGI request or test)."""
+    """Bind ``identity`` for the duration of the block (in-memory call or test)."""
     token: Token[Identity | None] = _CURRENT.set(identity)
     try:
         yield
