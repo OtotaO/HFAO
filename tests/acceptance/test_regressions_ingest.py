@@ -1,0 +1,145 @@
+"""Regression tests for ingest-plane defects (SPEC §5.1, §6.5, §7).
+
+These are additions beyond the §14 minimum; each one pins a bug that was
+reproduced against the shipped code and fails without its fix.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
+from opentelemetry.proto.trace.v1 import trace_pb2
+
+_TRACE_HEX = "5b8efff798038103d269b633813fc60c"
+_SPAN_HEX = "eee19b7ec3c1b174"
+_PARENT_HEX = "eee19b7ec3c1b173"
+
+
+def _trace_request(
+    *, project: str = "regress", span_hex: str = _SPAN_HEX
+) -> trace_service_pb2.ExportTraceServiceRequest:
+    req = trace_service_pb2.ExportTraceServiceRequest()
+    rs = req.resource_spans.add()
+    kv = rs.resource.attributes.add()
+    kv.key = "hfao.project_id"
+    kv.value.string_value = project
+    sp = rs.scope_spans.add().spans.add()
+    sp.trace_id = bytes.fromhex(_TRACE_HEX)
+    sp.span_id = bytes.fromhex(span_hex)
+    sp.parent_span_id = bytes.fromhex(_PARENT_HEX)
+    sp.name = "chat"
+    sp.start_time_unix_nano = 1700000000_000_000_000
+    sp.end_time_unix_nano = 1700000000_100_000_000
+    sp.status.code = trace_pb2.Status.STATUS_CODE_OK
+    a = sp.attributes.add()
+    a.key = "gen_ai.operation.name"
+    a.value.string_value = "chat"
+    return req
+
+
+# ---------------------------------------------------------------------------
+# §7.1 — production entrypoint actually serves and persists
+# ---------------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _children(pid: int) -> set[int]:
+    out: set[int] = set()
+    task_dir = Path(f"/proc/{pid}/task")
+    if not task_dir.exists():
+        return out
+    for t in task_dir.iterdir():
+        try:
+            out.update(int(x) for x in (t / "children").read_text().split())
+        except OSError:
+            continue
+    return out
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    # A zombie still answers kill(0); treat it as gone.
+    return not (stat.exists() and stat.read_text().split(")")[-1].split()[0] == "Z")
+
+
+@pytest.mark.skipif(not Path("/proc").exists(), reason="needs /proc to track workers")
+def test_serve_entrypoint_serves_and_persists(tmp_path: Path) -> None:
+    port = _free_port()
+    db = tmp_path / "hfao.duckdb"
+    env = {
+        **os.environ,
+        "HFAO_BACKEND": "duckdb",
+        "HFAO_DUCKDB_PATH": str(db),
+        "HFAO_BODIES_PATH": str(tmp_path / "bodies"),
+        "HFAO_INGEST_HOST": "127.0.0.1",
+        "HFAO_INGEST_PORT": str(port),
+    }
+    env.pop("HFAO_REDIS_URL", None)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "hfao.ingest.server"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    base = f"http://127.0.0.1:{port}"
+    workers: set[int] = set()
+    try:
+        deadline = time.monotonic() + 30
+        healthy = False
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=1) as r:
+                    healthy = r.status == 200
+                    break
+            except (urllib.error.URLError, ConnectionError, OSError):
+                time.sleep(0.2)
+        assert healthy, "ingest server never became healthy"
+
+        req = urllib.request.Request(
+            f"{base}/v1/traces",
+            data=_trace_request().SerializeToString(),
+            headers={"content-type": "application/x-protobuf"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200
+        workers = _children(proc.pid)
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            pytest.fail("ingest server did not exit on SIGINT")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and any(_alive(w) for w in workers):
+        time.sleep(0.1)
+    assert not any(_alive(w) for w in workers), "granian worker outlived parent"
+
+    backend = DuckDBBackend(str(db))
+    try:
+        rows = backend.get_trace("regress", _TRACE_HEX)
+    finally:
+        backend.close()
+    assert [o.observation_id for o in rows] == [_SPAN_HEX]

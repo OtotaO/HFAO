@@ -15,9 +15,12 @@ configured ``HFAO_REDIS_URL``.
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import logging
 import threading
 import time
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from starlette.applications import Starlette
@@ -90,6 +93,7 @@ def create_app(
     config: HFAOConfig,
     redactor: Redactor | None = None,
     body_offloader: BodyOffloader | None = None,
+    on_shutdown: Callable[[], None] | None = None,
 ) -> Starlette:
     redactor = redactor or Redactor()
     body_offloader = body_offloader or BodyOffloader(
@@ -118,8 +122,15 @@ def create_app(
             redactor=redactor,
         )
 
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        yield
+        if on_shutdown is not None:
+            on_shutdown()
+
     return Starlette(
         debug=False,
+        lifespan=lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
             Route("/v1/traces", v1_traces, methods=["POST"]),
@@ -210,56 +221,68 @@ def _synthetic_span_for_event(span_id: str, ev: SpanEvent, project_id: str) -> S
     )
 
 
-def serve(config: HFAOConfig) -> None:  # pragma: no cover - boots granian
-    """Boot Granian with the ingest app. Production entry point."""
-    from hfao.storage.clickhouse_backend import ClickHouseBackend
-    from hfao.storage.duckdb_backend import DuckDBBackend
+def _build_backend(config: HFAOConfig) -> StorageBackend:
+    from hfao.storage.clickhouse_backend import ClickHouseBackend  # noqa: PLC0415
+    from hfao.storage.duckdb_backend import DuckDBBackend  # noqa: PLC0415
 
-    backend: StorageBackend
     if config.backend == "duckdb":
         d = DuckDBBackend(config.duckdb_path)
         d.init_schema()
-        backend = d
-    elif config.backend == "clickhouse":
+        return d
+    if config.backend == "clickhouse":
         if not config.clickhouse_dsn:
             raise ValueError("HFAO_CLICKHOUSE_DSN must be set for clickhouse backend")
         c = ClickHouseBackend(config.clickhouse_dsn)
         c.init_schema()
-        backend = c
-    else:
-        raise ValueError(f"Unknown backend: {config.backend}")
+        return c
+    raise ValueError(f"Unknown backend: {config.backend}")
 
+
+def serve(config: HFAOConfig) -> None:
+    """Boot Granian with the ingest app. Production entry point (§7.1).
+
+    The parent process only supervises: Granian workers are separate
+    processes, so each one builds its own backend, buffer and
+    ``IngestWriter`` in :func:`granian_app` (a factory). The parent must not
+    open the DuckDB file itself, because the worker needs its write lock.
+    """
+    _SERVE_CONFIG[0] = config
+    _run_granian(config)
+
+
+# Config handed from ``serve()`` to the worker factory. Inherited when
+# Granian forks its workers; a spawned worker re-reads the environment.
+_SERVE_CONFIG: list[HFAOConfig | None] = [None]
+
+
+def granian_app() -> Starlette:
+    """Granian worker factory: build the full ingest stack in this process."""
+    config = _SERVE_CONFIG[0] or HFAOConfig.from_env()
+    backend = _build_backend(config)
     buffer = make_buffer(config.redis_url)
     writer = IngestWriter(backend=backend, buffer=buffer)
     writer.start()
-
-    app = create_app(backend=backend, buffer=buffer, config=config)
-    _run_granian(app, config)
-    writer.stop()
-
-
-_SERVE_APP: list[Starlette | None] = [None]
-
-
-def granian_app() -> Starlette:  # pragma: no cover - invoked by granian
-    app = _SERVE_APP[0]
-    if app is None:
-        raise RuntimeError("ingest app not initialized; call serve() first")
-    return app
+    # Drain and stop the writer when the worker shuts down: the ASGI
+    # lifespan shutdown is the normal path, atexit the fallback.
+    atexit.register(writer.stop)
+    return create_app(
+        backend=backend,
+        buffer=buffer,
+        config=config,
+        on_shutdown=writer.stop,
+    )
 
 
-def _run_granian(app: Starlette, config: HFAOConfig) -> None:  # pragma: no cover
+def _run_granian(config: HFAOConfig) -> None:
     import granian  # noqa: PLC0415
 
-    # granian's Server API: pass a reference string; we stash the app in a
-    # module attribute that Granian imports.
-    _SERVE_APP[0] = app
     granian_cls: Any = granian.Granian
     granian_server = granian_cls(
         "hfao.ingest.server:granian_app",
         address=config.ingest_host,
         port=config.ingest_port,
         interface="asgi",
+        factory=True,
     )
     granian_server.serve()
 
@@ -278,9 +301,12 @@ def _main() -> None:  # pragma: no cover — container entrypoint
     delegates to :func:`serve`. Used by ``docker/ingest.Dockerfile`` and
     the Helm chart's ingest Deployment.
     """
-    from hfao.config import HFAOConfig
+    # Call through the canonical module, not ``__main__``: Granian imports
+    # ``hfao.ingest.server`` afresh to find the factory, and the config
+    # stash must live on that module object.
+    from hfao.ingest import server as _server  # noqa: PLC0415
 
-    serve(HFAOConfig.from_env())
+    _server.serve(HFAOConfig.from_env())
 
 
 if __name__ == "__main__":  # pragma: no cover
