@@ -360,6 +360,12 @@ def test_cost_monitor_still_sees_real_zero_on_empty_window(
         ("total costs", "total_cost_usd"),
         ("error rate over the last hour", "error_rate"),
         ("token usage", "total_tokens"),
+        # snake_case KPI names: "_" separates words.
+        ("error_rate above 5%", "error_rate"),
+        ("total_cost_usd over 10", "total_cost_usd"),
+        ("p95_latency high", "latency_p95_ms"),
+        ("token_usage spike", "total_tokens"),
+        ("decelerate_errors", "default_count"),
     ],
 )
 def test_keyword_template_prefers_specific_match(description: str, expected: str) -> None:

@@ -113,8 +113,17 @@ class KeywordTemplateGenerator:
 
 
 def _has_word(text: str, keyword: str) -> bool:
-    """Whole-word match (plural tolerated): "rate" must not hit "accelerate"."""
-    return re.search(rf"\b{re.escape(keyword)}s?\b", text) is not None
+    """Whole-word match (plural tolerated): "rate" must not hit "accelerate".
+
+    Words are runs of letters/digits, so ``_`` and ``-`` separate them:
+    snake_case KPI names such as ``error_rate`` / ``total_cost_usd`` /
+    ``p95_latency`` match their templates (``\\b`` treats ``_`` as a word
+    character and would not).
+    """
+    return (
+        re.search(rf"(?<![a-z0-9]){re.escape(keyword)}s?(?![a-z0-9])", text)
+        is not None
+    )
 
 
 # Ordered most-specific first: multi-keyword templates are tried before the
