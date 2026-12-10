@@ -3,8 +3,9 @@
 SPEC §7.1–§7.3. The ingest path decouples the HTTP handlers (writers) from
 the storage flush loop (readers) with a bounded buffer:
 
-- ``MemoryBuffer`` — a ``queue.Queue`` of serialized batches, used by the
-  single-binary shape. Bounded size; ``near_full()`` drives the HTTP 429.
+- ``MemoryBuffer`` — a deque of serialized batches, used by the
+  single-binary shape. Bounded by queued items (observations + scores);
+  ``near_full()`` drives the HTTP 429.
 - ``RedisBuffer`` — a Redis Streams backed buffer for the Docker/K8s shape,
   enabling horizontal scaling of ingest workers. Reads use a consumer
   group so multiple writers can drain the same stream without duplication.
@@ -18,10 +19,10 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -33,7 +34,10 @@ from hfao.schema.scores import Score
 
 log = logging.getLogger(__name__)
 
+# §7.2: a drained batch holds at most 10,000 observations or 32 MiB
+# serialized, whichever comes first.
 _BATCH_MAX_SIZE = 10_000
+_BATCH_MAX_BYTES = 32 * 1024 * 1024
 _BACKPRESSURE_PCT = 0.8
 
 
@@ -44,6 +48,36 @@ class _Batch(msgspec.Struct, frozen=True, kw_only=True):
 
 _ENCODER = msgspec.msgpack.Encoder()
 _DECODER = msgspec.msgpack.Decoder(_Batch)
+
+
+def _encode_chunks(
+    observations: list[Observation], scores: list[Score]
+) -> list[tuple[bytes, int]]:
+    """Encode a put() into payloads that each fit one §7.2 batch.
+
+    Returns ``(payload, item_count)`` pairs. Each payload holds at most
+    ``_BATCH_MAX_SIZE`` items (observations + scores) and, unless it is a
+    single item, at most ``_BATCH_MAX_BYTES`` serialized, so no queued
+    payload can exceed a drained batch's caps on its own. Order is kept.
+    """
+    out: list[tuple[bytes, int]] = []
+
+    def emit(obs: list[Observation], scs: list[Score]) -> None:
+        # Called with observations only or scores only.
+        payload = _ENCODER.encode(_Batch(observations=obs, scores=scs))
+        n = len(obs) + len(scs)
+        if len(payload) > _BATCH_MAX_BYTES and n > 1:
+            mo, ms = len(obs) // 2, len(scs) // 2
+            emit(obs[:mo], scs[:ms])
+            emit(obs[mo:], scs[ms:])
+            return
+        out.append((payload, n))
+
+    for i in range(0, len(observations), _BATCH_MAX_SIZE):
+        emit(observations[i : i + _BATCH_MAX_SIZE], [])
+    for i in range(0, len(scores), _BATCH_MAX_SIZE):
+        emit([], scores[i : i + _BATCH_MAX_SIZE])
+    return out
 
 
 @runtime_checkable
@@ -71,8 +105,12 @@ class MemoryBuffer:
     """
 
     def __init__(self, capacity: int = 100_000, *, dlq_dir: Path | None = None) -> None:
+        # ``capacity`` counts queued items (observations + scores); the
+        # 429 gate in ``near_full`` is what bounds memory (§7.3).
         self._capacity = capacity
-        self._queue: queue.Queue[bytes] = queue.Queue(maxsize=max(capacity // 128, 8))
+        self._queue: deque[tuple[bytes, int]] = deque()
+        self._queued_items = 0
+        self._cond = threading.Condition()
         self._dlq_lock = threading.Lock()
         self._dlq_dir = dlq_dir
         self._dlq_obs: list[Observation] = []
@@ -80,33 +118,52 @@ class MemoryBuffer:
         self._dlq_file_rows = 0
 
     def near_full(self) -> bool:
-        qsize = self._queue.qsize()
-        maxsize = self._queue.maxsize or self._capacity
-        return qsize / max(maxsize, 1) >= _BACKPRESSURE_PCT
+        with self._cond:
+            queued = self._queued_items
+        return queued / max(self._capacity, 1) >= _BACKPRESSURE_PCT
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
             return
-        payload = _ENCODER.encode(_Batch(observations=observations, scores=scores))
-        self._queue.put(payload, block=True)
+        chunks = _encode_chunks(observations, scores)
+        with self._cond:
+            for payload, n in chunks:
+                self._queue.append((payload, n))
+                self._queued_items += n
+            self._cond.notify_all()
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
-        try:
-            first = self._queue.get(timeout=timeout)
-        except queue.Empty:
-            return [], []
-        batch = _DECODER.decode(first)
-        obs, scs = list(batch.observations), list(batch.scores)
-        while True:
-            try:
-                nxt = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            b = _DECODER.decode(nxt)
+        """Return the next batch: ≤10,000 items and ≤32 MiB serialized (§7.2).
+
+        The caps are checked before a payload is taken, so a payload that
+        would overflow the batch stays queued for the next drain. The first
+        payload is always taken so drain makes progress.
+        """
+        taken: list[bytes] = []
+        with self._cond:
+            if not self._queue and not self._cond.wait_for(
+                lambda: bool(self._queue), timeout=timeout
+            ):
+                return [], []
+            count = 0
+            size = 0
+            while self._queue:
+                payload, n = self._queue[0]
+                if taken and (
+                    count + n > _BATCH_MAX_SIZE or size + len(payload) > _BATCH_MAX_BYTES
+                ):
+                    break
+                self._queue.popleft()
+                self._queued_items -= n
+                taken.append(payload)
+                count += n
+                size += len(payload)
+        obs: list[Observation] = []
+        scs: list[Score] = []
+        for payload in taken:
+            b = _DECODER.decode(payload)
             obs.extend(b.observations)
             scs.extend(b.scores)
-            if len(obs) >= _BATCH_MAX_SIZE:
-                break
         return obs, scs
 
     def put_dlq(
@@ -195,46 +252,75 @@ class RedisBuffer:
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
             return
-        payload = _ENCODER.encode(_Batch(observations=observations, scores=scores))
         # No MAXLEN trim: trimming would silently evict unconsumed batches.
         # ``max_len`` bounds the stream through the 429 gate in near_full().
-        self._client.xadd(self._stream, {"payload": payload})
+        for payload, _n in _encode_chunks(observations, scores):
+            self._client.xadd(self._stream, {"payload": payload})
+
+    def _read_one(
+        self, start_id: bytes | str, block_ms: int | None
+    ) -> tuple[bytes, Any] | None:
+        resp: Any = self._client.xreadgroup(
+            self._group,
+            self._consumer,
+            {self._stream: start_id},
+            count=1,
+            block=block_ms,
+        )
+        streams: list[Any] = list(resp or [])
+        for stream_entry in streams:
+            entries: list[Any] = list(stream_entry[1])
+            for entry in entries:
+                entry_id: bytes = entry[0]
+                fields: Any = entry[1]
+                return entry_id, fields
+        return None
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
-        """Read up to ~``_BATCH_MAX_SIZE`` observations, then ack + delete.
+        """Read one §7.2 batch (≤10,000 items, ≤32 MiB), then ack + delete.
 
-        Entries are read one batch at a time so only consumed entries are
-        ever delivered to this consumer; consumed entries are XDEL'd so
+        Entries are read one at a time. An entry that would overflow the
+        batch is left un-acked in this consumer's pending list; every drain
+        re-reads its own pending entries (id ``0``) before new ones (id
+        ``>``), so nothing is skipped. Consumed entries are XDEL'd so
         ``XLEN`` (and thus ``near_full``) reflects the unconsumed backlog.
         """
-        block_ms: int | None = max(int(timeout * 1000), 1)
         obs: list[Observation] = []
         scs: list[Score] = []
         ack_ids: list[bytes] = []
-        while len(obs) < _BATCH_MAX_SIZE:
-            resp: Any = self._client.xreadgroup(
-                self._group,
-                self._consumer,
-                {self._stream: ">"},
-                count=1,
-                block=block_ms,
-            )
-            block_ms = None  # only the first read waits
-            if not resp:
-                break
-            got = False
-            for _stream_name, entries in resp:
-                for entry_id, fields in entries:
-                    got = True
-                    ack_ids.append(entry_id)
-                    raw = fields.get(b"payload") or fields.get("payload")
-                    if not raw:
-                        continue
-                    b = _DECODER.decode(raw)
-                    obs.extend(b.observations)
-                    scs.extend(b.scores)
-            if not got:
-                break
+        count = 0
+        size = 0
+        pending_cursor: bytes | str | None = "0"
+        while True:
+            got: tuple[bytes, Any] | None
+            if pending_cursor is not None:
+                got = self._read_one(pending_cursor, None)
+                if got is None:
+                    pending_cursor = None
+                    continue
+                pending_cursor = got[0]
+            else:
+                block_ms = None if ack_ids else max(int(timeout * 1000), 1)
+                got = self._read_one(">", block_ms)
+                if got is None:
+                    break
+            entry_id, fields = got
+            field_map: Any = fields or {}
+            raw: Any = field_map.get(b"payload") or field_map.get("payload")
+            if not raw:
+                ack_ids.append(entry_id)
+                continue
+            b = _DECODER.decode(raw)
+            n = len(b.observations) + len(b.scores)
+            if count and (
+                count + n > _BATCH_MAX_SIZE or size + len(raw) > _BATCH_MAX_BYTES
+            ):
+                break  # stays pending for the next drain
+            ack_ids.append(entry_id)
+            obs.extend(b.observations)
+            scs.extend(b.scores)
+            count += n
+            size += len(raw)
         if ack_ids:
             self._client.xack(self._stream, self._group, *ack_ids)
             self._client.xdel(self._stream, *ack_ids)

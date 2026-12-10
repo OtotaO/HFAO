@@ -243,6 +243,8 @@ def test_log_event_evaluation_becomes_score(client: TestClient) -> None:
     sl = rl.scope_logs.add()
     lr = sl.log_records.add()
     lr.time_unix_nano = 1700000000_000_000_000
+    # A score must be reachable from its trace: the record carries both ids.
+    lr.trace_id = _TRACE_ID
     lr.span_id = _SPAN_ID
     lr.event_name = "gen_ai.evaluation.result"
     lr.body.string_value = "judge output"
@@ -277,6 +279,8 @@ def test_log_event_evaluation_becomes_score(client: TestClient) -> None:
     assert s.source == "LLM_JUDGE"
     assert s.judge_model == "claude-haiku-4-5"
     assert s.comment == "addressed all parts"
+    assert s.trace_id == _TRACE_ID.hex()
+    assert s.observation_id == _SPAN_ID.hex()
 
 
 def test_log_event_normalize_scores_direct() -> None:

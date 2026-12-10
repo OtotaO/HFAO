@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 import os
 import shutil
 import signal
@@ -470,6 +471,7 @@ def test_redaction_covers_score_comment(
     lreq = logs_service_pb2.ExportLogsServiceRequest()
     lr = lreq.resource_logs.add().scope_logs.add().log_records.add()
     lr.time_unix_nano = 1700000000_000_000_000
+    lr.trace_id = bytes.fromhex(_TRACE_HEX)
     lr.span_id = bytes.fromhex(_SPAN_HEX)
     lr.event_name = "gen_ai.evaluation.result"
     _eval_event_attrs(lr.attributes)
@@ -695,6 +697,7 @@ def test_gzip_traces_and_logs_accepted(
     lreq = logs_service_pb2.ExportLogsServiceRequest()
     lr = lreq.resource_logs.add().scope_logs.add().log_records.add()
     lr.time_unix_nano = 1700000000_000_000_000
+    lr.trace_id = bytes.fromhex(_TRACE_HEX)
     lr.span_id = bytes.fromhex(_SPAN_HEX)
     lr.event_name = "gen_ai.evaluation.result"
     a = lr.attributes.add()
@@ -1003,3 +1006,183 @@ def test_normalizer_event_version_monotonic(attrs: dict[str, Any]) -> None:
     [got] = backend.get_trace("p1", _TRACE_HEX)
     assert got.status == "error"
     assert got.event_version == second.event_version
+
+
+# ---------------------------------------------------------------------------
+# §5.1 — /v1/logs scores keep their trace id and resolve the project like
+# /v1/traces (resource → record → server default)
+# ---------------------------------------------------------------------------
+
+
+def _logs_request(
+    *,
+    trace_hex: str | None = _TRACE_HEX,
+    resource_project: str | None = None,
+    record_project: str | None = None,
+    event_name: str = "gen_ai.evaluation.result",
+) -> logs_service_pb2.ExportLogsServiceRequest:
+    lreq = logs_service_pb2.ExportLogsServiceRequest()
+    rl = lreq.resource_logs.add()
+    if resource_project is not None:
+        a = rl.resource.attributes.add()
+        a.key = "hfao.project_id"
+        a.value.string_value = resource_project
+    lr = rl.scope_logs.add().log_records.add()
+    lr.time_unix_nano = 1700000000_000_000_000
+    if trace_hex is not None:
+        lr.trace_id = bytes.fromhex(trace_hex)
+    lr.span_id = bytes.fromhex(_SPAN_HEX)
+    lr.event_name = event_name
+    if record_project is not None:
+        a = lr.attributes.add()
+        a.key = "hfao.project_id"
+        a.value.string_value = record_project
+    a = lr.attributes.add()
+    a.key = "gen_ai.evaluation.score"
+    a.value.double_value = 0.25
+    return lreq
+
+
+def _post_logs(client: TestClient, lreq: logs_service_pb2.ExportLogsServiceRequest) -> Any:
+    return client.post(
+        "/v1/logs",
+        content=lreq.SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+
+
+def test_log_score_keeps_trace_id_and_resource_project(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    r = _post_logs(client, _logs_request(resource_project="proj-from-resource"))
+    assert r.status_code == 200
+    _, scores = _drain_all(buffer)
+    [s] = scores
+    assert s.trace_id == _TRACE_HEX
+    assert s.observation_id == _SPAN_HEX
+    assert s.project_id == "proj-from-resource"
+
+
+def test_log_score_record_project_then_server_default(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    assert _post_logs(client, _logs_request(record_project="proj-rec")).status_code == 200
+    assert _post_logs(client, _logs_request()).status_code == 200
+    _, scores = _drain_all(buffer)
+    assert [s.project_id for s in scores] == ["proj-rec", "acme"]
+
+
+def test_log_score_without_trace_id_rejected(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    r = _post_logs(client, _logs_request(trace_hex=None))
+    assert r.status_code == 200
+    resp = logs_service_pb2.ExportLogsServiceResponse()
+    resp.ParseFromString(r.content)
+    assert resp.partial_success.rejected_log_records == 1
+    _, scores = _drain_all(buffer)
+    assert scores == []
+
+
+def test_log_message_record_not_merged_is_logged(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, buffer = ingest_client
+    with caplog.at_level(logging.WARNING, logger="hfao.ingest.server"):
+        r = _post_logs(client, _logs_request(event_name="gen_ai.user.message"))
+    assert r.status_code == 200
+    assert "not merged" in caplog.text
+    _, scores = _drain_all(buffer)
+    assert scores == []
+
+
+# ---------------------------------------------------------------------------
+# §7.2 / §7.3 — drained batches respect 10,000 items and 32 MiB; the 429
+# gate counts queued items, not queued payloads
+# ---------------------------------------------------------------------------
+
+
+def _obs_many(prefix: str, n: int, *, body: str | None = None) -> list[Observation]:
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    return [
+        Observation(
+            project_id="p1",
+            trace_id="t1",
+            observation_id=f"{prefix}{i}",
+            name="x",
+            type="SPAN",
+            start_time=now,
+            ingested_at=now,
+            input=body,
+        )
+        for i in range(n)
+    ]
+
+
+IngestBufferLike = MemoryBuffer | RedisBuffer
+
+
+def _drain_batches(buf: IngestBufferLike) -> list[list[Observation]]:
+    batches: list[list[Observation]] = []
+    while True:
+        o, _ = buf.drain(timeout=0.05)
+        if not o:
+            return batches
+        batches.append(o)
+
+
+def test_memory_buffer_batch_never_exceeds_count_cap() -> None:
+    buf = MemoryBuffer(capacity=1_000_000)
+    buf.put(_obs_many("a", 25_000), [])
+    buf.put(_obs_many("b", 25_000), [])
+    batches = _drain_batches(buf)
+    assert all(len(b) <= 10_000 for b in batches)
+    got = [o.observation_id for b in batches for o in b]
+    assert got == [f"a{i}" for i in range(25_000)] + [f"b{i}" for i in range(25_000)]
+
+
+def test_memory_buffer_batch_never_exceeds_byte_cap() -> None:
+    buf = MemoryBuffer(capacity=1_000_000)
+    body = "x" * 39_000
+    for j in range(12):
+        buf.put(_obs_many(f"p{j}-", 100, body=body), [])
+    batches = _drain_batches(buf)
+    assert len(batches) > 1
+    for b in batches:
+        size = len(msgspec.msgpack.encode(_Batch(observations=b, scores=[])))
+        assert size <= 32 * 1024 * 1024
+    assert sum(len(b) for b in batches) == 1200
+
+
+def test_memory_buffer_near_full_counts_items() -> None:
+    big = MemoryBuffer(capacity=100_000)
+    for j in range(4):
+        big.put(_obs_many(f"b{j}-", 30_000), [])
+    assert big.near_full() is True
+
+    small = MemoryBuffer(capacity=100_000)
+    for i in range(625):
+        small.put([_obs(i)], [])
+    assert small.near_full() is False
+    _drain_batches(big)
+    assert big.near_full() is False
+
+
+def test_redis_buffer_batch_caps_and_pending_carry(redis_url: str) -> None:
+    buf = RedisBuffer(redis_url, max_len=1_000_000)
+    buf.put(_obs_many("a", 6_000), [])
+    buf.put(_obs_many("b", 6_000), [])
+    buf.put(_obs_many("c", 25_000), [])
+    batches = _drain_batches(buf)
+    assert all(len(b) <= 10_000 for b in batches)
+    got = [o.observation_id for b in batches for o in b]
+    assert got == (
+        [f"a{i}" for i in range(6_000)]
+        + [f"b{i}" for i in range(6_000)]
+        + [f"c{i}" for i in range(25_000)]
+    )
+    assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
