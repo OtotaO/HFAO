@@ -37,15 +37,15 @@ def render(traces: list[dict[str, Any]], *, max_rows: int = 20) -> str:
 def _row(trace: dict[str, Any]) -> str:
     status = "error" if trace.get("has_error") else "ok"
     pill = _PILL_BY_STATUS.get(status, _PILL_BY_STATUS["unset"])
-    trace_id = html.escape(str(trace.get("trace_id", "")))
-    short_tid = trace_id[:16] + ("…" if len(trace_id) > 16 else "")
+    # Truncate the raw value first, then escape: slicing escaped text can
+    # cut an entity such as ``&lt;`` in half.
+    raw_tid = str(trace.get("trace_id", ""))
+    short_tid = html.escape(raw_tid[:16]) + ("…" if len(raw_tid) > 16 else "")
     spans = int(trace.get("span_count") or 0)
     cost = trace.get("total_cost_usd")
     cost_str = f"${float(cost):.4f}" if cost else "—"
-    session = html.escape(str(trace.get("session_id") or "—"))[:24]
-    last = html.escape(
-        str(trace.get("last_end") or trace.get("first_start") or "")
-    )[:19]
+    session = html.escape(str(trace.get("session_id") or "—")[:24])
+    last = html.escape(str(trace.get("last_end") or trace.get("first_start") or "")[:19])
     return (
         '<div class="hfao-live-row">'
         f'<span class="hfao-pill" style="{pill}">{status}</span>'

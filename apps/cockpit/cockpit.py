@@ -17,21 +17,24 @@ Every read-side handler is registered with ``api_name="cockpit.read.*"`` so it
 auto-exports as a Gradio MCP tool when ``mcp_server=True`` (§10.4). Write-side
 handlers use ``cockpit.write.*``.
 
-Two §15.2 cross-week deferrals (resolved §16 Q-17) are surfaced honestly:
+Deferrals (§16 Q-17) are surfaced honestly in the UI:
 
 - **Evals** tab renders past eval runs read-only from the ``scores`` table
-  (grouped by ``eval_run_id``); launching an eval lands in Week 8 with the
-  experiment runner.
-- **Monitors** tab renders the configured monitors list read-only; the NL→SQL
-  preview is a keyword-template stub that the Week 7 monitor engine replaces.
+  (grouped by ``eval_run_id``); runs are launched via the MCP ``run_eval``
+  tool or ``hfao eval run``.
+- **Monitors** tab lists monitors and creates them through the §8.4
+  ``hfao.compute.monitor`` engine; the NL→SQL preview uses the deterministic
+  keyword-template generator (the LLM generator is opt-in).
 
-Both tabs say so explicitly in the UI; neither silently fakes engine output.
+Neither tab silently fakes engine output.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
+import re
 from collections.abc import Iterable, Iterator
 from typing import Any, cast
 
@@ -73,19 +76,44 @@ def _open_backend() -> Iterator[StorageBackend]:
         finally:
             backend.close()
         return
-    path = CONFIG.duckdb_path
-    if path == "/data/hfao.duckdb":
-        # Single-binary default needs root; fall back to cwd-relative
-        # like the demo CLI does (matches §15.2 / hfao/cli.py).
-        from pathlib import Path
-
-        path = str(Path.cwd() / "hfao.duckdb")
-    duck = DuckDBBackend(path)
+    duck = DuckDBBackend(_resolved_duckdb_path())
     duck.init_schema()
     try:
         yield duck
     finally:
         duck.close()
+
+
+def _resolved_duckdb_path() -> str:
+    """The DuckDB file the cockpit actually opens.
+
+    The Appendix A default ``/data/hfao.duckdb`` needs root, so (like
+    ``hfao.cli``) an unset ``HFAO_DUCKDB_PATH`` falls back to
+    ``./hfao.duckdb`` in the working directory. The env default itself is
+    unchanged; Settings reports this resolved path.
+    """
+    from pathlib import Path
+
+    path = CONFIG.duckdb_path
+    if path == "/data/hfao.duckdb":
+        return str(Path.cwd() / "hfao.duckdb")
+    return path
+
+
+def _redact_dsn(dsn: str | None) -> str:
+    """Drop the password from a DSN before showing it in the UI."""
+    if not dsn:
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(dsn)
+    if parts.password is None:
+        return dsn
+    host = parts.hostname or ""
+    if parts.port is not None:
+        host = f"{host}:{parts.port}"
+    netloc = f"{parts.username or ''}:***@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 # ---- read handlers (api_name="cockpit.read.*") ---------------------------
@@ -289,6 +317,13 @@ def cockpit_add_dataset_item_from_trace(
         "name": chosen.name,
     }
     with _open_control_plane() as cp:
+        try:
+            cp.get_project(project)
+            cp.get_dataset(project_id=project, dataset_id=dataset_id)
+        except KeyError:
+            raise ValueError(
+                f"unknown dataset {dataset_id!r} in project {project!r}"
+            ) from None
         item = cp.add_dataset_item(
             project_id=project,
             dataset_id=dataset_id,
@@ -398,6 +433,15 @@ def cockpit_set_prompt_label(
     if not (name and label):
         raise ValueError("prompt name and label are required")
     with _open_control_plane() as cp:
+        try:
+            cp.get_project(project)
+        except KeyError:
+            raise ValueError(f"unknown project {project!r}") from None
+        versions = cp.list_prompt_versions(project_id=project, name=name)
+        if not versions:
+            raise ValueError(f"unknown prompt {name!r}")
+        if int(version) not in {int(v["version"]) for v in versions}:
+            raise ValueError(f"prompt {name!r} has no version {int(version)}")
         cp.set_prompt_label(
             project_id=project, name=name, label=label, version=int(version)
         )
@@ -537,6 +581,9 @@ def cockpit_create_monitor(
     name = (name or "").strip()
     if not name:
         raise ValueError("monitor name is required")
+    _validate_monitor_window(window)
+    if not math.isfinite(float(threshold)):
+        raise ValueError("threshold must be a finite number")
     parsed_channels = [c.strip() for c in (channels or "").split(",") if c.strip()]
     with _open_control_plane() as cp:
         pid = _ensure_project(cp, project)
@@ -562,10 +609,25 @@ def cockpit_create_monitor(
     return monitor
 
 
+_MONITOR_WINDOW_RE = re.compile(r"^\s*\d+\s*[smhdw]\s*$", re.IGNORECASE)
+
+
+def _validate_monitor_window(window: str) -> None:
+    """Reject windows the §8.4 generator would silently replace with 1h."""
+    if not _MONITOR_WINDOW_RE.match(window or ""):
+        raise ValueError(
+            f"invalid window {window!r}: use <number><s|m|h|d|w>, e.g. 5m, 1h, 24h"
+        )
+
+
 def cockpit_monitor_nl_preview(nl: str, window: str = "1h") -> str:
     """NL→SQL preview using the production keyword-template generator."""
     from hfao.compute.monitor import KeywordTemplateGenerator
 
+    try:
+        _validate_monitor_window(window)
+    except ValueError as exc:
+        return f"-- ⚠ {exc}"
     result = KeywordTemplateGenerator().generate(description=nl or "", window=window)
     return f"-- {result.backend} (matched={result.matched_template})\n{result.sql}"
 
@@ -702,7 +764,10 @@ def _parse_cockpit_window(window: str):  # type: ignore[no-untyped-def]
     text = (window or "7d").strip().lower()
     if not text or text[-1] not in units:
         raise ValueError(f"invalid window: {window!r}")
-    return timedelta(**{units[text[-1]]: int(text[:-1])})
+    try:
+        return timedelta(**{units[text[-1]]: int(text[:-1])})
+    except (ValueError, OverflowError):
+        raise ValueError(f"invalid window: {window!r}") from None
 
 
 # Settings (§10.2 tab 11)
@@ -718,8 +783,11 @@ def cockpit_settings_payload() -> dict[str, Any]:
         "project": CONFIG.project,
         "environment": CONFIG.environment,
         "backend": CONFIG.backend,
-        "duckdb_path": CONFIG.duckdb_path,
-        "control_plane_dsn": CONFIG.control_plane_dsn,
+        "duckdb_path": _resolved_duckdb_path() if CONFIG.backend == "duckdb" else None,
+        "clickhouse_dsn": (
+            _redact_dsn(CONFIG.clickhouse_dsn) if CONFIG.backend == "clickhouse" else None
+        ),
+        "control_plane_dsn": _redact_dsn(CONFIG.control_plane_dsn),
         "redaction_profile": CONFIG.redaction_profile,
         "judge_provider": CONFIG.judge_provider,
         "judge_model": CONFIG.judge_model,
@@ -794,75 +862,118 @@ _init_setting_permissions()
 # Ask HFAO (§10.2 tab 12) — local copilot router over the §9 MCP surface.
 
 
-def cockpit_ask_hfao(project: str, question: str) -> str:
-    """Route a question to the relevant §9 MCP tool and return a grounded answer.
+_ASK_HELP = "Ask something like 'recent traces', 'failures', 'cost', or 'trace <id>'."
+_TRACE_REF_RE = re.compile(
+    r"\btrace\s+(?:id\s+)?`?([0-9A-Za-z][0-9A-Za-z_\-]*)`?", re.IGNORECASE
+)
+_TRACE_REF_STOPWORDS = frozenset(
+    {
+        "with", "for", "of", "the", "a", "an", "that", "which", "where", "id",
+        "ids", "cost", "costs", "failures", "failure", "errors", "error", "is",
+        "in", "and",
+    }
+)
 
-    A deterministic intent router for v1: the goal is a ``gr.ChatInterface``
-    handler that always returns *grounded* output backed by a real MCP read tool
-    (§9.2). A judge-model-driven orchestrator can replace this body later
-    without breaking the cockpit API.
+
+def _trace_ref(text: str) -> str | None:
+    """Return the trace id named by ``trace <id>`` anywhere in ``text``."""
+    for m in _TRACE_REF_RE.finditer(text):
+        candidate = m.group(1)
+        if candidate.lower() not in _TRACE_REF_STOPWORDS:
+            return candidate
+    return None
+
+
+def cockpit_ask_hfao(project: str, question: str) -> str:
+    """Answer a question about the project's traces from real storage reads.
+
+    A deterministic intent router for v1: every answer is *grounded* in the
+    same storage reads the §9.2 read tools use (trace list, trace detail,
+    causal edges, cost rollup). A judge-model-driven orchestrator can
+    replace this body later without breaking the cockpit API.
     """
     project = project or DEFAULT_PROJECT
     text = (question or "").strip()
     if not text:
-        return "Ask something like 'recent traces', 'failures', 'cost', or "
-        "'trace <id>'."
+        return _ASK_HELP
     lower = text.lower()
-    backend = None
     try:
         with _open_backend() as backend:
+            trace_id = _trace_ref(text)
+            if trace_id is not None:
+                return _ask_trace(backend, project, trace_id)
             if any(k in lower for k in ("fail", "error", "decisive")):
-                rows = backend.list_traces(
-                    project, where_sql="status = 'error'", limit=10
-                )
-                if not rows:
-                    return f"No error traces found in **{project}** in the recent window."
-                return _format_trace_rows(
-                    f"Most recent failing traces in **{project}**:", rows
-                )
+                return _ask_failures(backend, project)
             if "cost" in lower:
-                pivot = cockpit_cost_rollup(project, ["model"], "7d")
-                if not pivot:
-                    return f"No cost data yet for **{project}**."
-                lines = ["Cost by model (last 7d):"]
-                for row in pivot:
-                    model, cost, tokens, calls = row[0], row[1], row[2], row[3]
-                    lines.append(
-                        f"- `{model or '∅'}`: ${cost:.4f} · {tokens} tok · {calls} calls"
-                    )
-                return "\n".join(lines)
-            if lower.startswith("trace "):
-                trace_id = text.split(" ", 1)[1].strip()
-                observations = backend.get_trace(project, trace_id)
-                if not observations:
-                    return f"No trace `{trace_id}` in **{project}**."
-                edges = backend.get_causal_edges(project, trace_id)
-                has_err = any(o.status == "error" for o in observations)
-                lines = [
-                    f"Trace `{trace_id}` in **{project}**: "
-                    f"{len(observations)} spans, "
-                    f"status={'error' if has_err else 'ok'}.",
-                ]
-                if edges:
-                    lines.append(
-                        "Causal hypotheses (not verdicts — weigh by confidence):"
-                    )
-                    for e in sorted(edges, key=lambda e: e.confidence, reverse=True)[:5]:
-                        lines.append(
-                            f"- {e.edge_type} (conf={e.confidence:.2f}, "
-                            f"method={e.method}, replay={'yes' if e.replay_supported else 'no'}): "
-                            f"{e.evidence}"
-                        )
-                return "\n".join(lines)
+                return _ask_cost(project)
             # Default: list recent traces
             rows = backend.list_traces(project, limit=10)
             if not rows:
                 return f"No traces yet in **{project}**."
-            return _format_trace_rows(
-                f"Most recent traces in **{project}**:", rows
-            )
+            return _format_trace_rows(f"Most recent traces in **{project}**:", rows)
     except Exception as exc:  # noqa: BLE001 - return a chat-friendly error
         return f"Sorry, that lookup failed: `{exc!s}`"
+
+
+def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
+    observations = backend.get_trace(project, trace_id)
+    if not observations:
+        return f"No trace `{trace_id}` in **{project}**."
+    edges = backend.get_causal_edges(project, trace_id)
+    has_err = any(o.status == "error" for o in observations)
+    lines = [
+        f"Trace `{trace_id}` in **{project}**: "
+        f"{len(observations)} spans, "
+        f"status={'error' if has_err else 'ok'}.",
+    ]
+    if edges:
+        lines.append("Causal hypotheses (not verdicts — weigh by confidence):")
+        for e in sorted(edges, key=lambda e: e.confidence, reverse=True)[:5]:
+            lines.append(
+                f"- {e.edge_type} (conf={e.confidence:.2f}, "
+                f"method={e.method}, replay={'yes' if e.replay_supported else 'no'}): "
+                f"{e.evidence}"
+            )
+    return "\n".join(lines)
+
+
+def _ask_failures(backend: StorageBackend, project: str) -> str:
+    """List failing traces with whole-trace span counts and cost.
+
+    ``list_traces(where_sql=...)`` filters *spans* before grouping, so its
+    aggregates only cover the error spans; re-read each trace for totals.
+    """
+    error_rows = backend.list_traces(project, where_sql="status = 'error'", limit=10)
+    if not error_rows:
+        return f"No error traces found in **{project}** in the recent window."
+    rows: list[dict[str, Any]] = []
+    for r in error_rows:
+        tid = str(r.get("trace_id", ""))
+        obs_dicts = [_obs_to_dict(o) for o in backend.get_trace(project, tid)]
+        rows.append(
+            {
+                "trace_id": tid,
+                "span_count": len(obs_dicts),
+                "has_error": True,
+                "total_cost_usd": _sum_cost(obs_dicts),
+            }
+        )
+    return _format_trace_rows(f"Most recent failing traces in **{project}**:", rows)
+
+
+def _ask_cost(project: str) -> str:
+    pivot = cockpit_cost_rollup(project, ["model"], "7d")
+    if not pivot:
+        return (
+            f"No cost rollup rows for **{project}** in the last 7d. The rollup "
+            "is refreshed by the cost-rollup worker, so recent traces may not "
+            "be counted yet (the Home tab shows raw trace cost)."
+        )
+    lines = ["Cost by model (last 7d):"]
+    for row in pivot:
+        model, cost, tokens, calls = row[0], row[1], row[2], row[3]
+        lines.append(f"- `{model or '∅'}`: ${cost:.4f} · {tokens} tok · {calls} calls")
+    return "\n".join(lines)
 
 
 def ask_hfao_history(
@@ -907,20 +1018,25 @@ def _empty_trace_payload() -> dict[str, Any]:
     }
 
 
+def _num(payload: object, key: str) -> float:
+    """Read a numeric field from a JSON-shaped sub-dict (0 when absent)."""
+    if not isinstance(payload, dict):
+        return 0.0
+    value: object = cast("dict[str, Any]", payload).get(key)
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def _sum_cost(observations: Iterable[dict[str, Any]]) -> float:
+    return sum(_num(o.get("cost"), "total_cost_usd") for o in observations)
+
+
 def _trace_summary(observations: Iterable[dict[str, Any]]) -> str:
     obs_list = list(observations)
     if not obs_list:
         return "no observations"
     spans = len(obs_list)
-    total_tokens = 0
-    total_cost = 0.0
-    for o in obs_list:
-        usage = o.get("usage") or {}
-        if isinstance(usage, dict):
-            total_tokens += int(usage.get("total_tokens") or 0)
-        cost = o.get("cost") or {}
-        if isinstance(cost, dict):
-            total_cost += float(cost.get("total_cost_usd") or 0.0)
+    total_tokens = int(sum(_num(o.get("usage"), "total_tokens") for o in obs_list))
+    total_cost = _sum_cost(obs_list)
     return f"{spans} spans · {total_tokens} tokens · ${total_cost:.4f}"
 
 
@@ -1441,7 +1557,11 @@ def _build_settings_tab(refresh_btn: gr.Button) -> None:
             f"- **Project**: `{payload['project']}`",
             f"- **Environment**: `{payload['environment']}`",
             f"- **Backend**: `{payload['backend']}`",
-            f"- **DuckDB path**: `{payload['duckdb_path']}`",
+            (
+                f"- **DuckDB path**: `{payload['duckdb_path']}`"
+                if payload["duckdb_path"] is not None
+                else f"- **ClickHouse**: `{payload['clickhouse_dsn']}`"
+            ),
             f"- **Control plane**: `{payload['control_plane_dsn']}`",
             f"- **Redaction profile**: `{payload['redaction_profile']}`",
             f"- **Judge**: `{payload['judge_provider']}` / `{payload['judge_model']}`",

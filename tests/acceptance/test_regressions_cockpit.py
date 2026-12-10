@@ -262,3 +262,137 @@ def test_where_sql_file_read_blocked_end_to_end(cockpit_env: Path) -> None:
             f"(SELECT count(*) FROM read_text('{secret}') "
             "WHERE content LIKE 'TOPSECRET%') > 0",
         )
+
+
+# ---- write handlers turn bad input into ValueError (shown as "⚠ ...") -------
+
+
+def test_set_prompt_label_rejects_unknown_version_prompt_project(
+    cockpit_env: Path,
+) -> None:
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    cockpit.cockpit_create_prompt("ac10", "pr", "hello", "text")
+    with pytest.raises(ValueError, match="no version 99"):
+        cockpit.cockpit_set_prompt_label("ac10", "pr", "production", 99)
+    with pytest.raises(ValueError, match="unknown prompt"):
+        cockpit.cockpit_set_prompt_label("ac10", "nope", "production", 1)
+    with pytest.raises(ValueError, match="unknown project"):
+        cockpit.cockpit_set_prompt_label("other-project", "pr", "production", 1)
+    with cockpit._open_control_plane() as cp:
+        assert cp.get_prompt(project_id="ac10", name="pr", label="production") is None
+        ws = cp.get_workspace_by_slug(cockpit.DEFAULT_WORKSPACE_SLUG)
+        assert ws is not None
+        actions = [a["action"] for a in cp.list_audit(ws["id"])]
+    assert "set_prompt_label" not in actions
+
+
+def test_create_monitor_rejects_nan_threshold_and_bad_window(cockpit_env: Path) -> None:
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    with pytest.raises(ValueError, match="finite"):
+        cockpit.cockpit_create_monitor("ac10", "m", "error rate", float("nan"))
+    with pytest.raises(ValueError, match="invalid window"):
+        cockpit.cockpit_create_monitor("ac10", "m", "error rate", 0.1, window="zz")
+    assert cockpit.cockpit_monitors_list("ac10") == []
+    assert "invalid window" in cockpit.cockpit_monitor_nl_preview("error rate", "zz")
+
+
+def test_add_dataset_item_unknown_dataset_is_value_error(cockpit_env: Path) -> None:
+    _seed(cockpit_env, count=1)
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    tid = cockpit.cockpit_traces_table("ac10")[0][0]
+    with pytest.raises(ValueError, match="unknown dataset"):
+        cockpit.cockpit_add_dataset_item_from_trace("ac10", "ds_missing", tid)
+
+
+def test_cost_rollup_huge_window_is_value_error(cockpit_env: Path) -> None:
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    with pytest.raises(ValueError, match="invalid window"):
+        cockpit.cockpit_cost_rollup("ac10", ["model"], "99999999999d")
+
+
+# ---- Ask HFAO router ---------------------------------------------------------
+
+
+def test_ask_hfao_help_text_complete(cockpit_env: Path) -> None:
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    assert "'trace <id>'" in cockpit.cockpit_ask_hfao("ac10", "")
+
+
+def _write_trace(path: Path, trace_id: str, statuses: list[str]) -> None:
+    from datetime import datetime, timezone
+
+    from hfao.schema.events import CostBreakdown, Observation
+    from hfao.storage.duckdb_backend import DuckDBBackend
+
+    now = datetime.now(timezone.utc)
+    backend = DuckDBBackend(path / "hfao.duckdb")
+    backend.init_schema()
+    backend.write_events(
+        [
+            Observation(
+                observation_id=f"{trace_id}-{i}",
+                trace_id=trace_id,
+                project_id="ac10",
+                type="SPAN",
+                name="s",
+                status=status,  # type: ignore[arg-type]  # str from a test list
+                start_time=now,
+                ingested_at=now,
+                cost=CostBreakdown(total_cost_usd=0.01),
+            )
+            for i, status in enumerate(statuses)
+        ]
+    )
+    backend.close()
+
+
+def test_ask_hfao_trace_reference_wins_over_keywords(cockpit_env: Path) -> None:
+    _write_trace(cockpit_env, "abc123", ["ok"])
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    for q in ("trace abc123 cost", "show trace abc123", "why did trace abc123 fail?"):
+        assert cockpit.cockpit_ask_hfao("ac10", q).startswith("Trace `abc123`"), q
+
+
+def test_ask_hfao_failures_report_whole_trace_spans(cockpit_env: Path) -> None:
+    _write_trace(cockpit_env, "failing1", ["error", "ok", "ok"])
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    answer = cockpit.cockpit_ask_hfao("ac10", "failures")
+    assert "`failing1` · 3 spans · error · $0.0300" in answer
+
+
+# ---- Settings / live tail report what is actually used ------------------------
+
+
+def test_settings_reports_resolved_duckdb_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HFAO_DUCKDB_PATH", raising=False)
+    monkeypatch.setenv("HFAO_BACKEND", "duckdb")
+    monkeypatch.setenv("HFAO_CONTROL_PLANE_DSN", f"sqlite:///{tmp_path / 'c.db'}")
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("apps.cockpit.cockpit", None)
+    try:
+        cockpit = importlib.import_module("apps.cockpit.cockpit")
+        payload = cockpit.cockpit_settings_payload()
+        assert payload["duckdb_path"] == str(tmp_path / "hfao.duckdb")
+    finally:
+        sys.modules.pop("apps.cockpit.cockpit", None)
+
+
+def test_settings_redacts_dsn_password(cockpit_env: Path) -> None:
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    redacted = cockpit._redact_dsn("clickhouse://u:secret@h:8123/db")
+    assert redacted == "clickhouse://u:***@h:8123/db"
+
+
+def test_live_tail_truncates_before_escaping() -> None:
+    import html as _html
+
+    from apps.cockpit.components import live_tail
+
+    row = live_tail._row(  # pyright: ignore[reportPrivateUsage]
+        {"trace_id": "abcdefghijklmn&&&&", "session_id": "a" + "<" * 30}
+    )
+    assert f'<span class="hfao-session">{_html.escape("a" + "<" * 23)}</span>' in row
+    tid_cell = row.split('class="hfao-tid">', 1)[1].split("</span>", 1)[0]
+    assert re.search(r"&(?!amp;|lt;|gt;|quot;|#x27;)", tid_cell) is None
