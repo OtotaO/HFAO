@@ -55,7 +55,11 @@ def _command_paths(command: click.Command, prefix: tuple[str, ...]) -> list[tupl
 
 def _help_text(path: tuple[str, ...]) -> str:
     hfao_bin = Path(sys.executable).parent / "hfao"
-    env = dict(os.environ, COLUMNS=HELP_WIDTH, NO_COLOR="1", TERM="dumb")
+    # typer/rich force terminal styling when any of these is set (GitHub
+    # Actions sets GITHUB_ACTIONS), which would make CI output differ.
+    forcing = {"GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS", "TTY_COMPATIBLE", "TTY_INTERACTIVE"}
+    env = {k: v for k, v in os.environ.items() if k not in forcing}
+    env.update(COLUMNS=HELP_WIDTH, NO_COLOR="1", TERM="dumb")
     result = subprocess.run(
         [str(hfao_bin), *path, "--help"],
         capture_output=True,
