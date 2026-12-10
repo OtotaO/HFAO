@@ -16,15 +16,22 @@ waking a separate service.
 
 from __future__ import annotations
 
+import logging
+import os
 import queue
 import threading
+import time
+import uuid
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import msgspec
 
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
+
+log = logging.getLogger(__name__)
 
 _BATCH_MAX_SIZE = 10_000
 _BACKPRESSURE_PCT = 0.8
@@ -56,14 +63,21 @@ class IngestBuffer(Protocol):
 
 
 class MemoryBuffer:
-    """In-process FIFO buffer backed by ``queue.Queue``."""
+    """In-process FIFO buffer backed by ``queue.Queue``.
 
-    def __init__(self, capacity: int = 100_000) -> None:
+    With ``dlq_dir`` set, dead-lettered batches are written as msgpack files
+    under that directory (§7.2 ``dead-letter/``) so they survive a restart;
+    without it they are kept in memory (used by tests).
+    """
+
+    def __init__(self, capacity: int = 100_000, *, dlq_dir: Path | None = None) -> None:
         self._capacity = capacity
         self._queue: queue.Queue[bytes] = queue.Queue(maxsize=max(capacity // 128, 8))
         self._dlq_lock = threading.Lock()
+        self._dlq_dir = dlq_dir
         self._dlq_obs: list[Observation] = []
         self._dlq_scores: list[Score] = []
+        self._dlq_file_rows = 0
 
     def near_full(self) -> bool:
         qsize = self._queue.qsize()
@@ -98,14 +112,38 @@ class MemoryBuffer:
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
     ) -> None:
+        obs_list = list(observations)
+        scs_list = list(scores)
+        if not obs_list and not scs_list:
+            return
         with self._dlq_lock:
-            self._dlq_obs.extend(observations)
-            self._dlq_scores.extend(scores)
+            if self._dlq_dir is not None:
+                try:
+                    _write_dlq_file(self._dlq_dir, obs_list, scs_list)
+                    self._dlq_file_rows += len(obs_list) + len(scs_list)
+                    return
+                except OSError:
+                    log.exception(
+                        "failed to write dead-letter file under %s; keeping in memory",
+                        self._dlq_dir,
+                    )
+            self._dlq_obs.extend(obs_list)
+            self._dlq_scores.extend(scs_list)
 
     @property
     def dlq_size(self) -> int:
         with self._dlq_lock:
-            return len(self._dlq_obs) + len(self._dlq_scores)
+            return len(self._dlq_obs) + len(self._dlq_scores) + self._dlq_file_rows
+
+
+def _write_dlq_file(dlq_dir: Path, obs: list[Observation], scs: list[Score]) -> None:
+    """Atomically write one dead-letter batch (same msgpack payload as Redis)."""
+    dlq_dir.mkdir(parents=True, exist_ok=True)
+    payload = _ENCODER.encode(_Batch(observations=obs, scores=scs))
+    name = f"{time.time_ns()}-{uuid.uuid4().hex}.msgpack"
+    tmp = dlq_dir / f".{name}.tmp"
+    tmp.write_bytes(payload)
+    os.replace(tmp, dlq_dir / name)
 
 
 class RedisBuffer:
@@ -213,11 +251,20 @@ class RedisBuffer:
             return 0
 
 
-def make_buffer(redis_url: str | None, *, capacity: int = 100_000) -> IngestBuffer:
-    """Factory: prefer Redis when a URL is configured, else in-process memory."""
+def make_buffer(
+    redis_url: str | None,
+    *,
+    capacity: int = 100_000,
+    dlq_dir: Path | None = None,
+) -> IngestBuffer:
+    """Factory: prefer Redis when a URL is configured, else in-process memory.
+
+    ``dlq_dir`` is the single-binary ``dead-letter/`` directory (§7.2); the
+    Redis buffer dead-letters to the ``hfao:dlq`` stream instead.
+    """
     if redis_url:
         return RedisBuffer(redis_url)
-    return MemoryBuffer(capacity=capacity)
+    return MemoryBuffer(capacity=capacity, dlq_dir=dlq_dir)
 
 
 __all__ = [

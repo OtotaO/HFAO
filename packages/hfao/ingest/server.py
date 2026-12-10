@@ -21,6 +21,7 @@ import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
@@ -43,6 +44,7 @@ log = logging.getLogger(__name__)
 
 _BATCH_MAX_AGE_S = 2.0
 _RETRY_DELAYS_S = (0.1, 0.5, 2.0)
+_STOP_DRAIN_DEADLINE_S = 10.0
 
 
 class IngestWriter:
@@ -57,16 +59,42 @@ class IngestWriter:
     def start(self) -> None:
         self._thread.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = _STOP_DRAIN_DEADLINE_S + 5.0) -> None:
+        """Signal stop and wait for the final drain to finish.
+
+        The default timeout covers the final-drain deadline plus one
+        worst-case flush (retry back-off included), so the thread is not
+        abandoned mid-write.
+        """
         self._stop.set()
-        self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            obs, scs = self._buffer.drain(timeout=_BATCH_MAX_AGE_S)
-            if not obs and not scs:
-                continue
-            self._flush(obs, scs)
+            try:
+                obs, scs = self._buffer.drain(timeout=_BATCH_MAX_AGE_S)
+                if not obs and not scs:
+                    continue
+                self._flush(obs, scs)
+            except Exception:  # noqa: BLE001 — the writer must never die
+                log.exception("ingest writer loop error; continuing")
+                self._stop.wait(0.1)
+        self._final_drain()
+
+    def _final_drain(self) -> None:
+        """Flush batches already accepted (HTTP 200) before exiting."""
+        deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
+        while time.monotonic() < deadline:
+            try:
+                obs, scs = self._buffer.drain(timeout=0.05)
+                if not obs and not scs:
+                    return
+                self._flush(obs, scs)
+            except Exception:  # noqa: BLE001
+                log.exception("ingest writer final drain failed")
+                return
+        log.error("ingest writer stop deadline reached with batches still queued")
 
     def _flush(self, observations: list[Observation], scores: list[Score]) -> None:
         last_err: Exception | None = None
@@ -259,7 +287,11 @@ def granian_app() -> Starlette:
     """Granian worker factory: build the full ingest stack in this process."""
     config = _SERVE_CONFIG[0] or HFAOConfig.from_env()
     backend = _build_backend(config)
-    buffer = make_buffer(config.redis_url)
+    # §7.2: batches that exhaust retries go to ``dead-letter/`` next to
+    # the single-binary data file (Redis shapes use ``hfao:dlq``).
+    buffer = make_buffer(
+        config.redis_url, dlq_dir=Path(config.duckdb_path).parent / "dead-letter"
+    )
     writer = IngestWriter(backend=backend, buffer=buffer)
     writer.start()
     # Drain and stop the writer when the worker shuts down: the ASGI

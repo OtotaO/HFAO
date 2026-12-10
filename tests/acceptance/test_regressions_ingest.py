@@ -11,12 +11,21 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import cast
 
+import msgspec
 import pytest
+from hfao.ingest.buffer import MemoryBuffer, _Batch, make_buffer
+from hfao.ingest.server import IngestWriter
+from hfao.schema.events import Observation
+from hfao.schema.scores import Score
+from hfao.storage import StorageBackend
 from hfao.storage.duckdb_backend import DuckDBBackend
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from opentelemetry.proto.trace.v1 import trace_pb2
@@ -143,3 +152,109 @@ def test_serve_entrypoint_serves_and_persists(tmp_path: Path) -> None:
     finally:
         backend.close()
     assert [o.observation_id for o in rows] == [_SPAN_HEX]
+
+
+# ---------------------------------------------------------------------------
+# §7.2 — writer survives buffer errors, drains on stop, DLQ to dead-letter/
+# ---------------------------------------------------------------------------
+
+
+class _RecordingBackend:
+    def __init__(self, delay: float = 0.0, fail: bool = False) -> None:
+        self.delay = delay
+        self.fail = fail
+        self.written: list[Observation] = []
+        self.write_started = threading.Event()
+
+    def write_events(self, events: list[Observation]) -> None:
+        self.write_started.set()
+        if self.delay:
+            time.sleep(self.delay)
+        if self.fail:
+            raise RuntimeError("storage down")
+        self.written.extend(events)
+
+    def write_scores(self, scores: list[Score]) -> None:
+        if self.fail:
+            raise RuntimeError("storage down")
+
+
+def _obs(i: int | str) -> Observation:
+    now = datetime.now(timezone.utc)
+    return Observation(
+        project_id="p1",
+        trace_id="t1",
+        observation_id=f"o{i}",
+        name="x",
+        type="GENERATION",
+        start_time=now,
+        ingested_at=now,
+    )
+
+
+def test_writer_survives_buffer_drain_error() -> None:
+    class _FlakyBuffer(MemoryBuffer):
+        calls = 0
+
+        def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
+            type(self).calls += 1
+            if type(self).calls == 1:
+                raise ConnectionError("redis blip")
+            return super().drain(timeout)
+
+    backend = _RecordingBackend()
+    buf = _FlakyBuffer()
+    writer = IngestWriter(backend=cast(StorageBackend, backend), buffer=buf)
+    writer.start()
+    try:
+        buf.put([_obs(1)], [])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not backend.written:
+            time.sleep(0.02)
+        assert [o.observation_id for o in backend.written] == ["o1"]
+        assert writer._thread.is_alive()  # pyright: ignore[reportPrivateUsage]
+    finally:
+        writer.stop()
+
+
+def test_writer_drains_queue_on_stop() -> None:
+    backend = _RecordingBackend(delay=0.3)
+    buf = MemoryBuffer(capacity=100_000)
+    writer = IngestWriter(backend=cast(StorageBackend, backend), buffer=buf)
+    writer.start()
+    buf.put([_obs(0)], [])
+    assert backend.write_started.wait(5)
+    for i in range(1, 50):
+        buf.put([_obs(i)], [])
+    writer.stop()
+    assert len(backend.written) == 50
+    assert buf.drain(timeout=0.01) == ([], [])
+
+
+def test_dlq_written_to_dead_letter_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hfao.ingest.server as server_mod
+
+    monkeypatch.setattr(server_mod.time, "sleep", lambda _s: None)
+    dlq_dir = tmp_path / "dead-letter"
+    buf = MemoryBuffer(dlq_dir=dlq_dir)
+    writer = IngestWriter(
+        backend=cast(StorageBackend, _RecordingBackend(fail=True)), buffer=buf
+    )
+    writer._flush([_obs(1)], [])  # pyright: ignore[reportPrivateUsage]
+
+    files = list(dlq_dir.iterdir())
+    assert len(files) == 1
+    batch = msgspec.msgpack.Decoder(_Batch).decode(files[0].read_bytes())
+    assert batch.observations[0].observation_id == "o1"
+    assert buf.dlq_size == 1
+    # Survives a restart: a fresh buffer process finds the file on disk.
+    MemoryBuffer(dlq_dir=dlq_dir)
+    assert list(dlq_dir.iterdir()) == files
+
+    other = tmp_path / "other"
+    mb = make_buffer(None, dlq_dir=other)
+    assert isinstance(mb, MemoryBuffer)
+    mb.put_dlq([_obs(2)], [])
+    assert len(list(other.iterdir())) == 1
