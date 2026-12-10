@@ -33,7 +33,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from hfao.compute.causal.replay_support import replay_supported_for_observations
+from hfao.compute.causal.replay_support import framework_of, is_replay_supported
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
@@ -64,7 +64,11 @@ def stage1_static(observations: list[Observation]) -> list[CausalEdge]:
         return []
     project_id = observations[0].project_id
     trace_id = observations[0].trace_id
-    replay = replay_supported_for_observations(observations)
+    # Per-target flag: the same key + predicate Stage 2's rank_for_replay
+    # uses, so no edge claims replay support for a span Stage 2 won't replay.
+    replay = {
+        o.observation_id: is_replay_supported(framework_of(o)) for o in observations
+    }
     now = datetime.now(timezone.utc)
     edges: list[CausalEdge] = []
 
@@ -92,7 +96,7 @@ def _parent_child(
     obs: list[Observation],
     project_id: str,
     trace_id: str,
-    replay: bool,
+    replay: dict[str, bool],
     now: datetime,
 ) -> list[CausalEdge]:
     out: list[CausalEdge] = []
@@ -108,7 +112,7 @@ def _parent_child(
                     confidence=_CONF_PARENT,
                     method="STATIC",
                     evidence="parent/child span relation from OTLP span graph",
-                    replay_supported=replay,
+                    replay_supported=replay.get(o.observation_id, False),
                     computed_at=now,
                 )
             )
@@ -119,7 +123,7 @@ def _handoffs(
     obs: list[Observation],
     project_id: str,
     trace_id: str,
-    replay: bool,
+    replay: dict[str, bool],
     now: datetime,
 ) -> list[CausalEdge]:
     """Two paths: explicit ``handoff_target_agent_id`` + A2A task lineage."""
@@ -144,7 +148,7 @@ def _handoffs(
                         f"handoff_target_agent_id={target_agent!r} resolved to "
                         f"observation {by_agent[target_agent]!r}"
                     ),
-                    replay_supported=replay,
+                    replay_supported=replay.get(by_agent[target_agent], False),
                     computed_at=now,
                 )
             )
@@ -156,7 +160,7 @@ def _a2a_handoffs(
     obs: list[Observation],
     project_id: str,
     trace_id: str,
-    replay: bool,
+    replay: dict[str, bool],
     now: datetime,
 ) -> list[CausalEdge]:
     """Group spans by A2A task_id; chain them in start_time order."""
@@ -187,7 +191,7 @@ def _a2a_handoffs(
                         f"A2A task lineage: shared a2a.task_id={task!r} across "
                         f"distinct agents {prev.agent_id!r} → {nxt.agent_id!r}"
                     ),
-                    replay_supported=replay,
+                    replay_supported=replay.get(nxt.observation_id, False),
                     computed_at=now,
                 )
             )
@@ -198,7 +202,7 @@ def _tool_dependency(
     obs: list[Observation],
     project_id: str,
     trace_id: str,
-    replay: bool,
+    replay: dict[str, bool],
     now: datetime,
 ) -> list[CausalEdge]:
     """Tool args quote a prior observation's output (≥ ``MIN_LEN`` chars)."""
@@ -231,7 +235,7 @@ def _tool_dependency(
                                 f"≥{MIN_LEN}-char substring of an earlier "
                                 f"observation's output"
                             ),
-                            replay_supported=replay,
+                            replay_supported=replay.get(target.observation_id, False),
                             computed_at=now,
                         )
                     )
@@ -243,7 +247,7 @@ def _prompt_conditioning(
     obs: list[Observation],
     project_id: str,
     trace_id: str,
-    replay: bool,
+    replay: dict[str, bool],
     now: datetime,
 ) -> list[CausalEdge]:
     """``GENERATION``'s input quotes a prior sibling's output."""
@@ -276,7 +280,7 @@ def _prompt_conditioning(
                             "GENERATION input contains a sibling observation's "
                             "output verbatim"
                         ),
-                        replay_supported=replay,
+                        replay_supported=replay.get(target.observation_id, False),
                         computed_at=now,
                     )
                 )
@@ -288,7 +292,7 @@ def _retrieval_to_generation(
     obs: list[Observation],
     project_id: str,
     trace_id: str,
-    replay: bool,
+    replay: dict[str, bool],
     now: datetime,
 ) -> list[CausalEdge]:
     """Most recent ``RETRIEVAL`` whose output appears in the next ``GENERATION``."""
@@ -319,7 +323,7 @@ def _retrieval_to_generation(
                             "RETRIEVAL output appears in the next GENERATION's "
                             "input — likely RAG conditioning"
                         ),
-                        replay_supported=replay,
+                        replay_supported=replay.get(target.observation_id, False),
                         computed_at=now,
                     )
                 )

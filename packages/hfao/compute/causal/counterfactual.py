@@ -39,7 +39,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol
 
-from hfao.compute.causal.replay_support import framework_of, is_replay_supported
+from hfao.compute.causal.replay_support import (
+    canonical_framework,
+    framework_of,
+    is_replay_supported,
+)
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
@@ -104,17 +108,23 @@ def register_driver(driver: ReplayDriver) -> None:
     """Register a replay driver under its declared ``framework`` key.
 
     Idempotent: re-registering the same driver replaces the previous one.
+    The key is canonicalised (``canonical_framework``) so a span tagged
+    ``openai-agents`` finds the driver declared as ``openai_agents``.
     Called from each framework's ``hfao.instrumentations.*_extra`` module
     at `hfao.init()` time when the optional dep is installed.
     """
-    _DRIVERS[driver.framework.lower()] = driver
+    key = canonical_framework(driver.framework)
+    if key is None:
+        raise ValueError("replay driver declares an empty framework key")
+    _DRIVERS[key] = driver
 
 
 def get_driver(framework: str | None) -> ReplayDriver | None:
     """Return the registered driver for ``framework`` or ``None`` if absent."""
-    if not framework:
+    key = canonical_framework(framework)
+    if key is None:
         return None
-    return _DRIVERS.get(framework.lower())
+    return _DRIVERS.get(key)
 
 
 def list_drivers() -> list[str]:

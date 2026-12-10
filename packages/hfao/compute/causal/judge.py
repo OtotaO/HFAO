@@ -30,10 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from hfao.compute.causal.replay_support import (
-    is_replay_supported,
-    replay_supported_for_observations,
-)
+from hfao.compute.causal.replay_support import framework_of, is_replay_supported
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
@@ -290,7 +287,6 @@ def stage3_judge(
     project_id = observations[0].project_id
     trace_id = observations[0].trace_id
     now = datetime.now(timezone.utc)
-    trace_replay = replay_supported_for_observations(observations)
     out: list[CausalEdge] = []
     for hyp in hypotheses[:k]:
         target = by_id.get(hyp.observation_id)
@@ -298,11 +294,9 @@ def stage3_judge(
             # Judge hallucinated an observation id; skip silently — never
             # invent an edge.
             continue
-        # Per-observation replay support; fall back to the trace-wide answer
-        # when the judge picked a span without framework metadata.
-        from hfao.compute.causal.replay_support import framework_of
-
-        per_obs_replay = is_replay_supported(framework_of(target)) or trace_replay
+        # Per-observation replay support only — a trace-wide answer would
+        # claim replay for e.g. a CrewAI span in a LangGraph-rooted trace.
+        per_obs_replay = is_replay_supported(framework_of(target))
         out.append(
             CausalEdge(
                 project_id=project_id,
