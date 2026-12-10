@@ -377,7 +377,17 @@ def up(
     # the Gradio import cost on cold start.
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
-    from apps.cockpit.cockpit import demo
+    try:
+        from apps.cockpit.cockpit import demo
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not exc.name.startswith("apps"):
+            raise
+        Console(stderr=True).print(
+            "[red]hfao up:[/red] the cockpit package (apps.cockpit) is not "
+            "importable from this environment. Run `hfao up` from a source "
+            "checkout of the HFAO repository root."
+        )
+        raise typer.Exit(code=1) from exc
 
     # Gradio doesn't re-export `themes` at top-level; pyright flags the
     # access. Use the canonical attribute path with a strict-mode shim.

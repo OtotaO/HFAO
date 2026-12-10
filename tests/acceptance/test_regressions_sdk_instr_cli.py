@@ -1044,3 +1044,21 @@ def test_agents_processor_uses_sdk_parent_id(sdk: SDK) -> None:
     c = _by_name(exporter, "child")
     assert c.parent is not None
     assert c.parent.span_id == p.context.span_id
+
+
+# ---------------------------------------------------------------------------
+# CLI: `hfao up` without the cockpit package (finding 9, CLI part)
+# ---------------------------------------------------------------------------
+
+
+def test_up_without_cockpit_package_fails_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    monkeypatch.setitem(sys.modules, "gradio", types.ModuleType("gradio"))
+    monkeypatch.setitem(sys.modules, "apps.cockpit.cockpit", None)
+    r = CliRunner().invoke(app, ["up", "--port", "7999"])
+    assert r.exit_code == 1, repr(r.exception)
+    assert isinstance(r.exception, SystemExit)
+    assert "apps.cockpit" in r.output
