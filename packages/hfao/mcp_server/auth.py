@@ -138,14 +138,17 @@ def authorize_project(control: ControlPlane, project_id: str) -> Identity:
     workspace. Raises :class:`AuthError` otherwise.
     """
     identity = require_identity(control)
+    # Unknown and foreign projects get the *same* error so a key cannot probe
+    # which project ids exist in other workspaces.
+    denied = AuthError(
+        f"project {project_id} is not in workspace {identity.workspace_slug}"
+    )
     try:
         project = control.get_project(project_id)
     except KeyError as exc:
-        raise AuthError(f"unknown project: {project_id}") from exc
+        raise denied from exc
     if project["workspace_id"] != identity.workspace_id:
-        raise AuthError(
-            f"project {project_id} is not in workspace {identity.workspace_slug}"
-        )
+        raise denied
     return identity
 
 

@@ -60,6 +60,14 @@ class Env:
         self.key_b, _ = self.control.issue_api_key(
             workspace_id=ws_b["id"], role="admin", name="b"
         )
+        self.ws_a_id: str = ws_a["id"]
+        self.ws_b_id: str = ws_b["id"]
+        self.viewer_key_a, _ = self.control.issue_api_key(
+            workspace_id=ws_a["id"], role="viewer", name="a-viewer"
+        )
+        self.member_key_a, _ = self.control.issue_api_key(
+            workspace_id=ws_a["id"], role="member", name="a-member"
+        )
 
         self.backend = DuckDBBackend(":memory:")
         self.backend.init_schema()
@@ -79,7 +87,22 @@ class Env:
                     usage=TokenUsage(total_tokens=42),
                     cost=CostBreakdown(total_cost_usd=0.01),
                     event_version=1,
-                )
+                ),
+                # Another tenant's trace with a confidential body: nothing a
+                # workspace-A key does may ever surface it.
+                Observation(
+                    project_id=self.project_b,
+                    trace_id="SECRET_B",
+                    observation_id="ob1",
+                    name="globex-generate",
+                    type="GENERATION",
+                    start_time=_NOW,
+                    end_time=_NOW + timedelta(milliseconds=5),
+                    duration_ms=5,
+                    ingested_at=_NOW,
+                    input="globex confidential prompt: launch code 4711",
+                    event_version=1,
+                ),
             ]
         )
         self.backend.write_causal_edges(
@@ -266,3 +289,125 @@ def test_mcp_resource_uri_resolves(server_url: str, env: Env) -> None:
     text = _run(go())
     assert "observations" in text
     assert "o1" in text
+
+
+# --------------------------------------------------------------------------- #
+# Regressions beyond the §9.4 minimum (workspace isolation, §9.3).
+# --------------------------------------------------------------------------- #
+
+_WHERE_ESCAPES = [
+    "1=0) OR (1=1",
+    "1=1) /* x */ OR (1=1",
+    "1=1) --",
+    "trace_id IN (SELECT trace_id FROM main.events)",
+    "CAST((SELECT input FROM main.events WHERE trace_id='SECRET_B' LIMIT 1) "
+    "AS INTEGER) = 1",
+    "CAST((SELECT content FROM read_text('/etc/hostname')) AS INTEGER) = 1",
+    "(SELECT count(*) FROM read_blob('/etc/passwd')) > 0",
+    "project_id <> ''",
+]
+
+
+def _call_error(url: str, key: str, tool: str, args: dict[str, Any]) -> str:
+    async def go() -> None:
+        async with _client(url, key) as client:
+            await client.call_tool(tool, args)
+
+    with pytest.raises(Exception) as exc:  # noqa: PT011 - fastmcp ToolError
+        _run(go())
+    return str(exc.value)
+
+
+@pytest.mark.parametrize("where", _WHERE_ESCAPES)
+def test_list_traces_where_cannot_escape_project(
+    server_url: str, env: Env, where: str
+) -> None:
+    hostname = socket.gethostname()
+    for key in (env.key_a, env.viewer_key_a):
+        message = _call_error(
+            server_url, key, "list_traces", {"project": env.project_a, "where": where}
+        )
+        assert "SECRET_B" not in message.replace(where, "")
+        assert "4711" not in message
+        assert hostname not in message.replace(where, "")
+
+
+def _list_traces(url: str, key: str, project: str, where: str) -> list[str]:
+    async def go() -> list[str]:
+        async with _client(url, key) as client:
+            result = await client.call_tool(
+                "list_traces", {"project": project, "where": where}
+            )
+            return [row["trace_id"] for row in result.structured_content["result"]]  # type: ignore[index]  # fastmcp wraps list results
+
+    return _run(go())
+
+
+def test_list_traces_where_allowed_filters_still_work(
+    server_url: str, env: Env
+) -> None:
+    for where in (
+        "1=1",
+        "status = 'error'",
+        "total_tokens > 10 AND model IS NULL",
+        "lower(name) LIKE 'gen%' AND trace_id IN ('t1', 't2')",
+    ):
+        assert _list_traces(server_url, env.key_a, env.project_a, where) == ["t1"], where
+
+
+def test_list_traces_engine_error_is_not_echoed(server_url: str, env: Env) -> None:
+    # Grammatically allowed but fails at the engine (type mismatch): the raw
+    # DuckDB message must not reach the caller.
+    message = _call_error(
+        server_url,
+        env.key_a,
+        "list_traces",
+        {"project": env.project_a, "where": "start_time = 'not-a-time'"},
+    )
+    assert "invalid where filter" in message
+    assert "Conversion Error" not in message
+
+
+def test_unknown_and_foreign_project_errors_are_indistinguishable(
+    server_url: str, env: Env
+) -> None:
+    foreign = _call_error(
+        server_url, env.key_a, "list_traces", {"project": env.project_b}
+    )
+    unknown = _call_error(server_url, env.key_a, "list_traces", {"project": "nope"})
+    assert "not in workspace" in foreign.lower()
+    assert unknown.replace("nope", env.project_b) == foreign
+
+
+def test_tool_errors_are_clean(server_url: str, env: Env) -> None:
+    missing = _call_error(
+        server_url, env.key_a, "get_insight", {"project": env.project_a, "insight_id": "x"}
+    )
+    assert "no insight" in missing
+    assert "('" not in missing
+
+    huge = _call_error(
+        server_url,
+        env.key_a,
+        "get_cost_by",
+        {"project": env.project_a, "group_by": ["model"], "window": "99999999999w"},
+    )
+    assert "invalid window" in huge
+    near_max = _call_error(
+        server_url,
+        env.key_a,
+        "list_insights",
+        {"project": env.project_a, "since": "999999999d"},
+    )
+    assert "invalid window" in near_max
+
+    for tool, extra in (
+        ("list_traces", {}),
+        ("search_traces", {"query": "x"}),
+        ("list_insights", {}),
+    ):
+        message = _call_error(
+            server_url, env.key_a, tool, {"project": env.project_a, "limit": -1, **extra}
+        )
+        assert "limit must be >= 0" in message
+        assert "Binder Error" not in message

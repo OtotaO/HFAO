@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from hfao.mcp_server.auth import AuthError, authorize_project, require_identity
+from hfao.mcp_server.where import validate_where_fragment
 from hfao.schema.scores import Score
 
 if TYPE_CHECKING:
@@ -59,7 +60,24 @@ def parse_window(window: str) -> timedelta:
     if not match:
         raise ValueError(f"invalid window: {window!r} (expected e.g. 5m, 24h, 7d)")
     qty, unit = int(match.group(1)), match.group(2)
-    return timedelta(**{_WINDOW_UNITS[unit]: qty})
+    try:
+        return timedelta(**{_WINDOW_UNITS[unit]: qty})
+    except OverflowError as exc:
+        raise ValueError(f"invalid window: {window!r} (too large)") from exc
+
+
+def _window_start(window: str) -> datetime:
+    """``now - parse_window(window)``, turning datetime underflow into ValueError."""
+    delta = parse_window(window)
+    try:
+        return datetime.now(timezone.utc) - delta
+    except OverflowError as exc:
+        raise ValueError(f"invalid window: {window!r} (too large)") from exc
+
+
+def _check_limit(limit: int) -> None:
+    if limit < 0:
+        raise ValueError("limit must be >= 0")
 
 
 def _builtins(value: Any) -> Any:
@@ -86,9 +104,20 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         project: str, where: str = "1=1", limit: int = 25
     ) -> list[dict[str, Any]]:
         """List trace summaries for a project. ``where`` is a SQL WHERE
-        fragment; the backend enforces project scoping."""
+        fragment over the project's observation columns; the backend enforces
+        project scoping and :mod:`hfao.mcp_server.where` keeps the fragment
+        inside a small allow-listed grammar (no subqueries, no functions
+        beyond lower/upper/coalesce, balanced parentheses)."""
         authorize_project(control, project)
-        return backend.list_traces(project, where_sql=where, limit=limit)
+        _check_limit(limit)
+        validate_where_fragment(where)
+        try:
+            return backend.list_traces(project, where_sql=where, limit=limit)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            # Never echo raw engine errors: they can carry row contents.
+            raise ValueError("invalid where filter") from exc
 
     @mcp.tool
     def get_trace(project: str, trace_id: str) -> dict[str, Any]:
@@ -109,6 +138,7 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     ) -> list[dict[str, Any]]:
         """Keyword search over trace input/output bodies and span names."""
         authorize_project(control, project)
+        _check_limit(limit)
         return backend.search_traces_text(project, query, limit=limit)
 
     @mcp.tool
@@ -134,7 +164,7 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     ) -> list[dict[str, Any]]:
         """Recent DECISIVE_ERROR edges across the project, ranked by confidence."""
         authorize_project(control, project)
-        cutoff = datetime.now(timezone.utc) - parse_window(since)
+        cutoff = _window_start(since)
         sql = (
             "SELECT trace_id, source_observation_id, target_observation_id, "
             "confidence, method, evidence, replay_supported, computed_at "
@@ -252,10 +282,11 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         """Cost rollup grouped by any subset of
         (date, user_id, agent_id, model, prompt_name)."""
         authorize_project(control, project)
+        date_from = _window_start(window)
         now = datetime.now(timezone.utc)
         return backend.cost_rollup(
             project,
-            date_from=now - parse_window(window),
+            date_from=date_from,
             date_to=now,
             group_by=group_by,
         )
@@ -274,7 +305,8 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         critical}`` and filters by the severity ladder.
         """
         authorize_project(control, project)
-        since_iso = (datetime.now(timezone.utc) - parse_window(since)).isoformat()
+        _check_limit(limit)
+        since_iso = _window_start(since).isoformat()
         return control.list_insights(
             project_id=project,
             since=since_iso,
@@ -286,7 +318,10 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     def get_insight(project: str, insight_id: str) -> dict[str, Any]:
         """Fetch one insight by id."""
         authorize_project(control, project)
-        return control.get_insight(project_id=project, insight_id=insight_id)
+        try:
+            return control.get_insight(project_id=project, insight_id=insight_id)
+        except KeyError as exc:
+            raise ValueError(f"no insight {insight_id!r} in {project}") from exc
 
     @mcp.tool
     def list_subscriptions(project: str) -> list[dict[str, Any]]:
