@@ -33,7 +33,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from hfao.schema.insights import SEVERITY_RANK, InsightSeverity
+from hfao.schema.insights import SEVERITY_RANK, Insight, InsightSeverity
 
 if TYPE_CHECKING:
     from hfao.compute.monitor import WebhookFn
@@ -147,13 +147,17 @@ def _resolve_auto_subscriber(
     raw_subscriber_id: str,
     control: ControlPlane,
     workspace_id: str | None,
+    project_id: str,
 ) -> str | None:
     """Translate ``auto:<scheme>:<arg>`` into a concrete identifier.
 
     Supported schemes:
 
       * ``auto:prompt_owner:<prompt_name>`` — latest
-        ``create_prompt_version`` actor on the named prompt.
+        ``create_prompt_version`` actor on the named prompt **in the
+        routed project** (audit targets are ``<project_id>/<name>@v<n>``;
+        the match is anchored at the start of the target and literal, so
+        project ``demo`` never resolves ``my-demo``'s author).
 
     Returns ``None`` when the auto-id can't be resolved (no audit history,
     unknown scheme, missing workspace) — the router skips that subscription
@@ -169,7 +173,7 @@ def _resolve_auto_subscriber(
         actor = control.latest_audit_actor(
             workspace_id=workspace_id,
             action="create_prompt_version",
-            target_contains=f"/{arg}@",
+            target_prefix=f"{project_id}/{arg}@",
         )
         if actor:
             return f"user:{actor}"
@@ -197,6 +201,36 @@ class InsightRouter:
     control: ControlPlane
     webhook: WebhookFn | None = None
     agent_dispatcher: AgentDispatcher = field(default_factory=NoOpAgentDispatcher)
+
+    def route(
+        self, insight: Insight, *, workspace_id: str | None = None
+    ) -> list[Delivery]:
+        """SPEC §16 Q-19 (b) entry point: route an :class:`Insight` struct.
+
+        Delegates to :meth:`route_insight` with the same payload shape the
+        :class:`hfao.compute.anomaly.AnomalyEngine` sends. ``workspace_id``
+        is needed only for ``auto:prompt_owner:…`` subscribers.
+        """
+        result = self.route_insight(
+            project_id=insight.project_id,
+            kind=insight.kind,
+            signal_name=insight.signal_name,
+            severity=insight.severity,
+            payload={
+                "insight_id": insight.id,
+                "project_id": insight.project_id,
+                "kind": insight.kind,
+                "signal_name": insight.signal_name,
+                "severity": insight.severity,
+                "summary": insight.summary,
+                "baseline_value": insight.baseline_value,
+                "current_value": insight.current_value,
+                "confidence": insight.confidence,
+                "observed_at": insight.observed_at.isoformat(),
+            },
+            workspace_id=workspace_id,
+        )
+        return result.deliveries
 
     def route_insight(
         self,
@@ -236,6 +270,7 @@ class InsightRouter:
                 raw_subscriber_id=str(sub["subscriber_id"]),
                 control=self.control,
                 workspace_id=workspace_id,
+                project_id=project_id,
             )
             if subscriber_id is None:
                 continue
@@ -251,16 +286,22 @@ class InsightRouter:
             if delivery.subscriber_kind in ("role", "user") and channels:
                 webhook_fn = self._resolve_webhook()
                 for url in channels:
-                    ok, err = webhook_fn(url, payload)
+                    try:
+                        ok, err = webhook_fn(url, payload)
+                    except Exception as exc:  # noqa: BLE001 — one channel must not skip the rest
+                        ok, err = False, f"{type(exc).__name__}: {exc}"
                     if not ok:
                         webhook_failures.append(
                             f"{delivery.subscription_id}:{url}: {err or 'delivery failed'}"
                         )
             # Agent dispatch.
             if delivery.subscriber_kind == "agent":
-                ok, err = self.agent_dispatcher.dispatch(
-                    agent_id=subscriber_id, payload=payload
-                )
+                try:
+                    ok, err = self.agent_dispatcher.dispatch(
+                        agent_id=subscriber_id, payload=payload
+                    )
+                except Exception as exc:  # noqa: BLE001 — one agent must not skip the rest
+                    ok, err = False, f"{type(exc).__name__}: {exc}"
                 if not ok:
                     agent_failures.append(
                         f"{delivery.subscription_id}:{subscriber_id}: "
