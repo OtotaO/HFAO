@@ -19,6 +19,7 @@ import msgspec
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage._where import assert_where_fragment
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
@@ -91,7 +92,7 @@ class DuckDBBackend:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        _assert_where_fragment(where_sql)
+        assert_where_fragment(where_sql)
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -102,8 +103,10 @@ class DuckDBBackend:
                bool_or(status = 'error') AS has_error,
                any_value(session_id) AS session_id,
                any_value(user_id) AS user_id
-        FROM events_current
-        WHERE project_id = ? AND ({where_sql})
+        FROM (
+            SELECT * FROM events_current WHERE project_id = ?
+        ) AS events_current
+        WHERE ({where_sql})
         GROUP BY trace_id
         ORDER BY first_start DESC
         LIMIT ? OFFSET ?
@@ -308,13 +311,6 @@ class DuckDBBackend:
             cur = self._con.execute(scoped)
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
-
-
-def _assert_where_fragment(where_sql: str) -> None:
-    if ";" in where_sql:
-        raise PermissionError("Semicolons are not allowed in where_sql")
-    if _FORBIDDEN_READONLY.search(where_sql):
-        raise PermissionError("Write/DDL keywords are not allowed in where_sql")
 
 
 def _assert_read_only(sql: str) -> None:

@@ -168,3 +168,97 @@ def test_trace_chat_rendered_html_has_balanced_details() -> None:
     assert "<script>" not in text
     outside_fences = re.sub(r"(`{3,})[^\n]*\n.*?\n\1", "", text, flags=re.S)
     assert outside_fences.count("<details>") == outside_fences.count("</details>") == 1
+
+
+# ---- Traces tab where_sql: project isolation + no file / env reads ----------
+
+
+def test_traces_where_sql_cannot_escape_project(cockpit_env: Path) -> None:
+    from datetime import datetime, timezone
+
+    from hfao.schema.events import Observation
+    from hfao.storage.duckdb_backend import DuckDBBackend
+
+    backend = DuckDBBackend(cockpit_env / "hfao.duckdb")
+    backend.init_schema()
+    now = datetime.now(timezone.utc)
+    events = [
+        Observation(
+            observation_id=f"{proj}-o{i}",
+            trace_id=f"{proj}-t{i}",
+            project_id=proj,
+            type="SPAN",
+            name="s",
+            start_time=now,
+            ingested_at=now,
+        )
+        for proj in ("ac10", "secret-tenant")
+        for i in range(3)
+    ]
+    backend.write_events(events)
+    backend.close()
+
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    leaked = "1=1) OR (project_id = 'secret-tenant'"
+    try:
+        rows = cockpit.cockpit_traces_table("ac10", leaked)
+    except PermissionError:
+        rows = []
+    assert all(r[0].startswith("ac10-") for r in rows)
+    # A balanced OR is accepted but still cannot see the other project.
+    rows = cockpit.cockpit_traces_table("ac10", "1=1 OR project_id = 'secret-tenant'")
+    assert sorted(r[0] for r in rows) == ["ac10-t0", "ac10-t1", "ac10-t2"]
+    # Literals that merely contain keywords stay usable.
+    assert cockpit.cockpit_traces_table("ac10", "name <> 'select -- from'") != []
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "(SELECT count(*) FROM read_text('/etc/hostname')) > 0",
+        "getenv('HOME') LIKE '/%'",
+        '"getenv"(\'HOME\') IS NOT NULL',
+        "name = $$'$$ OR getenv('HOME') LIKE '/%' OR $$'$$",
+        "name = 'a\\'' OR file('x') OR ''",
+        "trace_id IN (SELECT trace_id FROM main.events)",
+        "main.events.project_id IS NOT NULL",
+        "1=1) OR (1=1",
+        "1=1 -- trailing",
+        "1=1 UNION ALL SELECT 1",
+        "url('http://x', 'CSV', 'a String') IS NOT NULL",
+    ],
+)
+def test_where_fragment_rejects_escapes(fragment: str) -> None:
+    from hfao.storage._where import assert_where_fragment
+
+    with pytest.raises(PermissionError):
+        assert_where_fragment(fragment)
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "1=1",
+        "status = 'error'",
+        "status = 'error' AND model LIKE 'gpt-%'",
+        "total_cost_usd > 0.5 AND metadata['k'] = 'v'",
+        "name IN ('a', 'b''c', 'select from')",
+    ],
+)
+def test_where_fragment_accepts_plain_predicates(fragment: str) -> None:
+    from hfao.storage._where import assert_where_fragment
+
+    assert_where_fragment(fragment)
+
+
+def test_where_sql_file_read_blocked_end_to_end(cockpit_env: Path) -> None:
+    secret = cockpit_env / "secret.txt"
+    secret.write_text("TOPSECRET")
+    _seed(cockpit_env, count=2)
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    with pytest.raises(PermissionError):
+        cockpit.cockpit_traces_table(
+            "ac10",
+            f"(SELECT count(*) FROM read_text('{secret}') "
+            "WHERE content LIKE 'TOPSECRET%') > 0",
+        )

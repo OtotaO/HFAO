@@ -24,6 +24,7 @@ import msgspec
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage._where import assert_where_fragment
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "clickhouse.sql"
 
@@ -189,7 +190,7 @@ class ClickHouseBackend:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        _assert_where_fragment(where_sql)
+        assert_where_fragment(where_sql)
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -200,8 +201,10 @@ class ClickHouseBackend:
                max(status = 'error') AS has_error,
                any(session_id) AS session_id,
                any(user_id) AS user_id
-        FROM events FINAL
-        WHERE project_id = %(p)s AND ({where_sql})
+        FROM (
+            SELECT * FROM events FINAL WHERE project_id = %(p)s
+        ) AS events
+        WHERE ({where_sql})
         GROUP BY trace_id
         ORDER BY first_start DESC
         LIMIT {int(limit)} OFFSET {int(offset)}
@@ -391,13 +394,6 @@ def parse_dsn(dsn: str) -> dict[str, Any]:
 def _split_ddl(text: str) -> list[str]:
     parts = [p.strip() for p in text.split(";")]
     return [p for p in parts if p]
-
-
-def _assert_where_fragment(where_sql: str) -> None:
-    if ";" in where_sql:
-        raise PermissionError("Semicolons are not allowed in where_sql")
-    if _FORBIDDEN_READONLY.search(where_sql):
-        raise PermissionError("Write/DDL keywords are not allowed in where_sql")
 
 
 def _assert_read_only(sql: str) -> None:
