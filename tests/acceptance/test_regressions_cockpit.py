@@ -353,6 +353,36 @@ def test_ask_hfao_trace_reference_wins_over_keywords(cockpit_env: Path) -> None:
         assert cockpit.cockpit_ask_hfao("ac10", q).startswith("Trace `abc123`"), q
 
 
+def test_ask_hfao_plain_words_after_trace_are_not_ids(cockpit_env: Path) -> None:
+    """'which trace failed?' must reach the failures branch, not look up a
+    trace called 'failed' (a plain word is only an id if it exists)."""
+    _write_trace(cockpit_env, "failing1", ["error", "ok"])
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    for q in (
+        "which trace failed?",
+        "why did the last trace fail",
+        "most expensive trace today",
+        "show the trace tree",
+    ):
+        answer = cockpit.cockpit_ask_hfao("ac10", q)
+        assert not answer.startswith("No trace `"), (q, answer)
+    assert "`failing1`" in cockpit.cockpit_ask_hfao("ac10", "which trace failed?")
+    assert "`failing1`" in cockpit.cockpit_ask_hfao("ac10", "why did the last trace fail")
+
+
+def test_ask_hfao_id_like_or_existing_trace_refs_still_resolve(cockpit_env: Path) -> None:
+    _write_trace(cockpit_env, "checkout", ["ok"])
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    # an existing all-letters id is still looked up
+    assert cockpit.cockpit_ask_hfao("ac10", "show trace checkout").startswith(
+        "Trace `checkout`"
+    )
+    # an id-shaped token that does not exist reports "not found"
+    assert cockpit.cockpit_ask_hfao("ac10", "show trace zz-404").startswith(
+        "No trace `zz-404`"
+    )
+
+
 def test_ask_hfao_failures_report_whole_trace_spans(cockpit_env: Path) -> None:
     _write_trace(cockpit_env, "failing1", ["error", "ok", "ok"])
     cockpit = importlib.import_module("apps.cockpit.cockpit")

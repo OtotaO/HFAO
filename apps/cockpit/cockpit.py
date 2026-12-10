@@ -882,11 +882,37 @@ _TRACE_REF_STOPWORDS = frozenset(
 )
 
 
-def _trace_ref(text: str) -> str | None:
-    """Return the trace id named by ``trace <id>`` anywhere in ``text``."""
-    for m in _TRACE_REF_RE.finditer(text):
-        candidate = m.group(1)
-        if candidate.lower() not in _TRACE_REF_STOPWORDS:
+def _trace_ref_candidates(text: str) -> list[str]:
+    """Return the tokens following ``trace`` in ``text`` (stopwords removed)."""
+    return [
+        m.group(1)
+        for m in _TRACE_REF_RE.finditer(text)
+        if m.group(1).lower() not in _TRACE_REF_STOPWORDS
+    ]
+
+
+def _looks_like_trace_id(token: str) -> bool:
+    """An id-shaped token: contains a digit, hyphen or underscore.
+
+    Plain words ('failed', 'today', 'tree') are ordinary English after
+    "trace" far more often than they are trace ids.
+    """
+    return any(ch.isdigit() or ch in "-_" for ch in token)
+
+
+def _trace_ref(backend: StorageBackend, project: str, text: str) -> str | None:
+    """Return the trace id named by ``trace <id>`` anywhere in ``text``.
+
+    A candidate that exists in the project always wins. Otherwise only an
+    id-shaped candidate is treated as a lookup (so a typo'd id still gets
+    "No trace ..."); plain words fall through to the keyword intents.
+    """
+    candidates = _trace_ref_candidates(text)
+    for candidate in candidates:
+        if backend.get_trace(project, candidate):
+            return candidate
+    for candidate in candidates:
+        if _looks_like_trace_id(candidate):
             return candidate
     return None
 
@@ -906,7 +932,7 @@ def cockpit_ask_hfao(project: str, question: str) -> str:
     lower = text.lower()
     try:
         with _open_backend() as backend:
-            trace_id = _trace_ref(text)
+            trace_id = _trace_ref(backend, project, text)
             if trace_id is not None:
                 return _ask_trace(backend, project, trace_id)
             if any(k in lower for k in ("fail", "error", "decisive")):
