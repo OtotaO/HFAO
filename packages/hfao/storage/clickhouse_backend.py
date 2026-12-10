@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -317,24 +317,33 @@ class ClickHouseBackend:
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:
-        """ALTER TABLE DELETE — ClickHouse's lightweight mutation path."""
-        import contextlib
+        """Delete rows older than ``before`` (§6.4) via ``ALTER TABLE ...
+        DELETE`` mutations (asynchronous, not the lightweight ``DELETE FROM``).
 
-        before_iso = before.strftime("%Y-%m-%d %H:%M:%S")
-        for table, column in (
-            ("events", "start_time"),
-            ("scores", "timestamp"),
-            ("causal_edges", "computed_at"),
-        ):
-            with contextlib.suppress(Exception):
-                self._client.command(
-                    f"ALTER TABLE {table} DELETE WHERE project_id = "
-                    f"'{project_id}' AND {column} < toDateTime64('{before_iso}', 3)"
+        Returns per-table counts of rows matched when the mutation was
+        submitted; ClickHouse applies the mutation in the background. Errors
+        propagate so the retention worker records them per project.
+        """
+        if before.tzinfo is not None:
+            before = before.astimezone(timezone.utc)
+        params = {"p": project_id, "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}
+        counts: dict[str, int] = {}
+        with self._lock:
+            for table, column in (
+                ("events", "start_time"),
+                ("scores", "timestamp"),
+                ("causal_edges", "computed_at"),
+            ):
+                where = f"project_id = %(p)s AND {column} < toDateTime64(%(b)s, 3)"
+                pre = self._client.query(
+                    f"SELECT count() FROM {table} WHERE {where}", parameters=params
                 )
-        # ClickHouse mutations are async; the row-count response is not
-        # meaningful synchronously. Return zeros to keep the protocol
-        # contract honest: callers should not rely on the count here.
-        return {"events": 0, "scores": 0, "causal_edges": 0}
+                rows = pre.result_rows
+                counts[table] = int(rows[0][0]) if rows else 0
+                self._client.command(
+                    f"ALTER TABLE {table} DELETE WHERE {where}", parameters=params
+                )
+        return counts
 
     def refresh_cost_rollup(self) -> int:
         """No-op: ``cost_daily_mv`` is a ``SummingMergeTree`` materialized view

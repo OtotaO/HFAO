@@ -36,8 +36,10 @@ _FORBIDDEN_READONLY = frozenset(
 # Instance hardening (§13.5): user SQL reaches this connection through
 # execute_readonly_sql and the list_traces where_sql fragment, so the engine
 # must not be able to touch the filesystem or the network, nor fetch
-# extensions.
+# extensions. TimeZone is pinned so aware datetimes are stored as UTC
+# wall-clock in the TIMESTAMP columns regardless of the host zone (§4.2).
 _CONNECTION_SETUP = (
+    "SET TimeZone='UTC'",
     "SET autoinstall_known_extensions=false",
     "SET autoload_known_extensions=false",
     "SET enable_external_access=false",
@@ -234,6 +236,7 @@ class DuckDBBackend:
         safe_path = out_path.replace("'", "''")
         writer = duckdb.connect(":memory:")
         try:
+            writer.execute("SET TimeZone='UTC'")
             writer.execute(_DDL_PATH.read_text())
             writer.executemany(
                 f"INSERT INTO events VALUES ({', '.join(['?'] * len(rows[0]))})",
@@ -278,8 +281,10 @@ class DuckDBBackend:
         Idempotent: deletes and re-inserts the whole table; safe to call from
         a periodic worker (60s cadence per §8.3).
         """
-        sql = """
-        DELETE FROM cost_daily;
+        # GROUP BY the projected (COALESCEd) keys so NULL and '' fold into the
+        # single '' sentinel group; grouping on the raw columns produced two
+        # groups with the same projected key and a PK violation.
+        insert_sql = """
         INSERT INTO cost_daily
         SELECT project_id,
                CAST(start_time AS DATE) AS date,
@@ -291,10 +296,18 @@ class DuckDBBackend:
                SUM(total_tokens)         AS total_tokens,
                COUNT(*)                  AS call_count
         FROM events_current
-        GROUP BY project_id, date, user_id, agent_id, model, prompt_name;
+        GROUP BY 1, 2, 3, 4, 5, 6
         """
         with self._lock:
-            self._con.execute(sql)
+            # Atomic rebuild: a failed INSERT must not leave cost_daily empty.
+            self._con.execute("BEGIN TRANSACTION")
+            try:
+                self._con.execute("DELETE FROM cost_daily")
+                self._con.execute(insert_sql)
+            except BaseException:
+                self._con.execute("ROLLBACK")
+                raise
+            self._con.execute("COMMIT")
             cur = self._con.execute("SELECT count() FROM cost_daily")
             row = cur.fetchone()
         return int(row[0]) if row else 0

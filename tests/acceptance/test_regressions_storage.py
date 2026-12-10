@@ -387,3 +387,159 @@ def test_parquet_export_matches_events_schema(tmp_path: Path, file_backed: bool)
         reopened.write_events([_obs("p1", "t9")])
         assert reopened.list_traces("p1", where_sql="trace_id = 't9'")
         reopened.close()
+
+
+# --------------------------------------------------------------------------- #
+# Timestamps are stored as UTC regardless of the host time zone
+# --------------------------------------------------------------------------- #
+
+_TZ_PROBE = """
+from datetime import datetime, timezone
+from hfao.schema.causal import CausalEdge
+from hfao.schema.events import Observation
+from hfao.schema.scores import Score
+from hfao.storage.duckdb_backend import DuckDBBackend
+
+t0 = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+b = DuckDBBackend(":memory:")
+b.init_schema()
+b.write_events([Observation(project_id="p1", trace_id="t1", observation_id="o1",
+    name="n", type="SPAN", start_time=t0, ingested_at=t0, event_version=1)])
+b.write_scores([Score(project_id="p1", trace_id="t1", name="q", value=1.0,
+    source="ANNOTATION", timestamp=t0)])
+b.write_causal_edges([CausalEdge(project_id="p1", trace_id="t1",
+    source_observation_id="a", target_observation_id="b", edge_type="HANDOFF",
+    confidence=0.5, method="STATIC", evidence="", replay_supported=False,
+    computed_at=t0)])
+naive = datetime(2026, 4, 1, 12, 0)
+assert b.get_trace("p1", "t1")[0].start_time.replace(tzinfo=None) == naive
+assert b.get_scores("p1", "t1")[0].timestamp.replace(tzinfo=None) == naive
+assert b.get_causal_edges("p1", "t1")[0].computed_at.replace(tzinfo=None) == naive
+n = b.execute_readonly_sql("p1",
+    "SELECT count(*) AS n FROM events WHERE start_time >= TIMESTAMP '2026-04-01 11:59:00'")
+assert n == [{"n": 1}], n
+print("ok")
+"""
+
+
+def test_duckdb_timestamps_are_utc_on_non_utc_host() -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "TZ": "America/New_York"}
+    proc = subprocess.run(
+        [sys.executable, "-c", _TZ_PROBE],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"
+
+
+# --------------------------------------------------------------------------- #
+# Cost rollup: NULL and '' fold into one sentinel group; rebuild is atomic
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("field", ["user_id", "agent_id", "model", "prompt_name"])
+def test_cost_rollup_folds_null_and_empty_keys(field: str) -> None:
+    b = DuckDBBackend(":memory:")
+    b.init_schema()
+    base = _obs("p1", "t1", "o1")
+    fields = {f: getattr(base, f) for f in base.__struct_fields__}
+    b.write_events(
+        [
+            Observation(**{**fields, "observation_id": "a", field: None}),
+            Observation(**{**fields, "observation_id": "b", field: ""}),
+        ]
+    )
+    assert b.refresh_cost_rollup() == 1
+    rows = b.cost_rollup(
+        "p1", date_from=_T0 - timedelta(days=1), date_to=_T0 + timedelta(days=1),
+        group_by=[field],
+    )
+    assert rows == [
+        {field: "", "total_cost_usd": 2.0, "total_tokens": 20, "call_count": 2}
+    ]
+
+
+def test_cost_rollup_failed_rebuild_keeps_previous_rows() -> None:
+    b = DuckDBBackend(":memory:")
+    b.init_schema()
+    b.write_events([_obs("p1", "t1")])
+    assert b.refresh_cost_rollup() == 1
+    lo, hi = _T0 - timedelta(days=1), _T0 + timedelta(days=1)
+    before = b.cost_rollup("p1", date_from=lo, date_to=hi, group_by=["date"])
+    assert before
+    b._con.execute("DROP VIEW events_current")  # noqa: SLF001 — force INSERT failure
+    with pytest.raises(duckdb.Error):
+        b.refresh_cost_rollup()
+    assert b.cost_rollup("p1", date_from=lo, date_to=hi, group_by=["date"]) == before
+
+
+# --------------------------------------------------------------------------- #
+# ClickHouse purge_old (stub client, no server)
+# --------------------------------------------------------------------------- #
+
+
+class _StubResult:
+    def __init__(self, n: int) -> None:
+        self.result_rows = [(n,)]
+
+
+class _StubClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def query(self, sql: str, parameters: dict[str, object]) -> _StubResult:
+        self.calls.append((sql, parameters))
+        return _StubResult(3)
+
+    def command(self, sql: str, parameters: dict[str, object]) -> None:
+        self.calls.append((sql, parameters))
+        if self.fail:
+            raise RuntimeError("mutation rejected")
+
+
+def _stub_ch(client: _StubClient) -> chb.ClickHouseBackend:
+    import threading
+
+    b = object.__new__(chb.ClickHouseBackend)
+    b._client = client  # noqa: SLF001
+    b._lock = threading.RLock()  # noqa: SLF001
+    return b
+
+
+def test_clickhouse_purge_binds_params_and_returns_counts() -> None:
+    client = _StubClient()
+    payload = "x' OR '1'='1"
+    before = datetime(2026, 4, 1, 21, 0, 0, tzinfo=timezone(timedelta(hours=9)))
+    counts = _stub_ch(client).purge_old(payload, before=before)
+    assert counts == {"events": 3, "scores": 3, "causal_edges": 3}
+    alters = [c for c in client.calls if c[0].startswith("ALTER TABLE")]
+    assert len(alters) == 3
+    for sql, params in client.calls:
+        assert payload not in sql
+        assert params["p"] == payload
+        assert params["b"] == "2026-04-01 12:00:00.000"  # UTC instant
+
+
+def test_clickhouse_purge_propagates_errors_to_retention(tmp_path: Path) -> None:
+    from hfao.compute.retention import run_once
+    from hfao.storage.control_plane import ControlPlane
+
+    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+    cp.init_schema()
+    ws = cp.create_workspace(slug="acme", name="Acme")
+    cp.create_project_with_id(
+        project_id="p1", workspace_id=ws["id"], slug="p1", name="p1"
+    )
+    cp.upsert_retention_policy(project_id="p1", hot_days=10)
+    b = _stub_ch(_StubClient(fail=True))
+    with pytest.raises(RuntimeError):
+        b.purge_old("p1", before=_T0)
+    result = run_once(b, cp, now=_T0)
+    assert "p1" not in result.per_project
+    assert len(result.errors) == 1 and result.errors[0].startswith("p1:")
+    cp.close()
