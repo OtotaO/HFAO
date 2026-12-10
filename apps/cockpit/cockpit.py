@@ -865,6 +865,18 @@ def cockpit_ask_hfao(project: str, question: str) -> str:
         return f"Sorry, that lookup failed: `{exc!s}`"
 
 
+def ask_hfao_history(
+    project: str, message: str, history: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Append one Ask HFAO exchange to a Gradio 6 messages-format history."""
+    answer = cockpit_ask_hfao(project, message or "")
+    return [
+        *(history or []),
+        {"role": "user", "content": message or ""},
+        {"role": "assistant", "content": answer},
+    ]
+
+
 def _format_trace_rows(header: str, rows: list[dict[str, Any]]) -> str:
     lines = [header]
     for r in rows[:10]:
@@ -886,7 +898,9 @@ def _obs_to_dict(obs: Observation) -> dict[str, Any]:
 def _empty_trace_payload() -> dict[str, Any]:
     return {
         "tree_html": span_tree.render([]),
-        "chat_messages": [(None, "_(select a trace from the Traces tab)_")],
+        "chat_messages": [
+            trace_chat.assistant("_(select a trace from the Traces tab)_")
+        ],
         "scores_table": [],
         "edges_table": [],
         "summary": "no trace selected",
@@ -1461,10 +1475,9 @@ def _build_ask_hfao_tab(project: gr.Dropdown) -> None:
     msg = gr.Textbox(label="Ask HFAO", placeholder="failures · cost · trace <id>")
 
     def _respond(
-        message: str, history: list[tuple[str, str]], p: str
-    ) -> tuple[str, list[tuple[str, str]]]:
-        answer = cockpit_ask_hfao(p, message or "")
-        return "", [*(history or []), (message or "", answer)]
+        message: str, history: list[dict[str, Any]] | None, p: str
+    ) -> tuple[str, list[dict[str, Any]]]:
+        return "", ask_hfao_history(p, message, history)
 
     msg.submit(
         _respond,

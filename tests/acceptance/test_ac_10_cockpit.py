@@ -121,11 +121,14 @@ def test_trace_detail_renders_tool_accordion(cockpit_env: Path) -> None:
     # Find a trace whose root observation is a GENERATION (the synthetic
     # ingest emits multiple op kinds; we only need one that maps to the
     # ✨ generation accordion to validate the chat renderer).
-    chat_with_badge: list[tuple[str | None, str | None]] = []
+    chat_with_badge: list[dict[str, str]] = []
     for row in rows:
         detail = cockpit.cockpit_trace_detail("ac10", row[0])
         assert "hfao-span-tree" in detail["tree_html"]
-        if any(a and "✨" in a for _u, a in detail["chat_messages"]):
+        if any(
+            m["role"] == "assistant" and "✨" in m["content"]
+            for m in detail["chat_messages"]
+        ):
             chat_with_badge = detail["chat_messages"]
             break
     assert chat_with_badge, "no GENERATION trace found; chat badge missing"
@@ -202,7 +205,7 @@ def test_trace_chat_handles_handoff_and_guardrail() -> None:
             },
         ]
     )
-    rendered = "\n".join(m for _u, m in msgs if m)
+    rendered = "\n".join(m["content"] for m in msgs if m["role"] == "assistant")
     assert "◆ **agent**" in rendered
     assert "→ **handoff** → `billing-agent`" in rendered
     assert "⛨ **guardrail**: `content_filter` (triggered=True)" in rendered
