@@ -396,3 +396,53 @@ def test_live_tail_truncates_before_escaping() -> None:
     assert f'<span class="hfao-session">{_html.escape("a" + "<" * 23)}</span>' in row
     tid_cell = row.split('class="hfao-tid">', 1)[1].split("</span>", 1)[0]
     assert re.search(r"&(?!amp;|lt;|gt;|quot;|#x27;)", tid_cell) is None
+
+
+# ---- span tree: cycles, deep chains, orphans next to a real root ------------
+
+
+def _span(oid: str, parent: str | None, name: str, t: int = 0) -> dict[str, Any]:
+    return {
+        "observation_id": oid,
+        "parent_observation_id": parent,
+        "name": name,
+        "type": "SPAN",
+        "status": "ok",
+        "start_time": f"2026-04-26T12:{t // 60:02d}:{t % 60:02d}",
+    }
+
+
+def test_span_tree_self_parent_and_cycle_render() -> None:
+    from apps.cockpit.components import span_tree
+
+    assert "SELFPARENT" in span_tree.render([_span("a", "a", "SELFPARENT")])
+    html_out = span_tree.render([_span("a", "b", "CYC_A"), _span("b", "a", "CYC_B", 1)])
+    assert html_out.count("CYC_A") == 1
+    assert html_out.count("CYC_B") == 1
+
+
+def test_span_tree_deep_chain_no_recursion_error() -> None:
+    from apps.cockpit.components import span_tree
+
+    chain = [_span("n0", None, "N0")] + [
+        _span(f"n{i}", f"n{i - 1}", f"N{i}", i) for i in range(1, 2000)
+    ]
+    out = span_tree.render(chain)
+    assert "N1999<" in out
+    assert out.count("<details") == out.count("</details>") == 1999
+
+
+def test_span_tree_orphan_beside_real_root_rendered_once() -> None:
+    from apps.cockpit.components import span_tree
+
+    out = span_tree.render(
+        [
+            _span("r", None, "ROOT"),
+            _span("c", "r", "CHILD", 1),
+            _span("o", "missing", "ORPHAN", 2),
+        ]
+    )
+    for name in ("ROOT", "CHILD", "ORPHAN"):
+        assert out.count(f">{name}<") == 1, name
+    # The child is nested under an expandable root node.
+    assert out.index("<details") < out.index(">CHILD<")
