@@ -4,10 +4,12 @@ Covers the DuckDB-side subset of §6.7:
 
     - backend write/read round-trip (parity scaffold)
     - readonly_sql rejects writes (§6.7)
-    - readonly_sql enforces project scope (§6.7)
+    - readonly_sql enforces project scope (§6.7), including qualified names
+      and table functions (§13.5)
 
-Retention, redaction, DuckLake warm-tier, and body offload tests live in
-later commits of Week 8 when those modules exist; see §15.2.
+Redaction lives in ``test_ac_6_redaction.py``; retention and body offload
+in their own ``test_ac_6_*`` files. The DuckLake warm-tier sync is deferred
+by §16 Q-13.
 """
 
 from __future__ import annotations
@@ -127,6 +129,15 @@ def test_duckdb_list_traces_rejects_dangerous_where(backend: DuckDBBackend) -> N
         backend.list_traces("p1", where_sql="1=1; DELETE FROM events")
     with pytest.raises(PermissionError):
         backend.list_traces("p1", where_sql="1=1 OR (DROP TABLE events)")
+    # Subqueries that escape the project scope or read files are rejected.
+    backend.write_events([_obs(project_id="p2", trace_id="t2", input="SECRET-P2")])
+    for escape in [
+        "(SELECT count(*) FROM main.events WHERE project_id = 'p2') > 0",
+        "(SELECT count(*) FROM main.events WHERE input LIKE 'SECRET%') > 0",
+        "(SELECT count(*) FROM read_csv('/etc/passwd', header=false)) > 0",
+    ]:
+        with pytest.raises(PermissionError):
+            backend.list_traces("p1", where_sql=escape)
 
 
 def test_duckdb_search_traces_text(backend: DuckDBBackend) -> None:
@@ -198,6 +209,36 @@ def test_readonly_sql_enforces_project_scope(backend: DuckDBBackend) -> None:
         "p1", "SELECT count() AS n FROM events_current WHERE project_id = 'p2'"
     )
     assert leak[0]["n"] == 0
+
+    # Schema/catalog-qualified names must not bypass the project scope:
+    # each either raises PermissionError or sees only p1's rows.
+    for qualified in [
+        "SELECT project_id FROM main.events_current",
+        "SELECT project_id FROM main.events",
+        "SELECT project_id FROM memory.main.events",
+        'SELECT project_id FROM "main"."events"',
+        "SELECT project_id FROM events WHERE trace_id IN "
+        "(SELECT trace_id FROM main.events WHERE project_id = 'p2')",
+    ]:
+        try:
+            rows = backend.execute_readonly_sql("p1", qualified)
+        except PermissionError:
+            continue
+        assert {r["project_id"] for r in rows} <= {"p1"}, qualified
+
+
+def test_readonly_sql_rejects_table_functions(backend: DuckDBBackend) -> None:
+    """§6.7 / §13.5: readonly SQL cannot read files or engine catalogs."""
+    backend.write_events([_obs()])
+    for bad in [
+        "SELECT * FROM read_csv('/etc/passwd', header=false)",
+        "SELECT content FROM read_text('/etc/passwd')",
+        "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM duckdb_tables()",
+        "SELECT * FROM information_schema.tables",
+    ]:
+        with pytest.raises(PermissionError):
+            backend.execute_readonly_sql("p1", bad)
 
 
 def test_readonly_sql_rejects_writes(backend: DuckDBBackend) -> None:
