@@ -114,16 +114,25 @@ def root_callback(
     """HFAO CLI root — hands off to subcommands (dashboard / ingest / query)."""
 
 
-def _resolve_local(env_name: str, value: str, fallback: Path) -> str:
-    """Return ``value`` unless the env var is unset, else a cwd fallback.
+# Appendix A defaults, read off the config model so they cannot drift.
+_APPENDIX_A_DUCKDB_PATH: str = HFAOConfig().duckdb_path
+_APPENDIX_A_BODIES_PATH: str = HFAOConfig().bodies_path
+
+
+def _resolve_local(
+    env_name: str, value: str, default: str, fallback: Path
+) -> str:
+    """Return ``value`` unless it is the untouched Appendix A default.
 
     The Appendix A defaults (``/data/...``) need root on most laptops, so
     the CLI substitutes a cwd-relative path -- but only when the operator
-    did *not* set the variable. An explicit ``HFAO_DUCKDB_PATH=/data/...``
-    (docker-compose sets exactly that) is honoured as-is, so the CLI and
-    the ingest server agree on the file.
+    did *not* set the variable AND the config value still equals that
+    default. An explicit ``HFAO_DUCKDB_PATH=/data/...`` (docker-compose
+    sets exactly that) is honoured as-is, so the CLI and the ingest server
+    agree on the file; so is a programmatically built
+    ``HFAOConfig(duckdb_path=...)`` with any non-default value.
     """
-    if env_name in os.environ:
+    if env_name in os.environ or value != default:
         return value
     return str(fallback)
 
@@ -131,7 +140,10 @@ def _resolve_local(env_name: str, value: str, fallback: Path) -> str:
 def _duckdb_path_for(cfg: HFAOConfig) -> str:
     """Resolve the DuckDB path (``./hfao.duckdb`` unless set explicitly)."""
     return _resolve_local(
-        "HFAO_DUCKDB_PATH", cfg.duckdb_path, Path.cwd() / "hfao.duckdb"
+        "HFAO_DUCKDB_PATH",
+        cfg.duckdb_path,
+        _APPENDIX_A_DUCKDB_PATH,
+        Path.cwd() / "hfao.duckdb",
     )
 
 
@@ -143,7 +155,10 @@ def _bodies_root_for(cfg: HFAOConfig) -> Path:
     """
     return Path(
         _resolve_local(
-            "HFAO_BODIES_PATH", cfg.bodies_path, Path.cwd() / "hfao-bodies"
+            "HFAO_BODIES_PATH",
+            cfg.bodies_path,
+            _APPENDIX_A_BODIES_PATH,
+            Path.cwd() / "hfao-bodies",
         )
     )
 

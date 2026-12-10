@@ -19,7 +19,13 @@ from typing import Any
 
 import hfao
 import pytest
-from hfao.cli import _duckdb_path_for, _export_duckdb_parquet, _synthetic_span, app
+from hfao.cli import (
+    _bodies_root_for,
+    _duckdb_path_for,
+    _export_duckdb_parquet,
+    _synthetic_span,
+    app,
+)
 from hfao.config import HFAOConfig
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_traces
@@ -211,6 +217,38 @@ def test_explicit_duckdb_path_is_honoured(
     assert _duckdb_path_for(HFAOConfig.from_env()) == str(
         isolated_env / "hfao.duckdb"
     )
+
+
+def test_programmatic_cfg_paths_are_honoured_without_env(
+    isolated_env: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # Review finding: with HFAO_DUCKDB_PATH / HFAO_BODIES_PATH unset, an
+    # explicitly built HFAOConfig was ignored in favour of ./hfao.duckdb
+    # (scripts/generate_cli_screenshot.py seeds a temp DB this way).
+    other = tmp_path_factory.mktemp("explicit")
+    cfg = HFAOConfig(
+        duckdb_path=str(other / "explicit.duckdb"),
+        bodies_path=str(other / "bodies"),
+    )
+    assert _duckdb_path_for(cfg) == str(other / "explicit.duckdb")
+    assert _bodies_root_for(cfg) == other / "bodies"
+    # The untouched Appendix A default still falls back to the cwd.
+    assert _bodies_root_for(HFAOConfig()) == isolated_env / "hfao-bodies"
+
+
+def test_render_dashboard_reads_the_configured_duckdb(
+    isolated_env: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    from hfao.cli import render_dashboard
+    from rich.console import Console
+
+    other = tmp_path_factory.mktemp("dash")
+    cfg = HFAOConfig(
+        duckdb_path=str(other / "hfao.duckdb"), bodies_path=str(other / "bodies")
+    )
+    render_dashboard(console=Console(record=True, width=200), cfg=cfg)
+    assert (other / "hfao.duckdb").exists()
+    assert not (isolated_env / "hfao.duckdb").exists()
 
 
 def test_clickhouse_backend_without_dsn_fails_and_creates_no_duckdb(
