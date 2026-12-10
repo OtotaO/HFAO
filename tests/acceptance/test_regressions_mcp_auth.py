@@ -447,3 +447,49 @@ def test_mcp_auth_docstring_matches_wiring() -> None:
     assert "ASGI middleware" not in (mcp_auth.__doc__ or "")
     assert "no consumer yet" in (hf_mod.__doc__ or "")
     assert "No surface" in (oidc_mod.__doc__ or "")
+
+
+# --------------------------------------------------------------------------- #
+# api_keys actor resolution (§13.2): a revoked actor key is reported as
+# revoked, not as belonging to another workspace.
+# --------------------------------------------------------------------------- #
+
+
+def test_revoked_actor_key_is_reported_as_revoked() -> None:
+    control = ControlPlane("sqlite:///:memory:")
+    control.init_schema()
+    ws = control.create_workspace(slug="acme", name="Acme")
+    key = api_keys.issue(
+        control,
+        actor_role="owner",
+        actor_key_id=None,
+        workspace_id=ws["id"],
+        role="admin",
+        name="ops",
+    )
+    api_keys.revoke(
+        control,
+        actor_role="owner",
+        actor_key_id=None,
+        workspace_id=ws["id"],
+        key_id=key.id,
+    )
+    with pytest.raises(api_keys.APIKeyError, match="revoked"):
+        api_keys.issue(
+            control,
+            actor_role="admin",
+            actor_key_id=key.id,
+            workspace_id=ws["id"],
+            role="member",
+            name="after-revoke",
+        )
+    # An id that is not in the workspace keeps the original message.
+    with pytest.raises(api_keys.APIKeyError, match="does not belong to workspace"):
+        api_keys.issue(
+            control,
+            actor_role="admin",
+            actor_key_id="no-such-key",
+            workspace_id=ws["id"],
+            role="member",
+            name="ghost",
+        )
