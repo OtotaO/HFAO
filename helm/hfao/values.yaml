@@ -2,8 +2,9 @@
 #
 # The chart ships two Deployments:
 #
-#   * cockpit  — Gradio cockpit (§10) on :7860 + MCP Streamable HTTP
-#                (§9) on :4319.
+#   * cockpit  — Gradio cockpit (§10) on :7860. Port 4319 is reserved for
+#                MCP Streamable HTTP (§9), which the cockpit image does not
+#                start yet (docs/mcp.md, "Starting it").
 #   * ingest   — Granian OTLP/HTTP (§5.1, §7.1) on :4318.
 #
 # Both wear the same external hot-tier + control-plane configuration
@@ -12,6 +13,10 @@
 
 # Identity overrides — defaults derive resource names from .Release.Name
 # + .Chart.Name. Set to override either piece.
+#
+# No HFAO images are published yet: build docker/cockpit.Dockerfile and
+# docker/ingest.Dockerfile, push them to your registry, and set
+# image.repository/tag and imageIngest.repository/tag.
 nameOverride: ""
 fullnameOverride: ""
 
@@ -22,6 +27,7 @@ image:
 imageIngest:
   repository: ghcr.io/f8n-ai/hfao-ingest
   tag: ""
+  pullPolicy: ""    # defaults to image.pullPolicy
 
 imagePullSecrets: []
 
@@ -37,9 +43,12 @@ judge:
 # point at ClickHouse Cloud / Operator-managed ClickHouse.
 hot:
   backend: clickhouse
-  clickhouseDsn: ""   # e.g. clickhouse://user:pass@clickhouse:9000/hfao
+  # HTTP interface (clickhouse-connect): port 8123, or clickhouses://...:8443
+  # for TLS / ClickHouse Cloud. Not the native-protocol port 9000.
+  clickhouseDsn: ""   # e.g. clickhouse://user:pass@clickhouse:8123/hfao
 
-# Control plane DSN — managed Postgres is the v1 recommendation.
+# Control plane DSN — managed Postgres per §6.1. Not implemented yet:
+# ControlPlane accepts SQLite only (SPEC §16 Q-26, pending).
 control:
   dsn: ""             # e.g. postgresql://hfao:hfao@postgres:5432/hfao_control
 
@@ -47,11 +56,16 @@ control:
 redis:
   url: ""             # e.g. redis://redis:6379/0
 
-# Body offload (§6.6) — S3 / R2 / HF Buckets URI prefix.
+# Body offload (§6.6). Only a local filesystem body store exists (§16 Q-6);
+# an s3:// / r2:// / hf:// value is treated as a local directory name. Use
+# a path on a persistent volume shared by every cockpit and ingest pod
+# (this chart does not mount one; add it yourself).
 bodies:
-  path: ""            # e.g. s3://hfao-bodies/
+  path: ""            # e.g. /data/bodies
 
-# Warm tier (§6.3) — DuckLake-backed HF Bucket.
+# Warm tier (§6.3). Rendered as HFAO_HF_BUCKET, which nothing reads in v1:
+# the warm-tier sync is deferred (§16 Q-13); export manually with
+# `hfao parquet export --hf-bucket`.
 hfBucket: ""          # e.g. f8n-ai/hfao-warm
 
 # Optional generic OIDC (§13.3).
@@ -114,10 +128,15 @@ ingress:
         - path: /            # cockpit
           service: cockpit
           port: 7860
-        - path: /mcp         # MCP Streamable HTTP
-          service: cockpit
-          port: 4319
-        - path: /v1/traces   # OTLP/HTTP
+        # MCP Streamable HTTP (§9.1). Enable once something serves :4319;
+        # the cockpit image does not start the MCP server yet.
+        # - path: /mcp
+        #   service: cockpit
+        #   port: 4319
+        - path: /v1/traces   # OTLP/HTTP traces (§5.1)
+          service: ingest
+          port: 4318
+        - path: /v1/logs     # OTLP/HTTP logs (§5.1)
           service: ingest
           port: 4318
   tls: []

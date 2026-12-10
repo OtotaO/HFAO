@@ -19,6 +19,7 @@ from importlib.metadata import distributions
 from pathlib import Path
 
 import pytest
+import yaml
 from hfao.cli import app as cli_app
 from typer.testing import CliRunner
 
@@ -223,3 +224,88 @@ def test_worker_dockerfile_entrypoint_is_a_real_command() -> None:
     assert cmd[0] == "hfao"
     res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
     assert res.exit_code == 0
+
+
+# --------------------------------------------------------------------------- #
+# Compose overlay + Helm chart
+# --------------------------------------------------------------------------- #
+
+CHART = REPO / "helm" / "hfao"
+_HTTP_CH_PORTS = {8123, 8443}
+
+
+def _yaml(path: Path) -> dict:
+    data = yaml.safe_load(path.read_text())
+    assert isinstance(data, dict)
+    return data
+
+
+def test_compose_clickhouse_dsn_uses_the_http_port() -> None:
+    """The overlay pointed HFAO_CLICKHOUSE_DSN at :9000 (native protocol);
+    clickhouse-connect speaks HTTP, so every connect failed (SPEC §6.1)."""
+    from hfao.storage.clickhouse_backend import parse_dsn
+
+    services = _yaml(REPO / "docker-compose.clickhouse.yml")["services"]
+    dsns = [
+        svc["environment"]["HFAO_CLICKHOUSE_DSN"]
+        for svc in services.values()
+        if "HFAO_CLICKHOUSE_DSN" in (svc.get("environment") or {})
+    ]
+    assert dsns
+    for dsn in dsns:
+        assert parse_dsn(dsn)["port"] in _HTTP_CH_PORTS, dsn
+
+
+def test_helm_clickhouse_dsn_example_uses_the_http_port() -> None:
+    text = (CHART / "values.yaml").read_text()
+    examples = re.findall(r"clickhouses?://\S+", text)
+    assert examples, "values.yaml: no ClickHouse DSN example"
+    for dsn in examples:
+        port = re.search(r"@[^:/]+:(\d+)", dsn)
+        if port is None:  # prose mention such as "clickhouses://...:8443"
+            continue
+        assert int(port.group(1)) in _HTTP_CH_PORTS, dsn
+
+
+def test_compose_overlay_waits_for_healthy_backends() -> None:
+    """ingest runs init_schema() at boot; `service_started` raced ClickHouse."""
+    services = _yaml(REPO / "docker-compose.clickhouse.yml")["services"]
+    for dep in ("clickhouse", "postgres", "redis"):
+        assert "healthcheck" in services[dep], f"{dep}: no healthcheck"
+    for svc in ("cockpit", "ingest"):
+        for dep, cond in services[svc]["depends_on"].items():
+            assert cond == {"condition": "service_healthy"}, (svc, dep, cond)
+
+
+def test_helm_ingress_routes_both_otlp_endpoints_to_ingest() -> None:
+    """Only /v1/traces was routed; /v1/logs (SPEC §5.1) fell through to the
+    cockpit."""
+    hosts = _yaml(CHART / "values.yaml")["ingress"]["hosts"]
+    routed = {(p["path"], p["service"]) for h in hosts for p in h["paths"]}
+    assert ("/v1/traces", "ingest") in routed
+    assert ("/v1/logs", "ingest") in routed or ("/v1", "ingest") in routed
+
+
+def test_helm_ingest_probes_check_health_endpoint() -> None:
+    """tcpSocket probes reported a pod Ready while it answered 500 to every
+    request; probe the app's GET /health instead."""
+    text = (CHART / "templates" / "ingest-deployment.yaml").read_text()
+    assert "tcpSocket" not in text
+    assert text.count("path: /health") == 2
+
+
+def test_helm_ingest_pull_policy_is_configurable() -> None:
+    text = (CHART / "templates" / "ingest-deployment.yaml").read_text()
+    assert ".Values.imageIngest.pullPolicy" in text
+
+
+def test_helm_bodies_path_example_is_a_local_path() -> None:
+    """values.yaml suggested `s3://hfao-bodies/`; LocalBodyStore is the only
+    body store (§16 Q-6) and wrote to a pod-local directory named `s3:`."""
+    bodies = re.search(
+        r"^bodies:\n\s+path: \"\"\s+# e\.g\. (\S+)",
+        (CHART / "values.yaml").read_text(),
+        re.MULTILINE,
+    )
+    assert bodies is not None, "values.yaml: bodies.path example not found"
+    assert "://" not in bodies.group(1), bodies.group(1)
