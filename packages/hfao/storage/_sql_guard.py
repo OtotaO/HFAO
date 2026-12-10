@@ -154,6 +154,24 @@ _WHERE_FORBIDDEN_WORDS = frozenset(
 )
 
 
+# Functions that read host state (env, files, network) or whole relations.
+# Union of both dialects: a name harmless in one engine is still refused.
+_WHERE_FORBIDDEN_FUNCTIONS = frozenset(
+    {
+        "getenv", "current_setting", "getvariable", "query", "query_table",
+        "read_text", "read_blob", "read_csv", "read_csv_auto", "read_json",
+        "read_json_auto", "read_json_objects", "read_ndjson", "read_parquet",
+        "parquet_scan", "parquet_metadata", "parquet_schema", "glob",
+        "sniff_csv", "duckdb_secrets", "which_secret", "file", "url",
+        "urlcluster", "remote", "remotesecure", "s3", "s3cluster", "gcs",
+        "azureblobstorage", "hdfs", "mysql", "postgresql", "mongodb", "redis",
+        "sqlite", "jdbc", "odbc", "executable", "input", "cluster",
+        "clusterallreplicas", "merge", "dictionary", "dictget", "dictgetordefault",
+        "deltalake", "hudi", "iceberg", "view", "filecluster",
+    }
+)
+
+
 def assert_where_fragment(
     where_sql: str, *, dialect: Literal["duckdb", "clickhouse"]
 ) -> list[Token]:
@@ -162,16 +180,49 @@ def assert_where_fragment(
     Raises ``PermissionError`` if the fragment could do anything other than
     filter rows of the already project-scoped relation.
     """
-    for bad in (";", "--", "/*", "#", "\\", "$"):
-        if bad in where_sql:
-            raise PermissionError(f"{bad!r} is not allowed in where_sql")
     tokens = tokenize(where_sql, dialect=dialect)
     if not tokens:
         raise PermissionError("where_sql must not be empty")
+    # The tokenizer drops comments; any non-blank text between tokens is one.
+    # Characters such as ``--`` or ``$`` *inside* string literals stay usable.
+    prev_end = 0
+    for t in tokens:
+        if where_sql[prev_end : t.start].strip():
+            raise PermissionError("Comments are not allowed in where_sql")
+        prev_end = t.end
+    if where_sql[prev_end:].strip():
+        raise PermissionError("Comments are not allowed in where_sql")
     check_paren_balance(tokens)
     for idx, t in enumerate(tokens):
+        if t.kind == "punct" and t.text in (";", "\\"):
+            raise PermissionError(f"{t.text!r} is not allowed in where_sql")
         if t.kind == "punct" and t.text == "?":
             raise PermissionError("Bind parameters are not allowed in where_sql")
+        name = ident_name(t)
+        nxt = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        # Qualified names (``schema.table.col``, ``events.col``) could name a
+        # relation other than the project-scoped one; filters use bare columns.
+        if name is not None and nxt is not None and nxt.kind == "punct" and nxt.text == ".":
+            raise PermissionError("Qualified names are not allowed in where_sql")
+        if (
+            name is not None
+            and name in _WHERE_FORBIDDEN_FUNCTIONS
+            and nxt is not None
+            and nxt.kind == "punct"
+            and nxt.text == "("
+        ):
+            raise PermissionError(f"Function {name!r} is not allowed in where_sql")
+        # ``x IN (name)`` with a lone identifier is ClickHouse's table form.
+        if (
+            t.kind == "word"
+            and t.text == "in"
+            and idx + 3 < len(tokens)
+            and tokens[idx + 1].text == "("
+            and ident_name(tokens[idx + 2]) is not None
+            and tokens[idx + 3].kind == "punct"
+            and tokens[idx + 3].text == ")"
+        ):
+            raise PermissionError("IN (<name>) is not allowed in where_sql; use a literal list")
         if t.kind == "word" and t.text in _WHERE_FORBIDDEN_WORDS:
             raise PermissionError(
                 f"Keyword {t.text.upper()!r} is not allowed in where_sql"

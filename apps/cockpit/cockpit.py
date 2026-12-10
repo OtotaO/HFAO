@@ -1,9 +1,13 @@
 """HFAO Cockpit — Gradio 6 single-file UI.
 
-SPEC §10. All 12 §10.2 tabs ship in Week 6:
+SPEC §10. One ``gr.Tab`` per §10.2 page (plus Insights, §16 Q-18):
 
     Home · Traces · Trace detail · Live tail · Datasets · Prompts · Evals ·
-    Annotations · Monitors · Costs · Settings · Ask HFAO
+    Annotations · Monitors · Costs · Insights · Settings · Ask HFAO
+
+Not every §10.2 element is built yet (e.g. the Traces structured filters,
+the Prompts diff view, the Annotations review mode, Settings forms); see
+the tab UIs for what is wired.
 
 Imports from ``hfao.*`` only — no SQL leaks outside ``packages/hfao/storage``
 (Appendix C rule 4).
@@ -13,27 +17,33 @@ Launch:
     python -m hfao.cli up
     # → apps.cockpit.cockpit:demo.launch(mcp_server=True, server_port=7860)
 
-Every read-side handler is registered with ``api_name="cockpit.read.*"`` so it
-auto-exports as a Gradio MCP tool when ``mcp_server=True`` (§10.4). Write-side
-handlers use ``cockpit.write.*``.
+Every read-side handler is registered once with ``api_name="cockpit.read.*"``
+so it auto-exports as a Gradio MCP tool (named ``cockpit_read_*``) when
+``mcp_server=True`` (§10.4); write-side handlers use ``cockpit.write.*``.
+Every other listener is ``api_visibility="private"`` and is not exported.
 
-Two §15.2 cross-week deferrals (resolved §16 Q-17) are surfaced honestly:
+Deferrals (§16 Q-17) are surfaced honestly in the UI:
 
 - **Evals** tab renders past eval runs read-only from the ``scores`` table
-  (grouped by ``eval_run_id``); launching an eval lands in Week 8 with the
-  experiment runner.
-- **Monitors** tab renders the configured monitors list read-only; the NL→SQL
-  preview is a keyword-template stub that the Week 7 monitor engine replaces.
+  (grouped by ``eval_run_id``); runs are launched via the MCP ``run_eval``
+  tool or ``hfao eval run``.
+- **Monitors** tab lists monitors and creates them through the §8.4
+  ``hfao.compute.monitor`` engine; the NL→SQL preview uses the deterministic
+  keyword-template generator (the LLM generator is opt-in).
 
-Both tabs say so explicitly in the UI; neither silently fakes engine output.
+Neither tab silently fakes engine output.
 """
 
 from __future__ import annotations
 
 import contextlib
+import html
 import json
-from collections.abc import Iterable, Iterator
-from typing import Any, cast
+import math
+import re
+from collections.abc import Callable, Iterable, Iterator
+from datetime import datetime, timedelta, timezone
+from typing import Any, NamedTuple, TypeVar, cast
 
 import gradio as gr
 import msgspec
@@ -73,19 +83,44 @@ def _open_backend() -> Iterator[StorageBackend]:
         finally:
             backend.close()
         return
-    path = CONFIG.duckdb_path
-    if path == "/data/hfao.duckdb":
-        # Single-binary default needs root; fall back to cwd-relative
-        # like the demo CLI does (matches §15.2 / hfao/cli.py).
-        from pathlib import Path
-
-        path = str(Path.cwd() / "hfao.duckdb")
-    duck = DuckDBBackend(path)
+    duck = DuckDBBackend(_resolved_duckdb_path())
     duck.init_schema()
     try:
         yield duck
     finally:
         duck.close()
+
+
+def _resolved_duckdb_path() -> str:
+    """The DuckDB file the cockpit actually opens.
+
+    The Appendix A default ``/data/hfao.duckdb`` needs root, so (like
+    ``hfao.cli``) an unset ``HFAO_DUCKDB_PATH`` falls back to
+    ``./hfao.duckdb`` in the working directory. The env default itself is
+    unchanged; Settings reports this resolved path.
+    """
+    from pathlib import Path
+
+    path = CONFIG.duckdb_path
+    if path == "/data/hfao.duckdb":
+        return str(Path.cwd() / "hfao.duckdb")
+    return path
+
+
+def _redact_dsn(dsn: str | None) -> str:
+    """Drop the password from a DSN before showing it in the UI."""
+    if not dsn:
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(dsn)
+    if parts.password is None:
+        return dsn
+    host = parts.hostname or ""
+    if parts.port is not None:
+        host = f"{host}:{parts.port}"
+    netloc = f"{parts.username or ''}:***@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 # ---- read handlers (api_name="cockpit.read.*") ---------------------------
@@ -289,6 +324,13 @@ def cockpit_add_dataset_item_from_trace(
         "name": chosen.name,
     }
     with _open_control_plane() as cp:
+        try:
+            cp.get_project(project)
+            cp.get_dataset(project_id=project, dataset_id=dataset_id)
+        except KeyError:
+            raise ValueError(
+                f"unknown dataset {dataset_id!r} in project {project!r}"
+            ) from None
         item = cp.add_dataset_item(
             project_id=project,
             dataset_id=dataset_id,
@@ -398,6 +440,15 @@ def cockpit_set_prompt_label(
     if not (name and label):
         raise ValueError("prompt name and label are required")
     with _open_control_plane() as cp:
+        try:
+            cp.get_project(project)
+        except KeyError:
+            raise ValueError(f"unknown project {project!r}") from None
+        versions = cp.list_prompt_versions(project_id=project, name=name)
+        if not versions:
+            raise ValueError(f"unknown prompt {name!r}")
+        if int(version) not in {int(v["version"]) for v in versions}:
+            raise ValueError(f"prompt {name!r} has no version {int(version)}")
         cp.set_prompt_label(
             project_id=project, name=name, label=label, version=int(version)
         )
@@ -537,6 +588,9 @@ def cockpit_create_monitor(
     name = (name or "").strip()
     if not name:
         raise ValueError("monitor name is required")
+    _validate_monitor_window(window)
+    if not math.isfinite(float(threshold)):
+        raise ValueError("threshold must be a finite number")
     parsed_channels = [c.strip() for c in (channels or "").split(",") if c.strip()]
     with _open_control_plane() as cp:
         pid = _ensure_project(cp, project)
@@ -562,10 +616,25 @@ def cockpit_create_monitor(
     return monitor
 
 
+_MONITOR_WINDOW_RE = re.compile(r"^\s*\d+\s*[smhdw]\s*$", re.IGNORECASE)
+
+
+def _validate_monitor_window(window: str) -> None:
+    """Reject windows the §8.4 generator would silently replace with 1h."""
+    if not _MONITOR_WINDOW_RE.match(window or ""):
+        raise ValueError(
+            f"invalid window {window!r}: use <number><s|m|h|d|w>, e.g. 5m, 1h, 24h"
+        )
+
+
 def cockpit_monitor_nl_preview(nl: str, window: str = "1h") -> str:
     """NL→SQL preview using the production keyword-template generator."""
     from hfao.compute.monitor import KeywordTemplateGenerator
 
+    try:
+        _validate_monitor_window(window)
+    except ValueError as exc:
+        return f"-- ⚠ {exc}"
     result = KeywordTemplateGenerator().generate(description=nl or "", window=window)
     return f"-- {result.backend} (matched={result.matched_template})\n{result.sql}"
 
@@ -702,7 +771,10 @@ def _parse_cockpit_window(window: str):  # type: ignore[no-untyped-def]
     text = (window or "7d").strip().lower()
     if not text or text[-1] not in units:
         raise ValueError(f"invalid window: {window!r}")
-    return timedelta(**{units[text[-1]]: int(text[:-1])})
+    try:
+        return timedelta(**{units[text[-1]]: int(text[:-1])})
+    except (ValueError, OverflowError):
+        raise ValueError(f"invalid window: {window!r}") from None
 
 
 # Settings (§10.2 tab 11)
@@ -718,8 +790,11 @@ def cockpit_settings_payload() -> dict[str, Any]:
         "project": CONFIG.project,
         "environment": CONFIG.environment,
         "backend": CONFIG.backend,
-        "duckdb_path": CONFIG.duckdb_path,
-        "control_plane_dsn": CONFIG.control_plane_dsn,
+        "duckdb_path": _resolved_duckdb_path() if CONFIG.backend == "duckdb" else None,
+        "clickhouse_dsn": (
+            _redact_dsn(CONFIG.clickhouse_dsn) if CONFIG.backend == "clickhouse" else None
+        ),
+        "control_plane_dsn": _redact_dsn(CONFIG.control_plane_dsn),
         "redaction_profile": CONFIG.redaction_profile,
         "judge_provider": CONFIG.judge_provider,
         "judge_model": CONFIG.judge_model,
@@ -794,75 +869,156 @@ _init_setting_permissions()
 # Ask HFAO (§10.2 tab 12) — local copilot router over the §9 MCP surface.
 
 
-def cockpit_ask_hfao(project: str, question: str) -> str:
-    """Route a question to the relevant §9 MCP tool and return a grounded answer.
+_ASK_HELP = "Ask something like 'recent traces', 'failures', 'cost', or 'trace <id>'."
+_TRACE_REF_RE = re.compile(
+    r"\btrace\s+(?:id\s+)?`?([0-9A-Za-z][0-9A-Za-z_\-]*)`?", re.IGNORECASE
+)
+_TRACE_REF_STOPWORDS = frozenset(
+    {
+        "with", "for", "of", "the", "a", "an", "that", "which", "where", "id",
+        "ids", "cost", "costs", "failures", "failure", "errors", "error", "is",
+        "in", "and",
+    }
+)
 
-    A deterministic intent router for v1: the goal is a ``gr.ChatInterface``
-    handler that always returns *grounded* output backed by a real MCP read tool
-    (§9.2). A judge-model-driven orchestrator can replace this body later
-    without breaking the cockpit API.
+
+def _trace_ref_candidates(text: str) -> list[str]:
+    """Return the tokens following ``trace`` in ``text`` (stopwords removed)."""
+    return [
+        m.group(1)
+        for m in _TRACE_REF_RE.finditer(text)
+        if m.group(1).lower() not in _TRACE_REF_STOPWORDS
+    ]
+
+
+def _looks_like_trace_id(token: str) -> bool:
+    """An id-shaped token: contains a digit, hyphen or underscore.
+
+    Plain words ('failed', 'today', 'tree') are ordinary English after
+    "trace" far more often than they are trace ids.
+    """
+    return any(ch.isdigit() or ch in "-_" for ch in token)
+
+
+def _trace_ref(backend: StorageBackend, project: str, text: str) -> str | None:
+    """Return the trace id named by ``trace <id>`` anywhere in ``text``.
+
+    A candidate that exists in the project always wins. Otherwise only an
+    id-shaped candidate is treated as a lookup (so a typo'd id still gets
+    "No trace ..."); plain words fall through to the keyword intents.
+    """
+    candidates = _trace_ref_candidates(text)
+    for candidate in candidates:
+        if backend.get_trace(project, candidate):
+            return candidate
+    for candidate in candidates:
+        if _looks_like_trace_id(candidate):
+            return candidate
+    return None
+
+
+def cockpit_ask_hfao(project: str, question: str) -> str:
+    """Answer a question about the project's traces from real storage reads.
+
+    A deterministic intent router for v1: every answer is *grounded* in the
+    same storage reads the §9.2 read tools use (trace list, trace detail,
+    causal edges, cost rollup). A judge-model-driven orchestrator can
+    replace this body later without breaking the cockpit API.
     """
     project = project or DEFAULT_PROJECT
     text = (question or "").strip()
     if not text:
-        return "Ask something like 'recent traces', 'failures', 'cost', or "
-        "'trace <id>'."
+        return _ASK_HELP
     lower = text.lower()
-    backend = None
     try:
         with _open_backend() as backend:
+            trace_id = _trace_ref(backend, project, text)
+            if trace_id is not None:
+                return _ask_trace(backend, project, trace_id)
             if any(k in lower for k in ("fail", "error", "decisive")):
-                rows = backend.list_traces(
-                    project, where_sql="status = 'error'", limit=10
-                )
-                if not rows:
-                    return f"No error traces found in **{project}** in the recent window."
-                return _format_trace_rows(
-                    f"Most recent failing traces in **{project}**:", rows
-                )
+                return _ask_failures(backend, project)
             if "cost" in lower:
-                pivot = cockpit_cost_rollup(project, ["model"], "7d")
-                if not pivot:
-                    return f"No cost data yet for **{project}**."
-                lines = ["Cost by model (last 7d):"]
-                for row in pivot:
-                    model, cost, tokens, calls = row[0], row[1], row[2], row[3]
-                    lines.append(
-                        f"- `{model or '∅'}`: ${cost:.4f} · {tokens} tok · {calls} calls"
-                    )
-                return "\n".join(lines)
-            if lower.startswith("trace "):
-                trace_id = text.split(" ", 1)[1].strip()
-                observations = backend.get_trace(project, trace_id)
-                if not observations:
-                    return f"No trace `{trace_id}` in **{project}**."
-                edges = backend.get_causal_edges(project, trace_id)
-                has_err = any(o.status == "error" for o in observations)
-                lines = [
-                    f"Trace `{trace_id}` in **{project}**: "
-                    f"{len(observations)} spans, "
-                    f"status={'error' if has_err else 'ok'}.",
-                ]
-                if edges:
-                    lines.append(
-                        "Causal hypotheses (not verdicts — weigh by confidence):"
-                    )
-                    for e in sorted(edges, key=lambda e: e.confidence, reverse=True)[:5]:
-                        lines.append(
-                            f"- {e.edge_type} (conf={e.confidence:.2f}, "
-                            f"method={e.method}, replay={'yes' if e.replay_supported else 'no'}): "
-                            f"{e.evidence}"
-                        )
-                return "\n".join(lines)
+                return _ask_cost(project)
             # Default: list recent traces
             rows = backend.list_traces(project, limit=10)
             if not rows:
                 return f"No traces yet in **{project}**."
-            return _format_trace_rows(
-                f"Most recent traces in **{project}**:", rows
-            )
+            return _format_trace_rows(f"Most recent traces in **{project}**:", rows)
     except Exception as exc:  # noqa: BLE001 - return a chat-friendly error
         return f"Sorry, that lookup failed: `{exc!s}`"
+
+
+def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
+    observations = backend.get_trace(project, trace_id)
+    if not observations:
+        return f"No trace `{trace_id}` in **{project}**."
+    edges = backend.get_causal_edges(project, trace_id)
+    has_err = any(o.status == "error" for o in observations)
+    lines = [
+        f"Trace `{trace_id}` in **{project}**: "
+        f"{len(observations)} spans, "
+        f"status={'error' if has_err else 'ok'}.",
+    ]
+    if edges:
+        lines.append("Causal hypotheses (not verdicts — weigh by confidence):")
+        for e in sorted(edges, key=lambda e: e.confidence, reverse=True)[:5]:
+            lines.append(
+                f"- {e.edge_type} (conf={e.confidence:.2f}, "
+                f"method={e.method}, replay={'yes' if e.replay_supported else 'no'}): "
+                f"{e.evidence}"
+            )
+    return "\n".join(lines)
+
+
+def _ask_failures(backend: StorageBackend, project: str) -> str:
+    """List failing traces with whole-trace span counts and cost.
+
+    ``list_traces(where_sql=...)`` filters *spans* before grouping, so its
+    aggregates only cover the error spans; re-read each trace for totals.
+    """
+    error_rows = backend.list_traces(project, where_sql="status = 'error'", limit=10)
+    if not error_rows:
+        return f"No error traces found in **{project}** in the recent window."
+    rows: list[dict[str, Any]] = []
+    for r in error_rows:
+        tid = str(r.get("trace_id", ""))
+        obs_dicts = [_obs_to_dict(o) for o in backend.get_trace(project, tid)]
+        rows.append(
+            {
+                "trace_id": tid,
+                "span_count": len(obs_dicts),
+                "has_error": True,
+                "total_cost_usd": _sum_cost(obs_dicts),
+            }
+        )
+    return _format_trace_rows(f"Most recent failing traces in **{project}**:", rows)
+
+
+def _ask_cost(project: str) -> str:
+    pivot = cockpit_cost_rollup(project, ["model"], "7d")
+    if not pivot:
+        return (
+            f"No cost rollup rows for **{project}** in the last 7d. The rollup "
+            "is refreshed by the cost-rollup worker, so recent traces may not "
+            "be counted yet (the Home tab shows raw trace cost)."
+        )
+    lines = ["Cost by model (last 7d):"]
+    for row in pivot:
+        model, cost, tokens, calls = row[0], row[1], row[2], row[3]
+        lines.append(f"- `{model or '∅'}`: ${cost:.4f} · {tokens} tok · {calls} calls")
+    return "\n".join(lines)
+
+
+def ask_hfao_history(
+    project: str, message: str, history: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Append one Ask HFAO exchange to a Gradio 6 messages-format history."""
+    answer = cockpit_ask_hfao(project, message or "")
+    return [
+        *(history or []),
+        {"role": "user", "content": message or ""},
+        {"role": "assistant", "content": answer},
+    ]
 
 
 def _format_trace_rows(header: str, rows: list[dict[str, Any]]) -> str:
@@ -886,11 +1042,25 @@ def _obs_to_dict(obs: Observation) -> dict[str, Any]:
 def _empty_trace_payload() -> dict[str, Any]:
     return {
         "tree_html": span_tree.render([]),
-        "chat_messages": [(None, "_(select a trace from the Traces tab)_")],
+        "chat_messages": [
+            trace_chat.assistant("_(select a trace from the Traces tab)_")
+        ],
         "scores_table": [],
         "edges_table": [],
         "summary": "no trace selected",
     }
+
+
+def _num(payload: object, key: str) -> float:
+    """Read a numeric field from a JSON-shaped sub-dict (0 when absent)."""
+    if not isinstance(payload, dict):
+        return 0.0
+    value: object = cast("dict[str, Any]", payload).get(key)
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def _sum_cost(observations: Iterable[dict[str, Any]]) -> float:
+    return sum(_num(o.get("cost"), "total_cost_usd") for o in observations)
 
 
 def _trace_summary(observations: Iterable[dict[str, Any]]) -> str:
@@ -898,19 +1068,202 @@ def _trace_summary(observations: Iterable[dict[str, Any]]) -> str:
     if not obs_list:
         return "no observations"
     spans = len(obs_list)
-    total_tokens = 0
-    total_cost = 0.0
-    for o in obs_list:
-        usage = o.get("usage") or {}
-        if isinstance(usage, dict):
-            total_tokens += int(usage.get("total_tokens") or 0)
-        cost = o.get("cost") or {}
-        if isinstance(cost, dict):
-            total_cost += float(cost.get("total_cost_usd") or 0.0)
+    total_tokens = int(sum(_num(o.get("usage"), "total_tokens") for o in obs_list))
+    total_cost = _sum_cost(obs_list)
     return f"{spans} spans · {total_tokens} tokens · ${total_cost:.4f}"
 
 
+# ---- extra read handlers used by the UI wiring -----------------------------
+
+_STATS_WINDOW_HOURS = 24
+_STATS_SCAN_LIMIT = 5000
+
+
+def _as_utc(value: object) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def cockpit_quick_stats_24h(project: str) -> dict[str, Any]:
+    """Home tab quick stats over the last 24h (§10.2 tab 1).
+
+    Computed from ``list_traces`` rows (newest first, at most
+    ``_STATS_SCAN_LIMIT`` traces) whose latest span falls in the window.
+    """
+    project = project or DEFAULT_PROJECT
+    since = datetime.now(timezone.utc) - timedelta(hours=_STATS_WINDOW_HOURS)
+    with _open_backend() as backend:
+        rows = backend.list_traces(project, limit=_STATS_SCAN_LIMIT)
+    recent: list[dict[str, Any]] = []
+    for r in rows:
+        last = _as_utc(r.get("last_end")) or _as_utc(r.get("first_start"))
+        if last is not None and last >= since:
+            recent.append(r)
+    errors = sum(1 for r in recent if r.get("has_error"))
+    return {
+        "trace_count": len(recent),
+        "span_count": sum(int(r.get("span_count") or 0) for r in recent),
+        "error_rate": (errors / len(recent)) if recent else 0.0,
+        "total_cost_usd": sum(float(r.get("total_cost_usd") or 0.0) for r in recent),
+        "truncated": len(rows) >= _STATS_SCAN_LIMIT,
+    }
+
+
+def cockpit_workspaces() -> list[tuple[str, str]]:
+    """(label, workspace id) pairs for the Home workspace selector."""
+    with _open_control_plane() as cp:
+        return [(f"{w['name']} ({w['slug']})", w["id"]) for w in cp.list_workspaces()]
+
+
+def cockpit_workspace_projects(workspace_id: str) -> list[str]:
+    """Project ids in a workspace (Home project selector)."""
+    if not workspace_id:
+        return []
+    with _open_control_plane() as cp:
+        return [p["id"] for p in cp.list_projects(workspace_id)]
+
+
+def cockpit_dataset_items(project: str, dataset_id: str) -> list[list[Any]]:
+    """Items table for the selected dataset (§10.2 tab 5)."""
+    project = project or DEFAULT_PROJECT
+    dataset_id = (dataset_id or "").strip()
+    if not dataset_id:
+        return []
+    with _open_control_plane() as cp:
+        try:
+            cp.get_dataset(project_id=project, dataset_id=dataset_id)
+        except KeyError:
+            return []
+        rows = cp.list_dataset_items(project_id=project, dataset_id=dataset_id)
+    return [
+        [
+            r["id"],
+            _clip(r.get("input")),
+            _clip(r.get("expected_output")),
+            r.get("source_trace_id") or "",
+            r.get("source_observation_id") or "",
+            r["created_at"],
+        ]
+        for r in rows
+    ]
+
+
+def cockpit_monitor_alerts(project: str, limit: int = 100) -> list[list[Any]]:
+    """Alert history for the Monitors tab (§10.2 tab 9)."""
+    project = project or DEFAULT_PROJECT
+    with _open_control_plane() as cp:
+        try:
+            cp.get_project(project)
+        except KeyError:
+            return []
+        rows = cp.list_alerts(project_id=project, limit=limit)
+    return [
+        [
+            r["fired_at"],
+            r["monitor_id"],
+            f"{float(r['actual_value']):.4f}",
+            r["operator"],
+            f"{float(r['threshold']):.4f}",
+            r["message"],
+            r.get("delivery_errors") or "[]",
+        ]
+        for r in rows
+    ]
+
+
+def cockpit_subscriptions(project: str) -> list[list[Any]]:
+    """Insight-routing subscriptions (§16 Q-19 (g)), read-only listing."""
+    project = project or DEFAULT_PROJECT
+    with _open_control_plane() as cp:
+        try:
+            cp.get_project(project)
+        except KeyError:
+            return []
+        rows = cp.list_subscriptions(project_id=project)
+    return [
+        [
+            r["id"],
+            r["subscriber_kind"],
+            r["subscriber_id"],
+            r["match_kind"],
+            r["match_signal_name"],
+            r["match_min_severity"],
+            ", ".join(_json_list(r.get("channels"))),
+            "yes" if r.get("enabled") else "no",
+        ]
+        for r in rows
+    ]
+
+
+def cockpit_cost_chart_html(rows: list[list[Any]], group: str) -> str:
+    """Horizontal bar chart (pure HTML/CSS) of cost per group (§10.2 tab 10)."""
+    if not rows:
+        return '<div class="hfao-cost-chart"><em>No cost rollup rows in this window.</em></div>'
+    top = sorted(rows, key=lambda r: float(r[1] or 0.0), reverse=True)[:20]
+    peak = max(float(r[1] or 0.0) for r in top) or 1.0
+    bars: list[str] = []
+    for r in top:
+        label = html.escape(str(r[0]) if r[0] not in (None, "") else "∅")
+        cost = float(r[1] or 0.0)
+        pct = max(1.0, 100.0 * cost / peak)
+        bars.append(
+            '<div style="display:flex;gap:8px;align-items:center;margin:2px 0">'
+            f'<span style="width:180px;overflow:hidden;text-overflow:ellipsis">{label}</span>'
+            f'<span style="flex:1"><span style="display:block;height:12px;width:{pct:.1f}%;'
+            'background:#6366f1;border-radius:2px"></span></span>'
+            f'<span style="width:90px;text-align:right">${cost:.4f}</span></div>'
+        )
+    title = html.escape(f"Cost by {group}")
+    return f'<div class="hfao-cost-chart"><strong>{title}</strong>{"".join(bars)}</div>'
+
+
+def _clip(value: object, n: int = 200) -> str:
+    text = "" if value is None else str(value)
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _json_list(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        try:
+            decoded: object = json.loads(raw)
+        except ValueError:
+            return [raw]
+        raw = decoded
+    if isinstance(raw, list):
+        return [str(x) for x in cast("list[object]", raw)]
+    return []
+
+
 # ---- UI -------------------------------------------------------------------
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+# Listeners that are not a canonical cockpit.read.* / cockpit.write.*
+# endpoint stay out of the Gradio API and MCP export (§10.4).
+_PRIVATE: dict[str, Any] = {"api_visibility": "private"}
+
+
+def _exported(fn: _F, api_name: str, doc: str) -> _F:
+    """Name ``fn`` after its §10.4 ``api_name`` so the MCP tool matches it.
+
+    Gradio derives MCP tool names from the Python function name, not the
+    ``api_name``; renaming the (private, per-build) closure keeps the two
+    in step (``cockpit.read.home`` → tool ``cockpit_read_home``).
+    """
+    name = api_name.replace(".", "_")
+    setattr(fn, "__name__", name)  # noqa: B010 — Callable has no typed __name__ setter
+    setattr(fn, "__qualname__", name)  # noqa: B010
+    fn.__doc__ = doc
+    return fn
+
+
+class _Loader(NamedTuple):
+    """A handler to run on page load (``demo.load``)."""
+
+    fn: Callable[..., Any]
+    inputs: list[Any]
+    outputs: list[Any]
 
 
 _TRACES_HEADERS = [
@@ -928,11 +1281,17 @@ _TRACES_HEADERS = [
 def build_blocks() -> gr.Blocks:
     """Construct the cockpit ``gr.Blocks`` UI.
 
-    Theme is supplied at ``launch()`` time per Gradio 6.0 API.
+    Theme is supplied at ``launch()`` time per Gradio 6.0 API. Building
+    the blocks does no storage or control-plane I/O: every data tab is
+    filled by a ``demo.load`` handler when a browser session opens.
     """
+    loaders: list[_Loader] = []
     with gr.Blocks(title="HFAO Cockpit") as demo:
         gr.Markdown("# HFAO Observatory")
         with gr.Row():
+            workspace = gr.Dropdown(
+                choices=[], value=None, label="Workspace", scale=2
+            )
             project = gr.Dropdown(
                 choices=[DEFAULT_PROJECT],
                 value=DEFAULT_PROJECT,
@@ -942,52 +1301,86 @@ def build_blocks() -> gr.Blocks:
             )
             refresh_btn = gr.Button("Refresh", scale=1)
 
-        with gr.Tabs():
-            with gr.Tab("Home"):
-                _build_home_tab(project, refresh_btn)
-            with gr.Tab("Traces"):
-                _build_traces_tab(project, refresh_btn)
-            with gr.Tab("Trace detail") as trace_detail_tab:
-                _build_trace_detail_tab(project, trace_detail_tab)
-            with gr.Tab("Live tail"):
+        with gr.Tabs() as tabs:
+            with gr.Tab("Home", id="home"):
+                loaders.append(_build_home_tab(project, refresh_btn))
+            with gr.Tab("Traces", id="traces"):
+                traces_table, traces_loader = _build_traces_tab(project, refresh_btn)
+                loaders.append(traces_loader)
+            with gr.Tab("Trace detail", id="trace_detail"):
+                detail = _build_trace_detail_tab(project)
+            with gr.Tab("Live tail", id="live_tail"):
                 _build_live_tail_tab(project)
-            with gr.Tab("Datasets"):
-                _build_datasets_tab(project, refresh_btn)
-            with gr.Tab("Prompts"):
-                _build_prompts_tab(project, refresh_btn)
-            with gr.Tab("Evals"):
-                _build_evals_tab(project, refresh_btn)
-            with gr.Tab("Annotations"):
-                _build_annotations_tab(project, refresh_btn)
-            with gr.Tab("Monitors"):
-                _build_monitors_tab(project, refresh_btn)
-            with gr.Tab("Costs"):
-                _build_costs_tab(project, refresh_btn)
-            with gr.Tab("Insights"):
-                _build_insights_tab(project, refresh_btn)
-            with gr.Tab("Settings"):
-                _build_settings_tab(refresh_btn)
-            with gr.Tab("Ask HFAO"):
+            with gr.Tab("Datasets", id="datasets"):
+                loaders.extend(_build_datasets_tab(project, refresh_btn))
+            with gr.Tab("Prompts", id="prompts"):
+                loaders.append(_build_prompts_tab(project, refresh_btn))
+            with gr.Tab("Evals", id="evals"):
+                loaders.append(_build_evals_tab(project, refresh_btn))
+            with gr.Tab("Annotations", id="annotations"):
+                loaders.append(_build_annotations_tab(project, refresh_btn))
+            with gr.Tab("Monitors", id="monitors"):
+                loaders.extend(_build_monitors_tab(project, refresh_btn))
+            with gr.Tab("Costs", id="costs"):
+                loaders.append(_build_costs_tab(project, refresh_btn))
+            with gr.Tab("Insights", id="insights"):
+                loaders.append(_build_insights_tab(project, refresh_btn))
+            with gr.Tab("Settings", id="settings"):
+                loaders.extend(_build_settings_tab(project, refresh_btn))
+            with gr.Tab("Ask HFAO", id="ask_hfao"):
                 _build_ask_hfao_tab(project)
+
+        # Home: workspace + project selector (§10.2 tab 1).
+        def _load_workspaces() -> Any:  # noqa: ANN401 — gr.update payload
+            choices = cockpit_workspaces()
+            return gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+        def _workspace_projects(ws: str, current: str) -> Any:  # noqa: ANN401
+            projects = cockpit_workspace_projects(ws)
+            if not projects:
+                return gr.update()
+            value = current if current in projects else projects[0]
+            return gr.update(choices=projects, value=value)
+
+        demo.load(_load_workspaces, outputs=[workspace], **_PRIVATE)
+        workspace.change(
+            _workspace_projects, inputs=[workspace, project], outputs=[project], **_PRIVATE
+        )
+
+        # Traces row-click opens Trace detail (§10.2 tab 2).
+        def _open_selected(p: str, evt: gr.SelectData) -> tuple[Any, ...]:
+            row = cast("list[Any] | None", evt.row_value)
+            tid = str(row[0]) if row else ""
+            return (tid, *detail.load(p, tid), gr.Tabs(selected="trace_detail"))
+
+        traces_table.select(
+            _open_selected,
+            inputs=[project],
+            outputs=[detail.trace_id_box, *detail.outputs, tabs],
+            **_PRIVATE,
+        )
+
+        for loader in loaders:
+            demo.load(loader.fn, inputs=loader.inputs, outputs=loader.outputs, **_PRIVATE)
 
     return demo
 
 
-
-def _build_home_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_home_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     with gr.Row():
-        traces_card = gr.Number(label="Traces (last 200)", value=0, interactive=False)
-        spans_card = gr.Number(label="Spans (last 200)", value=0, interactive=False)
+        traces_card = gr.Number(label="Traces (24h)", value=0, interactive=False)
+        spans_card = gr.Number(label="Spans (24h)", value=0, interactive=False)
         error_rate_card = gr.Number(
-            label="Error rate", value=0.0, precision=3, interactive=False
+            label="Error rate (24h)", value=0.0, precision=3, interactive=False
         )
         cost_card = gr.Number(
-            label="Total cost USD", value=0.0, precision=4, interactive=False
+            label="Total cost USD (24h)", value=0.0, precision=4, interactive=False
         )
     recent_html = gr.HTML(label="Recent activity")
+    outputs = [traces_card, spans_card, error_rate_card, cost_card, recent_html]
 
     def _home_payload(p: str) -> tuple[int, int, float, float, str]:
-        stats = cockpit_quick_stats(p)
+        stats = cockpit_quick_stats_24h(p)
         traces = cockpit_recent_traces(p, limit=20)
         return (
             stats["trace_count"],
@@ -997,27 +1390,26 @@ def _build_home_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
             live_tail.render(traces, max_rows=20),
         )
 
-    project.change(
+    fn = _exported(
         _home_payload,
-        inputs=[project],
-        outputs=[traces_card, spans_card, error_rate_card, cost_card, recent_html],
-        api_name="cockpit.read.home",
+        "cockpit.read.home",
+        "Home tab: 24h trace/span counts, error rate, cost and recent activity.",
     )
-    refresh_btn.click(
-        _home_payload,
-        inputs=[project],
-        outputs=[traces_card, spans_card, error_rate_card, cost_card, recent_html],
-    )
+    project.change(fn, inputs=[project], outputs=outputs, api_name="cockpit.read.home")
+    refresh_btn.click(fn, inputs=[project], outputs=outputs, **_PRIVATE)
+    return _Loader(fn, [project], outputs)
 
 
-def _build_traces_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_traces_tab(
+    project: gr.Dropdown, refresh_btn: gr.Button
+) -> tuple[gr.Dataframe, _Loader]:
     with gr.Row():
-        where_box = gr.Textbox(
-            label="WHERE filter (optional SQL fragment)",
-            value="1=1",
-            scale=3,
-            placeholder="status = 'error' AND model LIKE 'gpt-%'",
-        )
+        with gr.Column(scale=3):
+            where_box = gr.Textbox(
+                label="WHERE filter (SQL fragment over span columns)",
+                value="1=1",
+                placeholder="status = 'error' AND model LIKE 'gpt-%'",
+            )
         limit = gr.Slider(
             minimum=10,
             maximum=5000,
@@ -1026,31 +1418,46 @@ def _build_traces_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
             label="Row limit (≤ 5000)",
             scale=2,
         )
+    gr.Markdown("_Click a row to open it in **Trace detail**._")
     table = gr.Dataframe(
         headers=_TRACES_HEADERS,
         wrap=False,
         interactive=False,
     )
+    inputs = [project, where_box, limit]
 
     def _load(p: str, w: str, n: float) -> list[list[Any]]:
-        return cockpit_traces_table(p, w or "1=1", limit=int(n))
+        try:
+            return cockpit_traces_table(p, w or "1=1", limit=int(n))
+        except PermissionError as exc:
+            raise gr.Error(f"Filter rejected: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 — surface engine errors to the user
+            raise gr.Error(f"Filter failed: {exc}") from exc
 
-    project.change(_load, inputs=[project, where_box, limit], outputs=[table])
-    where_box.submit(
+    fn = _exported(
         _load,
-        inputs=[project, where_box, limit],
-        outputs=[table],
-        api_name="cockpit.read.traces",
+        "cockpit.read.traces",
+        "Traces tab: trace summaries for a project, filtered by a SQL WHERE "
+        "fragment over span columns (≤ 5000 rows).",
     )
-    refresh_btn.click(_load, inputs=[project, where_box, limit], outputs=[table])
-    limit.release(_load, inputs=[project, where_box, limit], outputs=[table])
+    where_box.submit(fn, inputs=inputs, outputs=[table], api_name="cockpit.read.traces")
+    project.change(fn, inputs=inputs, outputs=[table], **_PRIVATE)
+    refresh_btn.click(fn, inputs=inputs, outputs=[table], **_PRIVATE)
+    limit.release(fn, inputs=inputs, outputs=[table], **_PRIVATE)
+    return table, _Loader(fn, inputs, [table])
 
 
-def _build_trace_detail_tab(project: gr.Dropdown, _tab: gr.Tab) -> None:
+class _TraceDetail(NamedTuple):
+    trace_id_box: gr.Textbox
+    outputs: list[Any]
+    load: Callable[[str, str], tuple[Any, ...]]
+
+
+def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
     with gr.Row():
         trace_id_box = gr.Textbox(
             label="Trace ID",
-            placeholder="paste a trace_id from the Traces tab",
+            placeholder="click a row in the Traces tab, or paste a trace_id",
             scale=4,
         )
         load_btn = gr.Button("Load", variant="primary", scale=1)
@@ -1077,9 +1484,18 @@ def _build_trace_detail_tab(project: gr.Dropdown, _tab: gr.Tab) -> None:
             ],
             interactive=False,
         )
+    with gr.Accordion("Add to dataset", open=False):
+        with gr.Row():
+            dataset_box = gr.Textbox(label="Dataset id (ds_…)", scale=2)
+            obs_box = gr.Textbox(
+                label="Observation id (optional; default: root span)", scale=2
+            )
+            add_btn = gr.Button("Add to dataset", scale=1)
+        add_msg = gr.Markdown()
+    outputs: list[Any] = [tree_html, chat, summary, scores_table, edges_table]
 
     def _load(p: str, tid: str) -> tuple[str, list[trace_chat.ChatTurn], str, list[Any], list[Any]]:
-        payload = cockpit_trace_detail(p, tid.strip())
+        payload = cockpit_trace_detail(p, (tid or "").strip())
         return (
             payload["tree_html"],
             payload["chat_messages"],
@@ -1088,17 +1504,39 @@ def _build_trace_detail_tab(project: gr.Dropdown, _tab: gr.Tab) -> None:
             payload["edges_table"],
         )
 
-    load_btn.click(
+    def _add(p: str, ds: str, tid: str, oid: str) -> str:
+        try:
+            item = cockpit_add_dataset_item_from_trace(
+                p, (ds or "").strip(), tid, (oid or "").strip() or None
+            )
+        except (ValueError, KeyError) as exc:
+            return f"⚠ {exc}"
+        return f"Added item `{item['id']}` to dataset `{ds.strip()}`."
+
+    fn = _exported(
         _load,
+        "cockpit.read.trace_detail",
+        "Trace detail: span tree HTML, trace-as-chat messages, summary, scores "
+        "and causal edges (hypotheses unless replay-verified) for one trace.",
+    )
+    load_btn.click(
+        fn,
         inputs=[project, trace_id_box],
-        outputs=[tree_html, chat, summary, scores_table, edges_table],
+        outputs=outputs,
         api_name="cockpit.read.trace_detail",
     )
-    trace_id_box.submit(
-        _load,
-        inputs=[project, trace_id_box],
-        outputs=[tree_html, chat, summary, scores_table, edges_table],
+    trace_id_box.submit(fn, inputs=[project, trace_id_box], outputs=outputs, **_PRIVATE)
+    add_btn.click(
+        _exported(
+            _add,
+            "cockpit.write.add_dataset_item_from_trace",
+            "Add an observation of a trace (default: its root span) to a dataset.",
+        ),
+        inputs=[project, dataset_box, trace_id_box, obs_box],
+        outputs=[add_msg],
+        api_name="cockpit.write.add_dataset_item_from_trace",
     )
+    return _TraceDetail(trace_id_box, outputs, fn)
 
 
 def _build_live_tail_tab(project: gr.Dropdown) -> None:
@@ -1108,28 +1546,38 @@ def _build_live_tail_tab(project: gr.Dropdown) -> None:
     def _tick(p: str) -> str:
         return cockpit_live_tail(p)
 
-    timer.tick(_tick, inputs=[project], outputs=[panel])
-    project.change(
-        _tick,
-        inputs=[project],
-        outputs=[panel],
-        api_name="cockpit.read.live_tail",
-    )
+    fn = _exported(_tick, "cockpit.read.live_tail", "Live tail: latest 20 traces as HTML.")
+    timer.tick(fn, inputs=[project], outputs=[panel], **_PRIVATE)
+    project.change(fn, inputs=[project], outputs=[panel], api_name="cockpit.read.live_tail")
 
 
 # ---- Week 6 tabs ----------------------------------------------------------
 
 
 _DATASETS_HEADERS = ["id", "name", "description", "created_at"]
+_DATASET_ITEMS_HEADERS = [
+    "id",
+    "input",
+    "expected_output",
+    "source_trace_id",
+    "source_observation_id",
+    "created_at",
+]
 
 
-def _build_datasets_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_datasets_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> list[_Loader]:
     with gr.Row():
         new_name = gr.Textbox(label="New dataset name", scale=2)
         new_desc = gr.Textbox(label="Description (optional)", scale=3)
         create_btn = gr.Button("Create dataset", variant="primary", scale=1)
     create_msg = gr.Markdown()
     table = gr.Dataframe(headers=_DATASETS_HEADERS, interactive=False)
+    with gr.Row():
+        items_ds = gr.Textbox(
+            label="Dataset id (click a dataset row to show its items)", scale=3
+        )
+        items_btn = gr.Button("Show items", scale=1)
+    items_table = gr.Dataframe(headers=_DATASET_ITEMS_HEADERS, interactive=False, wrap=True)
 
     def _list(p: str) -> list[list[Any]]:
         return cockpit_datasets_list(p)
@@ -1141,21 +1589,39 @@ def _build_datasets_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
         except (ValueError, KeyError) as exc:
             return f"⚠ {exc}", cockpit_datasets_list(p)
 
-    project.change(_list, inputs=[project], outputs=[table],
-                   api_name="cockpit.read.datasets")
-    refresh_btn.click(_list, inputs=[project], outputs=[table])
+    def _items(p: str, ds: str) -> list[list[Any]]:
+        return cockpit_dataset_items(p, ds)
+
+    def _select_dataset(p: str, evt: gr.SelectData) -> tuple[str, list[list[Any]]]:
+        row = cast("list[Any] | None", evt.row_value)
+        ds = str(row[0]) if row else ""
+        return ds, cockpit_dataset_items(p, ds)
+
+    list_fn = _exported(_list, "cockpit.read.datasets", "Datasets in a project.")
+    project.change(list_fn, inputs=[project], outputs=[table], api_name="cockpit.read.datasets")
+    refresh_btn.click(list_fn, inputs=[project], outputs=[table], **_PRIVATE)
     create_btn.click(
-        _create,
+        _exported(_create, "cockpit.write.create_dataset", "Create a dataset."),
         inputs=[project, new_name, new_desc],
         outputs=[create_msg, table],
         api_name="cockpit.write.create_dataset",
     )
+    items_btn.click(
+        _exported(_items, "cockpit.read.dataset_items", "Items of one dataset."),
+        inputs=[project, items_ds],
+        outputs=[items_table],
+        api_name="cockpit.read.dataset_items",
+    )
+    table.select(
+        _select_dataset, inputs=[project], outputs=[items_ds, items_table], **_PRIVATE
+    )
+    return [_Loader(list_fn, [project], [table])]
 
 
 _PROMPTS_HEADERS = ["name", "latest_version", "type", "created_by", "created_at"]
 
 
-def _build_prompts_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_prompts_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     with gr.Row():
         name_box = gr.Textbox(label="Prompt name", scale=2)
         type_dd = gr.Dropdown(choices=["text", "chat"], value="text",
@@ -1203,42 +1669,46 @@ def _build_prompts_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
         except (ValueError, KeyError) as exc:
             return f"⚠ {exc}", cockpit_prompts_list(p)
 
-    project.change(_list, inputs=[project], outputs=[table],
-                   api_name="cockpit.read.prompts")
-    refresh_btn.click(_list, inputs=[project], outputs=[table])
+    list_fn = _exported(_list, "cockpit.read.prompts", "Latest version of every prompt.")
+    project.change(list_fn, inputs=[project], outputs=[table], api_name="cockpit.read.prompts")
+    refresh_btn.click(list_fn, inputs=[project], outputs=[table], **_PRIVATE)
     create_btn.click(
-        _create,
+        _exported(_create, "cockpit.write.create_prompt", "Create a prompt version."),
         inputs=[project, name_box, type_dd, content_box, label_box, commit_box],
         outputs=[create_msg, table],
         api_name="cockpit.write.create_prompt",
     )
     move_btn.click(
-        _move,
+        _exported(
+            _move, "cockpit.write.move_prompt_label", "Move a prompt label to a version."
+        ),
         inputs=[project, move_name, move_label, move_version],
         outputs=[move_msg, table],
         api_name="cockpit.write.move_prompt_label",
     )
+    return _Loader(list_fn, [project], [table])
 
 
 _EVALS_HEADERS = ["eval_run_id", "score_count", "mean_value", "started_at", "finished_at"]
 
 
-def _build_evals_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_evals_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     gr.Markdown(EVALS_DEFER_NOTICE)
     table = gr.Dataframe(headers=_EVALS_HEADERS, interactive=False)
 
     def _list(p: str) -> list[list[Any]]:
         return cockpit_evals_list(p)
 
-    project.change(_list, inputs=[project], outputs=[table],
-                   api_name="cockpit.read.evals")
-    refresh_btn.click(_list, inputs=[project], outputs=[table])
+    list_fn = _exported(_list, "cockpit.read.evals", "Past eval runs from the scores table.")
+    project.change(list_fn, inputs=[project], outputs=[table], api_name="cockpit.read.evals")
+    refresh_btn.click(list_fn, inputs=[project], outputs=[table], **_PRIVATE)
+    return _Loader(list_fn, [project], [table])
 
 
 _ANNOTATIONS_HEADERS = ["id", "name", "filter_query", "created_at"]
 
 
-def _build_annotations_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_annotations_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     with gr.Row():
         name_box = gr.Textbox(label="Queue name", scale=2)
         filter_box = gr.Textbox(
@@ -1263,21 +1733,35 @@ def _build_annotations_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None
         except (ValueError, KeyError) as exc:
             return f"⚠ {exc}", cockpit_annotation_queues_list(p)
 
-    project.change(_list, inputs=[project], outputs=[table],
-                   api_name="cockpit.read.annotation_queues")
-    refresh_btn.click(_list, inputs=[project], outputs=[table])
+    list_fn = _exported(_list, "cockpit.read.annotation_queues", "Annotation queues.")
+    project.change(
+        list_fn, inputs=[project], outputs=[table], api_name="cockpit.read.annotation_queues"
+    )
+    refresh_btn.click(list_fn, inputs=[project], outputs=[table], **_PRIVATE)
     create_btn.click(
-        _create,
+        _exported(
+            _create, "cockpit.write.create_annotation_queue", "Create an annotation queue."
+        ),
         inputs=[project, name_box, filter_box, schema_box],
         outputs=[create_msg, table],
         api_name="cockpit.write.create_annotation_queue",
     )
+    return _Loader(list_fn, [project], [table])
 
 
 _MONITORS_HEADERS = ["id", "name", "window", "threshold", "enabled"]
+_ALERTS_HEADERS = [
+    "fired_at",
+    "monitor_id",
+    "actual_value",
+    "operator",
+    "threshold",
+    "message",
+    "delivery_errors",
+]
 
 
-def _build_monitors_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_monitors_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> list[_Loader]:
     gr.Markdown(MONITORS_DEFER_NOTICE)
     table = gr.Dataframe(headers=_MONITORS_HEADERS, interactive=False)
     with gr.Row():
@@ -1302,9 +1786,14 @@ def _build_monitors_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
             )
             create_btn = gr.Button("Create", variant="primary", scale=1)
         create_msg = gr.Markdown()
+    gr.Markdown("### Alert history")
+    alerts_table = gr.Dataframe(headers=_ALERTS_HEADERS, interactive=False, wrap=True)
 
     def _list(p: str) -> list[list[Any]]:
         return cockpit_monitors_list(p)
+
+    def _alerts(p: str) -> list[list[Any]]:
+        return cockpit_monitor_alerts(p)
 
     def _preview(nl: str, window: str) -> str:
         return cockpit_monitor_nl_preview(nl, window)
@@ -1318,17 +1807,25 @@ def _build_monitors_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
         except (ValueError, KeyError) as exc:
             return f"⚠ {exc}", cockpit_monitors_list(p)
 
-    project.change(_list, inputs=[project], outputs=[table],
-                   api_name="cockpit.read.monitors")
-    refresh_btn.click(_list, inputs=[project], outputs=[table])
+    list_fn = _exported(_list, "cockpit.read.monitors", "Configured monitors.")
+    alerts_fn = _exported(_alerts, "cockpit.read.monitor_alerts", "Monitor alert history.")
+    project.change(list_fn, inputs=[project], outputs=[table], api_name="cockpit.read.monitors")
+    project.change(
+        alerts_fn,
+        inputs=[project],
+        outputs=[alerts_table],
+        api_name="cockpit.read.monitor_alerts",
+    )
+    refresh_btn.click(list_fn, inputs=[project], outputs=[table], **_PRIVATE)
+    refresh_btn.click(alerts_fn, inputs=[project], outputs=[alerts_table], **_PRIVATE)
     preview_btn.click(
-        _preview,
+        _exported(_preview, "cockpit.read.monitor_preview", "NL → SQL monitor preview."),
         inputs=[nl_box, window_box],
         outputs=[preview],
         api_name="cockpit.read.monitor_preview",
     )
     create_btn.click(
-        _create,
+        _exported(_create, "cockpit.write.create_monitor", "Create a monitor (§8.4)."),
         inputs=[
             project, name_box, nl_box, threshold_box, operator_dd, window_box,
             channels_box,
@@ -1336,12 +1833,16 @@ def _build_monitors_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
         outputs=[create_msg, table],
         api_name="cockpit.write.create_monitor",
     )
+    return [
+        _Loader(list_fn, [project], [table]),
+        _Loader(alerts_fn, [project], [alerts_table]),
+    ]
 
 
 _COSTS_HEADERS_TAIL = ["total_cost_usd", "total_tokens", "call_count"]
 
 
-def _build_insights_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_insights_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     gr.Markdown(INSIGHTS_NOTICE)
     with gr.Row():
         since_box = gr.Textbox(
@@ -1359,6 +1860,7 @@ def _build_insights_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
             iid_box = gr.Textbox(label="Insight id", scale=3)
             inspect_btn = gr.Button("Open", scale=1)
         detail = gr.JSON(label="Insight detail", visible=True)
+    inputs = [project, since_box, sev_dd]
 
     def _list(p: str, since: str, sev: str) -> list[list[Any]]:
         return cockpit_insights_list(p, since=since, min_severity=sev)
@@ -1366,26 +1868,21 @@ def _build_insights_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
     def _detail(p: str, iid: str) -> dict[str, Any]:
         return cockpit_insight_detail(p, iid.strip())
 
-    project.change(
-        _list,
-        inputs=[project, since_box, sev_dd],
-        outputs=[table],
-        api_name="cockpit.read.insights",
-    )
-    refresh_btn.click(
-        _list, inputs=[project, since_box, sev_dd], outputs=[table]
-    )
-    since_box.submit(_list, inputs=[project, since_box, sev_dd], outputs=[table])
-    sev_dd.change(_list, inputs=[project, since_box, sev_dd], outputs=[table])
+    list_fn = _exported(_list, "cockpit.read.insights", "Anomaly insights (§16 Q-18).")
+    project.change(list_fn, inputs=inputs, outputs=[table], api_name="cockpit.read.insights")
+    refresh_btn.click(list_fn, inputs=inputs, outputs=[table], **_PRIVATE)
+    since_box.submit(list_fn, inputs=inputs, outputs=[table], **_PRIVATE)
+    sev_dd.change(list_fn, inputs=inputs, outputs=[table], **_PRIVATE)
     inspect_btn.click(
-        _detail,
+        _exported(_detail, "cockpit.read.insight_detail", "One insight, fully expanded."),
         inputs=[project, iid_box],
         outputs=[detail],
         api_name="cockpit.read.insight_detail",
     )
+    return _Loader(list_fn, inputs, [table])
 
 
-def _build_costs_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
+def _build_costs_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     with gr.Row():
         group_dd = gr.Dropdown(
             choices=["model", "user_id", "agent_id", "prompt_name", "date"],
@@ -1394,31 +1891,51 @@ def _build_costs_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> None:
             scale=2,
         )
         window_box = gr.Textbox(label="Window", value="7d", scale=1)
-    table = gr.Dataframe(interactive=False)
+    chart = gr.HTML()
+    table = gr.Dataframe(headers=["model", *_COSTS_HEADERS_TAIL], interactive=False)
+    inputs = [project, group_dd, window_box]
+    outputs = [table, chart]
 
-    def _rollup(p: str, group: str, window: str) -> list[list[Any]]:
+    def _rollup(p: str, group: str, window: str) -> tuple[dict[str, Any], str]:
         try:
-            return cockpit_cost_rollup(p, [group], window)
-        except (ValueError, KeyError):
-            return []
+            rows = cockpit_cost_rollup(p, [group], window)
+        except (ValueError, KeyError) as exc:
+            raise gr.Error(str(exc)) from exc
+        return (
+            {"headers": [group, *_COSTS_HEADERS_TAIL], "data": rows},
+            cockpit_cost_chart_html(rows, group),
+        )
 
-    project.change(
-        _rollup,
-        inputs=[project, group_dd, window_box],
-        outputs=[table],
-        api_name="cockpit.read.costs",
+    fn = _exported(
+        _rollup, "cockpit.read.costs", "Cost rollup pivot + chart grouped by one dimension."
     )
-    refresh_btn.click(_rollup, inputs=[project, group_dd, window_box], outputs=[table])
-    group_dd.change(_rollup, inputs=[project, group_dd, window_box], outputs=[table])
-    window_box.submit(_rollup, inputs=[project, group_dd, window_box], outputs=[table])
+    project.change(fn, inputs=inputs, outputs=outputs, api_name="cockpit.read.costs")
+    refresh_btn.click(fn, inputs=inputs, outputs=outputs, **_PRIVATE)
+    group_dd.change(fn, inputs=inputs, outputs=outputs, **_PRIVATE)
+    window_box.submit(fn, inputs=inputs, outputs=outputs, **_PRIVATE)
+    return _Loader(fn, inputs, outputs)
 
 
-def _build_settings_tab(refresh_btn: gr.Button) -> None:
+_SUBSCRIPTIONS_HEADERS = [
+    "id",
+    "subscriber_kind",
+    "subscriber_id",
+    "match_kind",
+    "match_signal_name",
+    "min_severity",
+    "channels",
+    "enabled",
+]
+
+
+def _build_settings_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> list[_Loader]:
     settings_md = gr.Markdown()
     keys_table = gr.Dataframe(
         headers=["id", "prefix", "role", "name", "created_at", "revoked"],
         interactive=False,
     )
+    gr.Markdown("### Subscriptions (insight routing, §16 Q-19)")
+    subs_table = gr.Dataframe(headers=_SUBSCRIPTIONS_HEADERS, interactive=False)
 
     def _render() -> tuple[str, list[list[Any]]]:
         payload = cockpit_settings_payload()
@@ -1427,7 +1944,11 @@ def _build_settings_tab(refresh_btn: gr.Button) -> None:
             f"- **Project**: `{payload['project']}`",
             f"- **Environment**: `{payload['environment']}`",
             f"- **Backend**: `{payload['backend']}`",
-            f"- **DuckDB path**: `{payload['duckdb_path']}`",
+            (
+                f"- **DuckDB path**: `{payload['duckdb_path']}`"
+                if payload["duckdb_path"] is not None
+                else f"- **ClickHouse**: `{payload['clickhouse_dsn']}`"
+            ),
             f"- **Control plane**: `{payload['control_plane_dsn']}`",
             f"- **Redaction profile**: `{payload['redaction_profile']}`",
             f"- **Judge**: `{payload['judge_provider']}` / `{payload['judge_model']}`",
@@ -1444,30 +1965,48 @@ def _build_settings_tab(refresh_btn: gr.Button) -> None:
             lines.append("_No API keys issued yet. Use `hfao keys issue` (Week 6 §13)._")
         return "\n".join(lines), rows
 
-    refresh_btn.click(_render, outputs=[settings_md, keys_table])
-    # Render once at build time so the tab isn't empty on first paint.
-    initial_md, initial_keys = _render()
-    settings_md.value = initial_md
-    keys_table.value = initial_keys
+    def _subs(p: str) -> list[list[Any]]:
+        return cockpit_subscriptions(p)
+
+    render_fn = _exported(
+        _render, "cockpit.read.settings", "Effective configuration and API key metadata."
+    )
+    subs_fn = _exported(
+        _subs, "cockpit.read.subscriptions", "Insight-routing subscriptions (§16 Q-19)."
+    )
+    refresh_btn.click(
+        render_fn, outputs=[settings_md, keys_table], api_name="cockpit.read.settings"
+    )
+    project.change(
+        subs_fn, inputs=[project], outputs=[subs_table], api_name="cockpit.read.subscriptions"
+    )
+    refresh_btn.click(subs_fn, inputs=[project], outputs=[subs_table], **_PRIVATE)
+    return [
+        _Loader(render_fn, [], [settings_md, keys_table]),
+        _Loader(subs_fn, [project], [subs_table]),
+    ]
 
 
 def _build_ask_hfao_tab(project: gr.Dropdown) -> None:
     gr.Markdown(
-        "Ask grounded questions about your traces. v1 routes the question "
-        "through the §9 MCP read tools deterministically — try `recent traces`, "
-        "`failures`, `cost`, or `trace <id>`."
+        "Ask grounded questions about your traces. v1 answers deterministically "
+        "from the same storage reads the §9 MCP read tools use — try "
+        "`recent traces`, `failures`, `cost`, or `trace <id>`."
     )
     chatbot = gr.Chatbot(height=420)
     msg = gr.Textbox(label="Ask HFAO", placeholder="failures · cost · trace <id>")
 
     def _respond(
-        message: str, history: list[tuple[str, str]], p: str
-    ) -> tuple[str, list[tuple[str, str]]]:
-        answer = cockpit_ask_hfao(p, message or "")
-        return "", [*(history or []), (message or "", answer)]
+        message: str, history: list[dict[str, Any]] | None, p: str
+    ) -> tuple[str, list[dict[str, Any]]]:
+        return "", ask_hfao_history(p, message, history)
 
     msg.submit(
-        _respond,
+        _exported(
+            _respond,
+            "cockpit.read.ask_hfao",
+            "Ask HFAO: grounded answers about recent traces, failures, cost or one trace.",
+        ),
         inputs=[msg, chatbot, project],
         outputs=[msg, chatbot],
         api_name="cockpit.read.ask_hfao",
@@ -1478,5 +2017,5 @@ demo = build_blocks()
 
 
 if __name__ == "__main__":
-    theme = gr.themes.Soft(primary_hue="indigo", secondary_hue="violet")
+    theme = gr.themes.Soft(primary_hue="indigo", secondary_hue="violet")  # pyright: ignore[reportPrivateImportUsage] — gradio re-exports themes lazily
     demo.launch(mcp_server=True, server_port=7860, theme=theme)
