@@ -24,19 +24,27 @@ Tunables per §8.1:
 Output is deterministic given an input observation list: edges are returned
 sorted by ``(source_observation_id, target_observation_id, edge_type)``.
 
+``replay_supported`` is set per edge from the framework of the edge's
+target — the same key and predicate Stage 2's ``rank_for_replay`` uses.
+
 This module is **pure** — no I/O, no network, no storage. The pipeline
 (:mod:`hfao.compute.causal.pipeline`) is responsible for persistence.
 """
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from hfao.compute.causal.replay_support import replay_supported_for_observations
+from hfao.compute.causal.replay_support import framework_of, is_replay_supported
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from hfao.schema.causal import EdgeType
     from hfao.schema.events import Observation, ToolCall
 
 # Tunables (§8.1)
@@ -62,21 +70,25 @@ def stage1_static(observations: list[Observation]) -> list[CausalEdge]:
     """
     if not observations:
         return []
-    project_id = observations[0].project_id
-    trace_id = observations[0].trace_id
-    replay = replay_supported_for_observations(observations)
-    now = datetime.now(timezone.utc)
+    ctx = _Ctx(
+        project_id=observations[0].project_id,
+        trace_id=observations[0].trace_id,
+        now=datetime.now(timezone.utc),
+        # Per-target flag: the same key + predicate Stage 2's rank_for_replay
+        # uses, so no edge claims replay support for a span Stage 2 won't
+        # replay.
+        replay={
+            o.observation_id: is_replay_supported(framework_of(o))
+            for o in observations
+        },
+    )
     edges: list[CausalEdge] = []
 
-    edges.extend(_parent_child(observations, project_id, trace_id, replay, now))
-    edges.extend(_handoffs(observations, project_id, trace_id, replay, now))
-    edges.extend(_tool_dependency(observations, project_id, trace_id, replay, now))
-    edges.extend(
-        _prompt_conditioning(observations, project_id, trace_id, replay, now)
-    )
-    edges.extend(
-        _retrieval_to_generation(observations, project_id, trace_id, replay, now)
-    )
+    edges.extend(_parent_child(observations, ctx))
+    edges.extend(_handoffs(observations, ctx))
+    edges.extend(_tool_dependency(observations, ctx))
+    edges.extend(_prompt_conditioning(observations, ctx))
+    edges.extend(_retrieval_to_generation(observations, ctx))
 
     # Stable sort for deterministic test assertions + reproducible writes.
     edges.sort(
@@ -88,77 +100,124 @@ def stage1_static(observations: list[Observation]) -> list[CausalEdge]:
 # --------------------------------------------------------------------------- #
 
 
-def _parent_child(
-    obs: list[Observation],
-    project_id: str,
-    trace_id: str,
-    replay: bool,
-    now: datetime,
-) -> list[CausalEdge]:
+def _empty_bodies() -> dict[str, _Body]:
+    return {}
+
+
+@dataclass
+class _Ctx:
+    """Per-trace state shared by the edge extractors."""
+
+    project_id: str
+    trace_id: str
+    now: datetime
+    replay: dict[str, bool]
+    # Indexed bodies, cached per observation so each text is indexed once no
+    # matter how many lookback comparisons it takes part in.
+    outputs: dict[str, _Body] = field(default_factory=_empty_bodies)
+    inputs: dict[str, _Body] = field(default_factory=_empty_bodies)
+
+    def edge(
+        self,
+        *,
+        source: str,
+        target: str,
+        edge_type: EdgeType,
+        confidence: float,
+        evidence: str,
+    ) -> CausalEdge:
+        return CausalEdge(
+            project_id=self.project_id,
+            trace_id=self.trace_id,
+            source_observation_id=source,
+            target_observation_id=target,
+            edge_type=edge_type,
+            confidence=confidence,
+            method="STATIC",
+            evidence=evidence,
+            replay_supported=self.replay.get(target, False),
+            computed_at=self.now,
+        )
+
+    def output_of(self, o: Observation) -> _Body:
+        body = self.outputs.get(o.observation_id)
+        if body is None:
+            body = _Body((o.output or "").strip())
+            self.outputs[o.observation_id] = body
+        return body
+
+    def input_of(self, o: Observation) -> _Body:
+        body = self.inputs.get(o.observation_id)
+        if body is None:
+            body = _Body((o.input or "").strip())
+            self.inputs[o.observation_id] = body
+        return body
+
+
+def _parent_child(obs: list[Observation], ctx: _Ctx) -> list[CausalEdge]:
     out: list[CausalEdge] = []
     for o in obs:
         if o.parent_observation_id:
             out.append(
-                CausalEdge(
-                    project_id=project_id,
-                    trace_id=trace_id,
-                    source_observation_id=o.parent_observation_id,
-                    target_observation_id=o.observation_id,
+                ctx.edge(
+                    source=o.parent_observation_id,
+                    target=o.observation_id,
                     edge_type="DATAFLOW",
                     confidence=_CONF_PARENT,
-                    method="STATIC",
                     evidence="parent/child span relation from OTLP span graph",
-                    replay_supported=replay,
-                    computed_at=now,
                 )
             )
     return out
 
 
-def _handoffs(
-    obs: list[Observation],
-    project_id: str,
-    trace_id: str,
-    replay: bool,
-    now: datetime,
-) -> list[CausalEdge]:
-    """Two paths: explicit ``handoff_target_agent_id`` + A2A task lineage."""
+def _handoffs(obs: list[Observation], ctx: _Ctx) -> list[CausalEdge]:
+    """Two paths: explicit ``handoff_target_agent_id`` + A2A task lineage.
+
+    An explicit handoff resolves to the target agent's first observation that
+    starts at or after the handing-off observation, so ping-pong / supervisor
+    patterns point forward in time. A handoff to the span's own agent is not a
+    handoff (mirrors the A2A rule below), and a target agent that only appears
+    *before* the handoff yields no edge — a backward edge is never a handoff.
+    """
     out: list[CausalEdge] = []
-    by_agent: dict[str, str] = {}
+    by_agent: dict[str, list[Observation]] = {}
     for o in obs:
         if o.agent_id:
-            by_agent.setdefault(o.agent_id, o.observation_id)
+            by_agent.setdefault(o.agent_id, []).append(o)
+    for members in by_agent.values():
+        members.sort(key=lambda m: (m.start_time, m.observation_id))
     for o in obs:
         target_agent = o.handoff_target_agent_id
-        if target_agent and target_agent in by_agent:
-            out.append(
-                CausalEdge(
-                    project_id=project_id,
-                    trace_id=trace_id,
-                    source_observation_id=o.observation_id,
-                    target_observation_id=by_agent[target_agent],
-                    edge_type="HANDOFF",
-                    confidence=_CONF_HANDOFF,
-                    method="STATIC",
-                    evidence=(
-                        f"handoff_target_agent_id={target_agent!r} resolved to "
-                        f"observation {by_agent[target_agent]!r}"
-                    ),
-                    replay_supported=replay,
-                    computed_at=now,
-                )
+        if not target_agent or target_agent == o.agent_id:
+            continue
+        resolved = next(
+            (
+                m
+                for m in by_agent.get(target_agent, [])
+                if m.start_time >= o.start_time
+                and m.observation_id != o.observation_id
+            ),
+            None,
+        )
+        if resolved is None:
+            continue
+        out.append(
+            ctx.edge(
+                source=o.observation_id,
+                target=resolved.observation_id,
+                edge_type="HANDOFF",
+                confidence=_CONF_HANDOFF,
+                evidence=(
+                    f"handoff_target_agent_id={target_agent!r} resolved to "
+                    f"observation {resolved.observation_id!r}"
+                ),
             )
-    out.extend(_a2a_handoffs(obs, project_id, trace_id, replay, now))
+        )
+    out.extend(_a2a_handoffs(obs, ctx))
     return out
 
 
-def _a2a_handoffs(
-    obs: list[Observation],
-    project_id: str,
-    trace_id: str,
-    replay: bool,
-    now: datetime,
-) -> list[CausalEdge]:
+def _a2a_handoffs(obs: list[Observation], ctx: _Ctx) -> list[CausalEdge]:
     """Group spans by A2A task_id; chain them in start_time order."""
     by_task: dict[str, list[Observation]] = {}
     for o in obs:
@@ -175,109 +234,95 @@ def _a2a_handoffs(
                 # Same agent within a task is not a handoff.
                 continue
             out.append(
-                CausalEdge(
-                    project_id=project_id,
-                    trace_id=trace_id,
-                    source_observation_id=prev.observation_id,
-                    target_observation_id=nxt.observation_id,
+                ctx.edge(
+                    source=prev.observation_id,
+                    target=nxt.observation_id,
                     edge_type="HANDOFF",
                     confidence=_CONF_HANDOFF_DERIVED,
-                    method="STATIC",
                     evidence=(
                         f"A2A task lineage: shared a2a.task_id={task!r} across "
                         f"distinct agents {prev.agent_id!r} → {nxt.agent_id!r}"
                     ),
-                    replay_supported=replay,
-                    computed_at=now,
                 )
             )
     return out
 
 
-def _tool_dependency(
-    obs: list[Observation],
-    project_id: str,
-    trace_id: str,
-    replay: bool,
-    now: datetime,
-) -> list[CausalEdge]:
-    """Tool args quote a prior observation's output (≥ ``MIN_LEN`` chars)."""
+def _tool_dependency(obs: list[Observation], ctx: _Ctx) -> list[CausalEdge]:
+    """Tool args quote a prior observation's output (≥ ``MIN_LEN`` chars).
+
+    Arguments come from ``tool_calls``. A ``TOOL`` observation none of whose
+    tool calls carries ``≥ MIN_LEN`` chars of arguments falls back to its
+    ``input``: for a TOOL span that *is* the invocation arguments
+    (OpenInference ``input.value`` → ``input``, §5.3). It is a fallback, not
+    an addition, so a span carrying both never gets a duplicate edge.
+    """
     out: list[CausalEdge] = []
     for i, target in enumerate(obs):
         if target.type != "TOOL" and not target.tool_calls:
             continue
+        candidates: list[tuple[str, _Body]] = []
         for tc in target.tool_calls:
-            args = (tc.arguments or "").strip()
-            if len(args) < MIN_LEN:
-                continue
+            args = _Body((tc.arguments or "").strip())
+            if len(args.raw) >= MIN_LEN:
+                candidates.append((tc.name, args))
+        if not candidates and target.type == "TOOL":
+            fallback = ctx.input_of(target)
+            if len(fallback.raw) >= MIN_LEN:
+                candidates.append((target.name, fallback))
+        for label, args in candidates:
             for prior in _lookback(obs, i):
                 if prior.observation_id == target.observation_id:
                     continue
-                prior_output = (prior.output or "").strip()
-                if len(prior_output) < MIN_LEN:
+                prior_output = ctx.output_of(prior)
+                if len(prior_output.raw) < MIN_LEN:
                     continue
-                if _shares_substring(prior_output, args, MIN_LEN):
+                if _shares_body(prior_output, args):
                     out.append(
-                        CausalEdge(
-                            project_id=project_id,
-                            trace_id=trace_id,
-                            source_observation_id=prior.observation_id,
-                            target_observation_id=target.observation_id,
+                        ctx.edge(
+                            source=prior.observation_id,
+                            target=target.observation_id,
                             edge_type="TOOL_DEPENDENCY",
                             confidence=_CONF_TOOL_DEPENDENCY,
-                            method="STATIC",
                             evidence=(
-                                f"tool {tc.name!r} arguments quote a "
+                                f"tool {label!r} arguments quote a "
                                 f"≥{MIN_LEN}-char substring of an earlier "
                                 f"observation's output"
                             ),
-                            replay_supported=replay,
-                            computed_at=now,
                         )
                     )
                     break  # one TOOL_DEPENDENCY edge per (source, target) pair
     return out
 
 
-def _prompt_conditioning(
-    obs: list[Observation],
-    project_id: str,
-    trace_id: str,
-    replay: bool,
-    now: datetime,
-) -> list[CausalEdge]:
+def _prompt_conditioning(obs: list[Observation], ctx: _Ctx) -> list[CausalEdge]:
     """``GENERATION``'s input quotes a prior sibling's output."""
     out: list[CausalEdge] = []
     for i, target in enumerate(obs):
         if target.type != "GENERATION":
             continue
-        target_input = (target.input or "").strip()
-        if len(target_input) < MIN_LEN:
+        target_input = ctx.input_of(target)
+        if len(target_input.raw) < MIN_LEN:
             continue
         for prior in _lookback(obs, i):
             if prior.parent_observation_id != target.parent_observation_id:
                 continue
             if prior.observation_id == target.observation_id:
                 continue
-            prior_output = (prior.output or "").strip()
-            if len(prior_output) < MIN_LEN:
+            prior_output = ctx.output_of(prior)
+            if len(prior_output.raw) < MIN_LEN:
                 continue
-            if _shares_substring(prior_output, target_input, MIN_LEN):
+            if _shares_body(prior_output, target_input):
                 out.append(
-                    CausalEdge(
-                        project_id=project_id,
-                        trace_id=trace_id,
-                        source_observation_id=prior.observation_id,
-                        target_observation_id=target.observation_id,
+                    ctx.edge(
+                        source=prior.observation_id,
+                        target=target.observation_id,
                         edge_type="PROMPT_CONDITIONING",
                         confidence=_CONF_PROMPT_CONDITIONING,
-                        method="STATIC",
                         evidence=(
                             "GENERATION input contains a sibling observation's "
                             "output verbatim"
                         ),
-                        replay_supported=replay,
-                        computed_at=now,
                     )
                 )
                 break
@@ -285,48 +330,41 @@ def _prompt_conditioning(
 
 
 def _retrieval_to_generation(
-    obs: list[Observation],
-    project_id: str,
-    trace_id: str,
-    replay: bool,
-    now: datetime,
+    obs: list[Observation], ctx: _Ctx
 ) -> list[CausalEdge]:
     """Most recent ``RETRIEVAL`` whose output appears in the next ``GENERATION``."""
     out: list[CausalEdge] = []
     for i, target in enumerate(obs):
         if target.type != "GENERATION":
             continue
-        target_input = (target.input or "").strip()
-        if len(target_input) < MIN_LEN:
+        target_input = ctx.input_of(target)
+        if len(target_input.raw) < MIN_LEN:
             continue
         for prior in _lookback(obs, i):
             if prior.type != "RETRIEVAL":
                 continue
-            prior_output = (prior.output or "").strip()
-            if len(prior_output) < MIN_LEN:
+            prior_output = ctx.output_of(prior)
+            if len(prior_output.raw) < MIN_LEN:
                 continue
-            if _shares_substring(prior_output, target_input, MIN_LEN):
+            if _shares_body(prior_output, target_input):
                 out.append(
-                    CausalEdge(
-                        project_id=project_id,
-                        trace_id=trace_id,
-                        source_observation_id=prior.observation_id,
-                        target_observation_id=target.observation_id,
+                    ctx.edge(
+                        source=prior.observation_id,
+                        target=target.observation_id,
                         edge_type="DATAFLOW",
                         confidence=_CONF_RETRIEVAL_TO_GEN,
-                        method="STATIC",
                         evidence=(
                             "RETRIEVAL output appears in the next GENERATION's "
                             "input — likely RAG conditioning"
                         ),
-                        replay_supported=replay,
-                        computed_at=now,
                     )
                 )
                 break  # take the most recent retrieval only
     return out
 
 
+# --------------------------------------------------------------------------- #
+# Substring matching
 # --------------------------------------------------------------------------- #
 
 
@@ -336,24 +374,158 @@ def _lookback(obs: list[Observation], i: int) -> list[Observation]:
     return list(reversed(obs[start:i]))
 
 
-def _shares_substring(haystack: str, needle: str, min_len: int) -> bool:
-    """Return True iff ``haystack`` and ``needle`` share a substring of length
-    ``≥ min_len``.
+def _json_string_leaves(value: object, out: list[str]) -> None:
+    """Collect the string leaves (not dict keys) of a decoded JSON value."""
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for v in value.values():  # pyright: ignore[reportUnknownVariableType]  # decoded JSON
+            _json_string_leaves(v, out)  # pyright: ignore[reportUnknownArgumentType]  # decoded JSON
+    elif isinstance(value, list):
+        for v in value:  # pyright: ignore[reportUnknownVariableType]  # decoded JSON
+            _json_string_leaves(v, out)  # pyright: ignore[reportUnknownArgumentType]  # decoded JSON
 
-    Uses a sliding-window approach: scan windows of ``needle`` and check
-    membership in ``haystack``. Linear in ``len(needle)``; suitable for the
-    body-size scales we offload at 64 KiB (§6.6).
+
+def _match_views(text: str, min_len: int = MIN_LEN) -> list[str]:
+    """The texts a body is matched as: the raw text plus, when it parses as
+    JSON, each decoded string leaf of at least ``min_len`` chars.
+
+    Tool arguments (and many bodies) are JSON, where non-ASCII characters,
+    quotes and newlines are escaped; matching the decoded leaves lets a raw
+    quote be found inside an escaped one. Leaves are separate views, so a
+    match never spans two leaves. Decoding never lengthens a string, so the
+    raw-length pre-checks stay valid.
+    """
+    views = [text]
+    if text[:1] in ("{", "[", '"'):
+        try:
+            decoded: object = json.loads(text)
+        except ValueError:
+            return views
+        leaves: list[str] = []
+        _json_string_leaves(decoded, leaves)
+        for leaf in leaves:
+            if len(leaf) >= min_len and leaf not in views:
+                views.append(leaf)
+    return views
+
+
+def _block_len(min_len: int) -> int:
+    return max(1, min_len // 2)
+
+
+def _all_grams(views: Sequence[str], k: int) -> set[str]:
+    return {v[j : j + k] for v in views for j in range(len(v) - k + 1)}
+
+
+def _aligned_blocks(text: str, k: int) -> dict[str, list[int]]:
+    blocks: dict[str, list[int]] = {}
+    for p in range(0, len(text) - k + 1, k):
+        blocks.setdefault(text[p : p + k], []).append(p)
+    return blocks
+
+
+def _match_indexed(
+    haystack: str,
+    hay_blocks: dict[str, list[int]],
+    needle_views: Sequence[str],
+    needle_grams: set[str],
+    min_len: int,
+) -> bool:
+    """Exact test: does ``haystack`` share a ``min_len``-char substring with
+    any of ``needle_views``?
+
+    With ``k = min_len // 2`` any shared run of ``≥ min_len`` chars contains a
+    whole haystack block aligned at a multiple of ``k``, and that block is a
+    k-gram of the needle — so no match is missed by probing aligned blocks
+    only. For each hit block at offset ``p`` the ``min_len`` haystack windows
+    containing it (start in ``[p + k - min_len, p]``) are tested for
+    membership in the needle, which rules out false positives.
+    """
+    k = _block_len(min_len)
+    hits = hay_blocks.keys() & needle_grams
+    if not hits:
+        return False
+    checked: set[str] = set()
+    for block in hits:
+        for p in hay_blocks[block]:
+            lo = max(0, p + k - min_len)
+            hi = min(p, len(haystack) - min_len)
+            for s in range(lo, hi + 1):
+                window = haystack[s : s + min_len]
+                if window in checked:
+                    continue
+                checked.add(window)
+                if any(window in v for v in needle_views):
+                    return True
+    return False
+
+
+class _Body:
+    """A body text plus its lazily built match indexes.
+
+    Cost: ``O(len(text))`` once per body to index it (all k-grams when used
+    as a needle, aligned blocks when used as a haystack), then
+    ``O(len(haystack) / k)`` set work per comparison, plus window checks only
+    on block hits — instead of an ``O(len(needle) * len(haystack))`` scan.
+    """
+
+    __slots__ = ("_blocks", "_grams", "_views", "raw")
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+        self._views: list[str] | None = None
+        self._grams: set[str] | None = None
+        self._blocks: list[tuple[str, dict[str, list[int]]]] | None = None
+
+    @property
+    def views(self) -> list[str]:
+        if self._views is None:
+            self._views = _match_views(self.raw)
+        return self._views
+
+    @property
+    def grams(self) -> set[str]:
+        if self._grams is None:
+            self._grams = _all_grams(self.views, _block_len(MIN_LEN))
+        return self._grams
+
+    @property
+    def blocks(self) -> list[tuple[str, dict[str, list[int]]]]:
+        if self._blocks is None:
+            k = _block_len(MIN_LEN)
+            self._blocks = [(v, _aligned_blocks(v, k)) for v in self.views]
+        return self._blocks
+
+
+def _shares_body(haystack: _Body, needle: _Body) -> bool:
+    """True iff any view of ``haystack`` shares a ``≥ MIN_LEN``-char
+    substring with any view of ``needle``."""
+    if len(haystack.raw) < MIN_LEN or len(needle.raw) < MIN_LEN:
+        return False
+    return any(
+        _match_indexed(hv, hb, needle.views, needle.grams, MIN_LEN)
+        for hv, hb in haystack.blocks
+    )
+
+
+def shares_substring(haystack: str, needle: str, min_len: int) -> bool:
+    """Return True iff ``haystack`` and ``needle`` share a substring of length
+    ``≥ min_len`` (raw text, no JSON views).
+
+    ``O(len(needle))`` to index the needle's k-grams plus
+    ``O(len(haystack) / k)`` set work; see :func:`_match_indexed`.
     """
     if len(haystack) < min_len or len(needle) < min_len:
         return False
-    # Quick fast-path: full needle in haystack.
-    if needle in haystack:
-        return True
-    for start in range(len(needle) - min_len + 1):
-        chunk = needle[start : start + min_len]
-        if chunk in haystack:
-            return True
-    return False
+    k = _block_len(min_len)
+    return _match_indexed(
+        haystack,
+        _aligned_blocks(haystack, k),
+        [needle],
+        _all_grams([needle], k),
+        min_len,
+    )
 
 
 # Expose tool_call helper for tests / Stage-2 wiring.

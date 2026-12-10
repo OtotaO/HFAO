@@ -54,32 +54,58 @@ REPLAY_UNSUPPORTED_FRAMEWORKS: frozenset[str] = frozenset(
 )
 
 
+def canonical_framework(framework: str | None) -> str | None:
+    """Canonical registry key for a framework tag.
+
+    Lower-cased with hyphens and spaces folded to underscores, so
+    ``"openai-agents"``, ``"OpenAI-Agents"`` and ``"openai_agents"`` all map
+    to the key the replay drivers register under (``"openai_agents"``).
+    ``None`` / blank → ``None``.
+    """
+    if framework is None:
+        return None
+    key = framework.strip().lower().replace("-", "_").replace(" ", "_")
+    return key or None
+
+
 def _framework_for(observation: Observation) -> str | None:
-    """Best-effort framework identification from observation metadata."""
+    """Best-effort framework identification from observation metadata.
+
+    Returns the canonical key (see :func:`canonical_framework`).
+    """
     md = observation.metadata or {}
     for key in ("framework", "openinference.framework", "hfao.framework"):
-        if md.get(key):
-            return md[key].strip().lower()
+        canonical = canonical_framework(md.get(key))
+        if canonical:
+            return canonical
     # Fall back to span name prefixes the instrumentations emit, e.g.
     # ``crewai.task``, ``langgraph.node``, ``openai-agents.run``.
-    name = (observation.name or "").lower()
+    name = observation.name or ""
     if "." in name:
-        prefix = name.split(".", 1)[0]
-        if prefix in REPLAY_SUPPORTED_FRAMEWORKS or prefix in REPLAY_UNSUPPORTED_FRAMEWORKS:
+        prefix = canonical_framework(name.split(".", 1)[0])
+        if prefix is not None and (
+            prefix in REPLAY_SUPPORTED_FRAMEWORKS
+            or prefix in REPLAY_UNSUPPORTED_FRAMEWORKS
+        ):
             return prefix
     return None
 
 
 def is_replay_supported(framework: str | None) -> bool:
     """Return ``True`` iff ``framework`` is in the replay-supported registry."""
-    if framework is None:
+    canonical = canonical_framework(framework)
+    if canonical is None:
         return False
-    return framework.strip().lower() in REPLAY_SUPPORTED_FRAMEWORKS
+    return canonical in REPLAY_SUPPORTED_FRAMEWORKS
 
 
 def replay_supported_for_observations(observations: list[Observation]) -> bool:
     """Return True iff *any* observation in the trace is from a replay-supported
     framework.
+
+    This is a trace-level summary only. It must **not** be stamped on
+    individual edges: each edge's ``replay_supported`` comes from its target
+    observation's framework (``is_replay_supported(framework_of(target))``).
 
     A multi-framework trace where at least one agent is LangGraph (say) can
     still benefit from counterfactual replay at that node; we surface the flag
@@ -104,6 +130,7 @@ def framework_of(observation: Observation) -> str | None:
 __all__ = [
     "REPLAY_SUPPORTED_FRAMEWORKS",
     "REPLAY_UNSUPPORTED_FRAMEWORKS",
+    "canonical_framework",
     "framework_of",
     "is_replay_supported",
     "replay_supported_for_observations",
