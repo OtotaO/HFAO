@@ -23,6 +23,8 @@ from hfao.compute.causal import (
     attribute_failure,
     framework_of,
     is_replay_supported,
+    select_judge,
+    should_attribute,
     stage1_static,
     stage3_judge,
 )
@@ -40,6 +42,9 @@ from hfao.compute.causal.counterfactual import (
 from hfao.compute.causal.judge import (
     _EXCERPT_CHARS,  # pyright: ignore[reportPrivateUsage]  # private budget under test
     _MAX_PROMPT_CHARS,  # pyright: ignore[reportPrivateUsage]  # private budget under test
+    AnthropicJudge,
+    HFJudge,
+    OpenAIJudge,
     _parse_judge_json,  # pyright: ignore[reportPrivateUsage]  # private parser under test
     _render_trace,  # pyright: ignore[reportPrivateUsage]  # private renderer under test
     _select_candidates,  # pyright: ignore[reportPrivateUsage]  # private helper under test
@@ -54,6 +59,7 @@ from hfao.schema.events import (
     TokenUsage,
     ToolCall,
 )
+from hfao.schema.scores import Score
 from hfao.storage.duckdb_backend import DuckDBBackend
 
 _NOW = datetime(2026, 6, 10, 12, 0, 0, tzinfo=timezone.utc)
@@ -789,3 +795,195 @@ def test_stage2_no_edge_when_outcome_has_driver_error() -> None:
     result = stage2_counterfactual([_lg("lg1", status="error")], [_hint("lg1")])
     assert result.edges == []
     assert any("resume failed" in e for e in result.driver_errors)
+
+
+# --------------------------------------------------------------------------- #
+# Regressions: §8.1 score trigger, duplicate edges, re-run semantics, judge
+# provider chain (Q-1)
+# --------------------------------------------------------------------------- #
+
+
+def _success(value: float) -> Score:
+    return Score(
+        project_id="p1", trace_id="t1", name="success", value=value,
+        source="API", timestamp=_NOW,
+    )
+
+
+def test_should_attribute_success_score_trigger() -> None:
+    ok = [_obs(obs_id="a1")]
+    assert should_attribute(ok, [_success(0.2)]) is True
+    assert should_attribute(ok, [_success(0.5)]) is False
+    assert should_attribute(ok, [_success(0.9)]) is False
+    assert should_attribute([_obs(obs_id="a1", status="error")], []) is True
+
+
+def test_pipeline_triggers_on_low_success_score(backend: DuckDBBackend) -> None:
+    backend.write_events([_obs(obs_id="o1"), _obs(obs_id="o2", start_offset_ms=50)])
+    backend.write_scores([_success(0.2)])
+    result = attribute_failure(
+        backend, project_id="p1", trace_id="t1",
+        config=HFAOConfig(), judge=DeterministicJudge(),
+    )
+    assert result.edges, "a success score < 0.5 is a §8.1 trigger"
+
+
+def test_pipeline_no_trigger_on_passing_success_score(backend: DuckDBBackend) -> None:
+    backend.write_events([_obs(obs_id="o1")])
+    backend.write_scores([_success(0.5)])
+    result = attribute_failure(
+        backend, project_id="p1", trace_id="t1",
+        config=HFAOConfig(), judge=DeterministicJudge(),
+    )
+    assert result.edges == []
+
+
+def test_static_tool_dependency_one_edge_per_pair() -> None:
+    quote = "the quick brown fox jumps over the lazy dog and runs"
+    search = _obs(
+        obs_id="o1", obs_type="RETRIEVAL", name="search",
+        output=quote + " — and more padding to push it well past 32 chars",
+    )
+    tool = _obs(
+        obs_id="o2", obs_type="TOOL", name="multi",
+        tool_calls=[
+            ToolCall(id="c1", name="fetch", arguments='{"q": "' + quote + '"}'),
+            ToolCall(id="c2", name="lookup", arguments='{"k": "' + quote + '"}'),
+        ],
+        start_offset_ms=100,
+    )
+    edges = [e for e in stage1_static([search, tool]) if e.edge_type == "TOOL_DEPENDENCY"]
+    assert [(e.source_observation_id, e.target_observation_id) for e in edges] == [
+        ("o1", "o2")
+    ]
+
+
+class _ScriptedJudge:
+    model = "scripted"
+
+    def __init__(self, hyps: list[JudgeHypothesis]) -> None:
+        self._hyps = hyps
+
+    def attribute(
+        self, observations: Sequence[Observation], candidates: Sequence[Observation]
+    ) -> list[JudgeHypothesis]:
+        del observations, candidates
+        return list(self._hyps)
+
+
+def test_judge_dedups_repeated_observation_id() -> None:
+    o = _obs(obs_id="x", status="error")
+    judge = _ScriptedJudge(
+        [JudgeHypothesis("x", 0.4, "weak"), JudgeHypothesis("x", 0.9, "strong")]
+    )
+    edges = stage3_judge([o], [], judge=judge)
+    assert [(e.source_observation_id, e.confidence) for e in edges] == [("x", 0.9)]
+    assert edges[0].evidence == "strong"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="SPEC §16 Q-31 (pending): re-runs upsert and keep stale hypotheses",
+)
+def test_pipeline_rerun_with_different_judge_verdict_replaces_hypothesis(
+    backend: DuckDBBackend,
+) -> None:
+    backend.write_events(
+        [_obs(obs_id="x", status="error"), _obs(obs_id="y", status="error",
+                                                start_offset_ms=50)]
+    )
+    for blamed in ("x", "y"):
+        attribute_failure(
+            backend, project_id="p1", trace_id="t1", config=HFAOConfig(),
+            judge=_ScriptedJudge([JudgeHypothesis(blamed, 0.9, "it")]),
+        )
+    judged = {
+        e.source_observation_id
+        for e in backend.get_causal_edges("p1", "t1")
+        if e.method == "LLM_JUDGE"
+    }
+    assert judged == {"y"}
+
+
+@pytest.fixture
+def no_judge_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HF_TOKEN",
+                "HUGGING_FACE_HUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HF_HOME", "/nonexistent-hfao-test")
+    return monkeypatch
+
+
+def _fake_installed(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    import importlib.util
+
+    real = importlib.util.find_spec
+
+    def fake(name: str, package: str | None = None) -> object:
+        if name in ("anthropic", "openai"):
+            return object() if name in names else None
+        return real(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake)
+
+
+def test_select_judge_falls_back_to_openai_with_its_model(
+    no_judge_env: pytest.MonkeyPatch,
+) -> None:
+    _fake_installed(no_judge_env, "openai")
+    no_judge_env.setenv("OPENAI_API_KEY", "sk-test")
+    judge = select_judge(HFAOConfig())
+    assert isinstance(judge, OpenAIJudge)
+    assert judge.model == "gpt-4o-mini"
+
+
+def test_select_judge_prefers_anthropic_when_usable(
+    no_judge_env: pytest.MonkeyPatch,
+) -> None:
+    _fake_installed(no_judge_env, "anthropic", "openai")
+    no_judge_env.setenv("ANTHROPIC_API_KEY", "a")
+    no_judge_env.setenv("OPENAI_API_KEY", "o")
+    judge = select_judge(HFAOConfig())
+    assert isinstance(judge, AnthropicJudge)
+    assert judge.model == "claude-haiku-4-5"
+
+
+def test_select_judge_openai_provider_model(no_judge_env: pytest.MonkeyPatch) -> None:
+    _fake_installed(no_judge_env, "openai")
+    no_judge_env.setenv("OPENAI_API_KEY", "o")
+    default = select_judge(HFAOConfig(judge_provider="openai"))
+    assert isinstance(default, OpenAIJudge)
+    assert default.model == "gpt-4o-mini"
+    custom = select_judge(HFAOConfig(judge_provider="openai", judge_model="gpt-4o"))
+    assert isinstance(custom, OpenAIJudge)
+    assert custom.model == "gpt-4o"
+
+
+def test_select_judge_hf_never_gets_anthropic_model(
+    no_judge_env: pytest.MonkeyPatch,
+) -> None:
+    _fake_installed(no_judge_env)
+    no_judge_env.setenv("HF_TOKEN", "hf_test")
+    judge = select_judge(HFAOConfig(judge_provider="hf", judge_model="Qwen/Qwen3-8B"))
+    assert isinstance(judge, HFJudge)
+    assert judge.model == "Qwen/Qwen3-8B"
+
+
+def test_no_judge_available_skips_stage3(
+    no_judge_env: pytest.MonkeyPatch,
+    backend: DuckDBBackend,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No usable provider: no stub edges, Stage 3 skipped and logged (Q-29)."""
+    import logging
+
+    _fake_installed(no_judge_env)
+    assert not isinstance(select_judge(HFAOConfig()), DeterministicJudge)
+    backend.write_events([_obs(obs_id="o1", status="error")])
+    with caplog.at_level(logging.WARNING, logger="hfao.compute.causal.pipeline"):
+        result = attribute_failure(
+            backend, project_id="p1", trace_id="t1", config=HFAOConfig(),
+        )
+    assert result.skipped_judge is True
+    assert result.judge_edge_count == 0
+    assert "stage3 judge failed" in caplog.text
