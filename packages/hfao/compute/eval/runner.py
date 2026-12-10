@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
@@ -129,8 +129,9 @@ def http_runtime(url: str, *, timeout: float = 30.0) -> Runtime:
 
     Body shape: ``{"input": ..., "metadata": ...}``. The runtime is expected
     to reply with ``{"output": ...}`` (JSON); the value of ``output`` is
-    returned as-is. Any non-200 response returns ``None`` (the evaluators
-    handle missing output gracefully).
+    returned as-is. Any non-200 response, a non-JSON body or a JSON body
+    that is not an object returns ``None`` (the evaluators handle missing
+    output gracefully).
 
     When the runner has minted a trace id for the call
     (``ctx.metadata["trace_id"]``, 32 lowercase hex), it is propagated as a
@@ -152,10 +153,13 @@ def http_runtime(url: str, *, timeout: float = 30.0) -> Runtime:
             )
             if resp.status_code != 200:
                 return None
-            body: dict[str, Any] = resp.json()
-            return body.get("output")
-        except httpx.HTTPError:
+            parsed: Any = resp.json()
+        except (httpx.HTTPError, ValueError):
+            # ValueError covers a non-JSON reply (json.JSONDecodeError).
             return None
+        if not isinstance(parsed, dict):
+            return None
+        return cast("dict[str, Any]", parsed).get("output")
 
     return _call
 

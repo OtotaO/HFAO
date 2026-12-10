@@ -37,6 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -327,13 +328,22 @@ WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 
 
 def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
-    """POST ``payload`` as JSON to ``url``. Returns ``(ok, error_message)``."""
+    """POST ``payload`` as JSON to ``url``. Returns ``(ok, error_message)``.
+
+    Only absolute ``http``/``https`` URLs are posted to, and redirects are
+    never followed. The error message carries the status code only: the
+    receiver's response body is not persisted into ``delivery_errors``.
+    Destination-address restrictions are SPEC §16 Q-33 (pending).
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return False, "unsupported channel URL"
     try:
-        resp = httpx.post(url, json=payload, timeout=5.0)
+        resp = httpx.post(url, json=payload, timeout=5.0, follow_redirects=False)
     except httpx.HTTPError as exc:
         return False, str(exc)
     if resp.status_code >= 400:
-        return False, f"HTTP {resp.status_code}: {resp.text[:120]}"
+        return False, f"HTTP {resp.status_code}"
     return True, None
 
 

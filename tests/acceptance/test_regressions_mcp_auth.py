@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 import jwt as pyjwt
@@ -400,3 +401,49 @@ def test_clickhouse_where_percent_filters_are_literal(where: str) -> None:
     final = client.final_sql[-1]
     assert "WHERE project_id = 'proj') AS events" in final
     assert f"WHERE ({where})" in final
+
+
+# ---------------------------------------------------------------------------
+# §9.3: only API-key auth is wired; other bearers fail closed and the
+# docstrings say so (HF OAuth / OIDC on MCP are SPEC §16 Q-35, pending)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        "Bearer hf_abcdefghijklmnopqrstuvwxyz0123456789",
+        "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl",
+        "Token hfao_pat_whatever",
+    ],
+)
+def test_mcp_non_api_key_bearers_fail_closed(authorization: str, tmp_path: Path) -> None:
+    from hfao.mcp_server.auth import AuthError, bind_identity, require_identity, resolve_identity
+
+    control = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+    control.init_schema()
+    try:
+        assert resolve_identity(control, authorization=authorization) is None
+        with bind_identity(None), pytest.raises(AuthError):
+            require_identity(control)
+    finally:
+        control.close()
+
+
+def test_mcp_auth_docstring_matches_wiring() -> None:
+    import pathlib
+
+    import hfao.auth.hf_oauth as hf_mod
+    import hfao.auth.oidc as oidc_mod
+    import hfao.mcp_server as mcp_pkg
+    import hfao.mcp_server.auth as mcp_auth
+
+    pkg_dir = pathlib.Path(mcp_pkg.__file__).parent
+    for src in pkg_dir.glob("*.py"):
+        text = src.read_text()
+        assert "hfao.auth.oidc" not in text.replace("``hfao.auth.oidc``", "")
+        assert "hfao.auth.hf_oauth" not in text.replace("``hfao.auth.hf_oauth``", "")
+    assert "Only API key is implemented" in (mcp_auth.__doc__ or "")
+    assert "ASGI middleware" not in (mcp_auth.__doc__ or "")
+    assert "no consumer yet" in (hf_mod.__doc__ or "")
+    assert "No surface" in (oidc_mod.__doc__ or "")

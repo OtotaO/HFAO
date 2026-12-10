@@ -332,3 +332,32 @@ def test_eval_context_is_a_struct() -> None:
     assert isinstance(ctx, msgspec.Struct)
     assert ctx.expected_output is None
     assert ctx.metadata == {}
+
+
+# --------------------------------------------------------------------------- #
+# http_runtime: malformed 200 replies follow the documented "returns None"
+# contract instead of raising
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        (b'["x"]', None),
+        (b"not json", None),
+        (b'"just a string"', None),
+        (b'{"output": "ok"}', "ok"),
+    ],
+)
+def test_http_runtime_malformed_reply_returns_none(
+    content: bytes, expected: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from hfao.compute.eval import runner as runner_mod
+
+    def fake_post(url: str, **_k: Any) -> httpx.Response:
+        return httpx.Response(200, content=content)
+
+    monkeypatch.setattr(runner_mod.httpx, "post", fake_post)
+    rt = runner_mod.http_runtime("http://runtime.local/run")
+    assert rt(EvalContext(input="q", output=None)) == expected

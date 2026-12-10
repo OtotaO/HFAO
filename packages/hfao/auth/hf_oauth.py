@@ -9,11 +9,10 @@ endpoint.
 It's deliberately tiny: we don't reimplement the OAuth flow, we just verify
 the token Gradio (or any other HF client) hands us.
 
-Used by:
-  - the cockpit ``settings`` tab to display the logged-in HF user;
-  - the MCP server, when the deployment opts into HF auth instead of bearer
-    PATs (a thin shim that maps the verified HF user to an
-    :class:`hfao.mcp_server.auth.Identity`).
+This is a standalone helper with **no consumer yet**: neither the cockpit
+nor the MCP server calls it. Mapping a verified HF user to a workspace and
+role (§9.3 mode 2, §13.1) needs the membership/session model of SPEC §16
+Q-35 (pending).
 """
 
 from __future__ import annotations

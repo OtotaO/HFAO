@@ -399,3 +399,57 @@ def test_create_monitor_accepts_valid_window(control: ControlPlane, project: str
         threshold=0.1, operator="gt", window="24h",
     )
     assert "INTERVAL '24 HOUR'" in m["sql_query"]
+
+
+# --------------------------------------------------------------------------- #
+# http_webhook: no response body in delivery_errors, http(s) only, no
+# redirects (destination restrictions are SPEC §16 Q-33)
+# --------------------------------------------------------------------------- #
+
+
+def test_http_webhook_does_not_persist_response_body(
+    backend: DuckDBBackend,
+    control: ControlPlane,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from hfao.compute import monitor as monitor_mod
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        seen.append({"url": url, **kwargs})
+        return httpx.Response(403, text="SECRET-internal-page")
+
+    monkeypatch.setattr(monitor_mod.httpx, "post", fake_post)
+    assert monitor_mod.http_webhook("http://internal.local/x", {}) == (False, "HTTP 403")
+    assert seen[0]["follow_redirects"] is False
+
+    backend.write_events([_obs("e1", status="error")])
+    monitor = create_monitor(
+        control, project_id=project, name="err", nl_description="error rate",
+        threshold=0.1, operator="gt", window="1h",
+        channels=["http://internal.local/x"],
+    )
+    MonitorEngine(backend, control).evaluate(monitor)
+    [alert] = control.list_alerts(project_id=project)
+    assert "SECRET" not in alert["delivery_errors"]
+    assert "HTTP 403" in alert["delivery_errors"]
+
+
+@pytest.mark.parametrize(
+    "url", ["file:///etc/passwd", "alice@example.com", "gopher://h/x", "http:///nohost"]
+)
+def test_http_webhook_rejects_non_http_urls(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hfao.compute import monitor as monitor_mod
+
+    def fail_post(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("httpx.post must not be called")
+
+    monkeypatch.setattr(monitor_mod.httpx, "post", fail_post)
+    ok, err = monitor_mod.http_webhook(url, {})
+    assert ok is False
+    assert err == "unsupported channel URL"
