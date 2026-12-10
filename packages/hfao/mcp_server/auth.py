@@ -20,10 +20,12 @@ import base64
 import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar, Token
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from fastmcp.server.dependencies import get_http_headers
 from msgspec import Struct
+
+from hfao.auth.rbac import Permission, Role, can
 
 if TYPE_CHECKING:
     from hfao.storage.control_plane import ControlPlane
@@ -152,10 +154,31 @@ def authorize_project(control: ControlPlane, project_id: str) -> Identity:
     return identity
 
 
+def authorize_project_permission(
+    control: ControlPlane, project_id: str, permission: Permission
+) -> Identity:
+    """:func:`authorize_project` plus a §13.2 RBAC check.
+
+    The identity's role must grant ``permission``; an unknown role string is
+    denied (fail closed). Raises :class:`AuthError` in every denial case.
+    """
+    identity = authorize_project(control, project_id)
+    try:
+        allowed = can(cast(Role, identity.role), permission)
+    except KeyError:
+        allowed = False
+    if not allowed:
+        raise AuthError(
+            f"role {identity.role!r} lacks permission {permission.value!r}"
+        )
+    return identity
+
+
 __all__ = [
     "AuthError",
     "Identity",
     "authorize_project",
+    "authorize_project_permission",
     "bind_identity",
     "current_identity",
     "require_identity",

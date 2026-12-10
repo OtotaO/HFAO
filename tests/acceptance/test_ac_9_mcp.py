@@ -411,3 +411,139 @@ def test_tool_errors_are_clean(server_url: str, env: Env) -> None:
         )
         assert "limit must be >= 0" in message
         assert "Binder Error" not in message
+
+
+# --------------------------------------------------------------------------- #
+# RBAC (§13.2), read-only gate (§9.1) and audit on MCP write tools.
+# --------------------------------------------------------------------------- #
+
+
+def _seed_dataset(env: Env) -> str:
+    ds = env.control.create_dataset(project_id=env.project_a, name="ds")
+    env.control.add_dataset_item(
+        project_id=env.project_a, dataset_id=ds["id"], input="hi", expected_output="hi"
+    )
+    return str(ds["id"])
+
+
+def _call_ok(url: str, key: str, tool: str, args: dict[str, Any]) -> Any:
+    async def go() -> Any:
+        async with _client(url, key) as client:
+            return (await client.call_tool(tool, args)).data
+
+    return _run(go())
+
+
+def _sub_args(env: Env) -> dict[str, Any]:
+    return {
+        "project": env.project_a,
+        "subscriber_kind": "role",
+        "subscriber_id": "oncall",
+        "channels": ["http://127.0.0.1:9/hook"],
+    }
+
+
+def _score_args(env: Env) -> dict[str, Any]:
+    return {
+        "project": env.project_a,
+        "trace_id": "t1",
+        "observation_id": "o1",
+        "name": "quality",
+        "value": 1.0,
+    }
+
+
+def _eval_scores(env: Env) -> int:
+    rows = env.backend.execute_readonly_sql(
+        env.project_a, "SELECT count(*) AS n FROM scores WHERE eval_run_id IS NOT NULL"
+    )
+    return int(rows[0]["n"])
+
+
+def test_viewer_key_cannot_write_via_mcp(server_url: str, env: Env) -> None:
+    dataset = _seed_dataset(env)
+    for tool, args in (
+        ("score_observation", _score_args(env)),
+        ("create_subscription", _sub_args(env)),
+        (
+            "run_eval",
+            {"project": env.project_a, "dataset": dataset, "evaluators": ["exact_match"]},
+        ),
+    ):
+        message = _call_error(server_url, env.viewer_key_a, tool, args)
+        assert "lacks permission" in message, tool
+    assert env.backend.get_scores(env.project_a, "t1") == []
+    assert env.control.list_subscriptions(project_id=env.project_a) == []
+    assert _eval_scores(env) == 0
+    assert env.control.list_audit(env.ws_a_id) == []
+    # Reads still work for a viewer.
+    assert _list_traces(server_url, env.viewer_key_a, env.project_a, "1=1") == ["t1"]
+    trace = _call_ok(
+        server_url, env.viewer_key_a, "get_trace", {"project": env.project_a, "trace_id": "t1"}
+    )
+    assert trace["trace_id"] == "t1"
+
+
+def test_member_key_can_score_but_not_subscribe(server_url: str, env: Env) -> None:
+    dataset = _seed_dataset(env)
+    _call_ok(server_url, env.member_key_a, "score_observation", _score_args(env))
+    run = _call_ok(
+        server_url,
+        env.member_key_a,
+        "run_eval",
+        {"project": env.project_a, "dataset": dataset, "evaluators": ["exact_match"]},
+    )
+    assert run["status"] == "done"
+    message = _call_error(server_url, env.member_key_a, "create_subscription", _sub_args(env))
+    assert "lacks permission" in message
+    assert env.control.list_subscriptions(project_id=env.project_a) == []
+
+
+def test_admin_key_can_create_subscription(server_url: str, env: Env) -> None:
+    sub = _call_ok(server_url, env.key_a, "create_subscription", _sub_args(env))
+    assert [s["id"] for s in env.control.list_subscriptions(project_id=env.project_a)] == [
+        sub["id"]
+    ]
+
+
+def test_unknown_role_is_denied_not_keyerror(env: Env) -> None:
+    from hfao.auth.rbac import Permission
+    from hfao.mcp_server.auth import (
+        AuthError,
+        Identity,
+        authorize_project_permission,
+        bind_identity,
+    )
+
+    odd = Identity(workspace_id=env.ws_a_id, workspace_slug="acme", role="root", key_id="k")
+    with bind_identity(odd), pytest.raises(AuthError, match="lacks permission"):
+        authorize_project_permission(env.control, env.project_a, Permission.TRACE_READ)
+
+
+def test_run_eval_blocked_in_readonly(env: Env) -> None:
+    dataset = _seed_dataset(env)
+    app = build_asgi_app(HFAOConfig(mcp_read_only=True), env.backend, env.control)
+    args = {"project": env.project_a, "dataset": dataset, "evaluators": ["exact_match"]}
+    with _running(app) as url:
+        message = _call_error(url, env.key_a, "run_eval", args)
+    assert "read-only" in message.lower()
+    assert _eval_scores(env) == 0
+
+
+def test_mcp_write_tools_record_audit(server_url: str, env: Env) -> None:
+    dataset = _seed_dataset(env)
+    sub = _call_ok(server_url, env.key_a, "create_subscription", _sub_args(env))
+    run = _call_ok(
+        server_url,
+        env.key_a,
+        "run_eval",
+        {"project": env.project_a, "dataset": dataset, "evaluators": ["exact_match"]},
+    )
+    key_row = env.control.verify_api_key(env.key_a)
+    assert key_row is not None
+    audit = {a["action"]: a for a in env.control.list_audit(env.ws_a_id)}
+    assert {"create_subscription", "run_eval"} <= set(audit)
+    assert audit["create_subscription"]["actor"] == key_row["id"]
+    assert audit["create_subscription"]["target"].endswith(sub["id"])
+    assert audit["run_eval"]["actor"] == key_row["id"]
+    assert audit["run_eval"]["target"].endswith(run["id"])
