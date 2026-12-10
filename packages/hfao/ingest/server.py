@@ -15,11 +15,20 @@ configured ``HFAO_REDIS_URL``.
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import logging
 import threading
 import time
+import zlib
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
+from google.protobuf.json_format import MessageToJson
+from google.protobuf.message import Message
+from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
+from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -40,6 +49,7 @@ log = logging.getLogger(__name__)
 
 _BATCH_MAX_AGE_S = 2.0
 _RETRY_DELAYS_S = (0.1, 0.5, 2.0)
+_STOP_DRAIN_DEADLINE_S = 10.0
 
 
 class IngestWriter:
@@ -54,16 +64,42 @@ class IngestWriter:
     def start(self) -> None:
         self._thread.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = _STOP_DRAIN_DEADLINE_S + 5.0) -> None:
+        """Signal stop and wait for the final drain to finish.
+
+        The default timeout covers the final-drain deadline plus one
+        worst-case flush (retry back-off included), so the thread is not
+        abandoned mid-write.
+        """
         self._stop.set()
-        self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            obs, scs = self._buffer.drain(timeout=_BATCH_MAX_AGE_S)
-            if not obs and not scs:
-                continue
-            self._flush(obs, scs)
+            try:
+                obs, scs = self._buffer.drain(timeout=_BATCH_MAX_AGE_S)
+                if not obs and not scs:
+                    continue
+                self._flush(obs, scs)
+            except Exception:  # noqa: BLE001 — the writer must never die
+                log.exception("ingest writer loop error; continuing")
+                self._stop.wait(0.1)
+        self._final_drain()
+
+    def _final_drain(self) -> None:
+        """Flush batches already accepted (HTTP 200) before exiting."""
+        deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
+        while time.monotonic() < deadline:
+            try:
+                obs, scs = self._buffer.drain(timeout=0.05)
+                if not obs and not scs:
+                    return
+                self._flush(obs, scs)
+            except Exception:  # noqa: BLE001
+                log.exception("ingest writer final drain failed")
+                return
+        log.error("ingest writer stop deadline reached with batches still queued")
 
     def _flush(self, observations: list[Observation], scores: list[Score]) -> None:
         last_err: Exception | None = None
@@ -90,6 +126,7 @@ def create_app(
     config: HFAOConfig,
     redactor: Redactor | None = None,
     body_offloader: BodyOffloader | None = None,
+    on_shutdown: Callable[[], None] | None = None,
 ) -> Starlette:
     redactor = redactor or Redactor()
     body_offloader = body_offloader or BodyOffloader(
@@ -118,14 +155,94 @@ def create_app(
             redactor=redactor,
         )
 
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        yield
+        if on_shutdown is not None:
+            on_shutdown()
+
     return Starlette(
         debug=False,
+        lifespan=lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
             Route("/v1/traces", v1_traces, methods=["POST"]),
             Route("/v1/logs", v1_logs, methods=["POST"]),
         ],
     )
+
+
+def _too_busy() -> Response:
+    return JSONResponse(
+        {"error": "buffer near full"},
+        status_code=429,
+        headers={"Retry-After": "1"},
+    )
+
+
+async def _read_body(request: Request, limit: int) -> bytes | Response:
+    """Read the request body, enforcing ``limit`` while streaming.
+
+    - A declared ``Content-Length`` over the limit is rejected before any
+      byte is read; otherwise the stream is counted and cut off as soon as
+      it exceeds the limit (chunked uploads, lying Content-Length).
+    - ``Content-Encoding: gzip`` (standard OTLP/HTTP compression) is
+      inflated incrementally; the inflated size is held to the same limit
+      (zip-bomb guard). Corrupt gzip → 400; any other coding → 415.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+        except ValueError:
+            pass
+    encoding = (request.headers.get("content-encoding") or "identity").strip().lower()
+    if encoding not in ("identity", "gzip"):
+        return JSONResponse(
+            {"error": f"unsupported Content-Encoding: {encoding!r}"}, status_code=415
+        )
+    inflater = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16) if encoding == "gzip" else None
+    received = 0
+    chunks: list[bytes] = []
+    produced = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            received += len(chunk)
+            if received > limit:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+            if inflater is None:
+                chunks.append(chunk)
+                continue
+            out = inflater.decompress(chunk, limit + 1 - produced)
+            produced += len(out)
+            if produced > limit or inflater.unconsumed_tail:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+            chunks.append(out)
+        if inflater is not None:
+            out = inflater.flush()
+            produced += len(out)
+            if produced > limit:
+                return JSONResponse({"error": "body too large"}, status_code=413)
+            chunks.append(out)
+            if not inflater.eof:
+                raise zlib.error("truncated gzip stream")
+    except zlib.error as e:
+        return JSONResponse({"error": f"malformed gzip body: {e}"}, status_code=400)
+    return b"".join(chunks)
+
+
+def _is_json(content_type: str) -> bool:
+    return (content_type or "").split(";", 1)[0].strip().lower() == "application/json"
+
+
+def _otlp_response(msg: Message, content_type: str) -> Response:
+    """Encode an Export*ServiceResponse in the request's encoding (OTLP/HTTP)."""
+    if _is_json(content_type):
+        return Response(MessageToJson(msg), media_type="application/json")
+    return Response(msg.SerializeToString(), media_type="application/x-protobuf")
 
 
 async def _handle_traces(
@@ -137,16 +254,13 @@ async def _handle_traces(
     body_offloader: BodyOffloader,
 ) -> Response:
     if buffer.near_full():
-        return JSONResponse(
-            {"error": "buffer near full"},
-            status_code=429,
-            headers={"Retry-After": "1"},
-        )
-    body = await request.body()
-    if len(body) > config.ingest_max_body_bytes:
-        return JSONResponse({"error": "body too large"}, status_code=413)
+        return _too_busy()
+    body = await _read_body(request, config.ingest_max_body_bytes)
+    if isinstance(body, Response):
+        return body
+    content_type = request.headers.get("content-type", "")
     try:
-        spans = parse_traces(body, request.headers.get("content-type", ""))
+        spans = parse_traces(body, content_type)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     except Exception as e:  # noqa: BLE001
@@ -155,13 +269,43 @@ async def _handle_traces(
 
     observations: list[Observation] = []
     scores: list[Score] = []
+    rejected = 0
     for sp in spans:
-        for obs in normalize(sp, default_project_id=config.project):
-            redacted = redactor.redact_observation(obs)
-            observations.append(body_offloader.offload(redacted))
-        scores.extend(normalize_scores(sp))
+        # One poison span must not fail (500) and drop the whole export
+        # batch: process each span fully, and buffer it only on success.
+        try:
+            span_obs = [
+                body_offloader.offload(redactor.redact_observation(obs))
+                for obs in normalize(sp, default_project_id=config.project)
+            ]
+            span_scores = [
+                redactor.redact_score(s)
+                for s in normalize_scores(sp, default_project_id=config.project)
+            ]
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "dropping span that failed ingest processing (trace_id=%s span_id=%s)",
+                sp.trace_id,
+                sp.span_id,
+            )
+            rejected += 1
+            continue
+        observations.extend(span_obs)
+        scores.extend(span_scores)
+    # Re-check after the (awaited) body read: concurrent uploads may have
+    # filled the buffer meanwhile. No await between here and put().
+    if buffer.near_full():
+        return _too_busy()
     buffer.put(observations, scores)
-    return JSONResponse({"accepted": len(observations)})
+    resp = trace_service_pb2.ExportTraceServiceResponse()
+    if rejected:
+        # OTLP/HTTP: a partially accepted request MUST report the rejected
+        # count and an error message so the client knows data was dropped.
+        resp.partial_success.rejected_spans = rejected
+        resp.partial_success.error_message = (
+            f"{rejected} span(s) rejected: failed ingest processing (see server log)"
+        )
+    return _otlp_response(resp, content_type)
 
 
 async def _handle_logs(
@@ -173,18 +317,14 @@ async def _handle_logs(
     redactor: Redactor,
 ) -> Response:
     _ = backend  # reserved: log-to-score merging will hit backend directly
-    _ = redactor  # log scores carry no bodies, but the param keeps parity
     if buffer.near_full():
-        return JSONResponse(
-            {"error": "buffer near full"},
-            status_code=429,
-            headers={"Retry-After": "1"},
-        )
-    body = await request.body()
-    if len(body) > config.ingest_max_body_bytes:
-        return JSONResponse({"error": "body too large"}, status_code=413)
+        return _too_busy()
+    body = await _read_body(request, config.ingest_max_body_bytes)
+    if isinstance(body, Response):
+        return body
+    content_type = request.headers.get("content-type", "")
     try:
-        pairs = parse_logs(body, request.headers.get("content-type", ""))
+        pairs = parse_logs(body, content_type)
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"error": f"malformed OTLP body: {e}"}, status_code=400)
 
@@ -193,9 +333,14 @@ async def _handle_logs(
     scores: list[Score] = []
     for span_id, ev in pairs:
         synthetic = _synthetic_span_for_event(span_id, ev, config.project)
-        scores.extend(normalize_scores(synthetic))
+        scores.extend(
+            redactor.redact_score(s)
+            for s in normalize_scores(synthetic, default_project_id=config.project)
+        )
+    if buffer.near_full():
+        return _too_busy()
     buffer.put([], scores)
-    return JSONResponse({"accepted": len(scores)})
+    return _otlp_response(logs_service_pb2.ExportLogsServiceResponse(), content_type)
 
 
 def _synthetic_span_for_event(span_id: str, ev: SpanEvent, project_id: str) -> Span:
@@ -210,56 +355,72 @@ def _synthetic_span_for_event(span_id: str, ev: SpanEvent, project_id: str) -> S
     )
 
 
-def serve(config: HFAOConfig) -> None:  # pragma: no cover - boots granian
-    """Boot Granian with the ingest app. Production entry point."""
-    from hfao.storage.clickhouse_backend import ClickHouseBackend
-    from hfao.storage.duckdb_backend import DuckDBBackend
+def _build_backend(config: HFAOConfig) -> StorageBackend:
+    from hfao.storage.clickhouse_backend import ClickHouseBackend  # noqa: PLC0415
+    from hfao.storage.duckdb_backend import DuckDBBackend  # noqa: PLC0415
 
-    backend: StorageBackend
     if config.backend == "duckdb":
         d = DuckDBBackend(config.duckdb_path)
         d.init_schema()
-        backend = d
-    elif config.backend == "clickhouse":
+        return d
+    if config.backend == "clickhouse":
         if not config.clickhouse_dsn:
             raise ValueError("HFAO_CLICKHOUSE_DSN must be set for clickhouse backend")
         c = ClickHouseBackend(config.clickhouse_dsn)
         c.init_schema()
-        backend = c
-    else:
-        raise ValueError(f"Unknown backend: {config.backend}")
+        return c
+    raise ValueError(f"Unknown backend: {config.backend}")
 
-    buffer = make_buffer(config.redis_url)
+
+def serve(config: HFAOConfig) -> None:
+    """Boot Granian with the ingest app. Production entry point (§7.1).
+
+    The parent process only supervises: Granian workers are separate
+    processes, so each one builds its own backend, buffer and
+    ``IngestWriter`` in :func:`granian_app` (a factory). The parent must not
+    open the DuckDB file itself, because the worker needs its write lock.
+    """
+    _SERVE_CONFIG[0] = config
+    _run_granian(config)
+
+
+# Config handed from ``serve()`` to the worker factory. Inherited when
+# Granian forks its workers; a spawned worker re-reads the environment.
+_SERVE_CONFIG: list[HFAOConfig | None] = [None]
+
+
+def granian_app() -> Starlette:
+    """Granian worker factory: build the full ingest stack in this process."""
+    config = _SERVE_CONFIG[0] or HFAOConfig.from_env()
+    backend = _build_backend(config)
+    # §7.2: batches that exhaust retries go to ``dead-letter/`` next to
+    # the single-binary data file (Redis shapes use ``hfao:dlq``).
+    buffer = make_buffer(
+        config.redis_url, dlq_dir=Path(config.duckdb_path).parent / "dead-letter"
+    )
     writer = IngestWriter(backend=backend, buffer=buffer)
     writer.start()
-
-    app = create_app(backend=backend, buffer=buffer, config=config)
-    _run_granian(app, config)
-    writer.stop()
-
-
-_SERVE_APP: list[Starlette | None] = [None]
-
-
-def granian_app() -> Starlette:  # pragma: no cover - invoked by granian
-    app = _SERVE_APP[0]
-    if app is None:
-        raise RuntimeError("ingest app not initialized; call serve() first")
-    return app
+    # Drain and stop the writer when the worker shuts down: the ASGI
+    # lifespan shutdown is the normal path, atexit the fallback.
+    atexit.register(writer.stop)
+    return create_app(
+        backend=backend,
+        buffer=buffer,
+        config=config,
+        on_shutdown=writer.stop,
+    )
 
 
-def _run_granian(app: Starlette, config: HFAOConfig) -> None:  # pragma: no cover
+def _run_granian(config: HFAOConfig) -> None:
     import granian  # noqa: PLC0415
 
-    # granian's Server API: pass a reference string; we stash the app in a
-    # module attribute that Granian imports.
-    _SERVE_APP[0] = app
     granian_cls: Any = granian.Granian
     granian_server = granian_cls(
         "hfao.ingest.server:granian_app",
         address=config.ingest_host,
         port=config.ingest_port,
         interface="asgi",
+        factory=True,
     )
     granian_server.serve()
 
@@ -278,9 +439,12 @@ def _main() -> None:  # pragma: no cover — container entrypoint
     delegates to :func:`serve`. Used by ``docker/ingest.Dockerfile`` and
     the Helm chart's ingest Deployment.
     """
-    from hfao.config import HFAOConfig
+    # Call through the canonical module, not ``__main__``: Granian imports
+    # ``hfao.ingest.server`` afresh to find the factory, and the config
+    # stash must live on that module object.
+    from hfao.ingest import server as _server  # noqa: PLC0415
 
-    serve(HFAOConfig.from_env())
+    _server.serve(HFAOConfig.from_env())
 
 
 if __name__ == "__main__":  # pragma: no cover

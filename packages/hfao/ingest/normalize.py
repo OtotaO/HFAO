@@ -11,7 +11,11 @@ default (per §0 reader contract).
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, cast
@@ -25,6 +29,19 @@ from hfao.schema.events import (
 )
 from hfao.schema.otlp import Span, SpanEvent
 from hfao.schema.scores import Score
+
+# ---- §7.4 event_version: per-process monotonic counter seeded at start ----
+#
+# Seeded with microseconds since the epoch (~1.8e15, fits BIGINT/UInt64) so
+# versions also keep increasing across process restarts.
+_EVENT_VERSION = itertools.count(time.time_ns() // 1_000)
+_EVENT_VERSION_LOCK = threading.Lock()
+
+
+def _next_event_version() -> int:
+    with _EVENT_VERSION_LOCK:
+        return next(_EVENT_VERSION)
+
 
 # ---- OTel GenAI operation.name → HFAO observation type ----
 
@@ -82,24 +99,34 @@ def normalize(span: Span, *, default_project_id: str = "default") -> list[Observ
     return [_from_generic(span, common)]
 
 
-def normalize_scores(span: Span) -> list[Score]:
+def normalize_scores(span: Span, *, default_project_id: str = "default") -> list[Score]:
     """Pull ``gen_ai.evaluation.result`` events off the span into Scores.
 
     SPEC §5.1: logs with ``gen_ai.evaluation.result`` names are merged into
     the parent span's scores. Span events are treated the same way.
     """
-    project_id, trace_id, observation_id = _ids(span, default_project_id="default")
+    project_id, trace_id, observation_id = _ids(span, default_project_id=default_project_id)
     out: list[Score] = []
     for ev in span.events:
         if ev.name != "gen_ai.evaluation.result":
             continue
         score_name = str(ev.attributes.get("gen_ai.evaluation.name", "evaluation"))
-        raw_value = ev.attributes.get("gen_ai.evaluation.score")
+        # OTel GenAI semconv: gen_ai.evaluation.score.value / .label;
+        # the bare gen_ai.evaluation.score key is the legacy fallback.
+        raw_value = ev.attributes.get("gen_ai.evaluation.score.value")
+        if raw_value is None:
+            raw_value = ev.attributes.get("gen_ai.evaluation.score")
+        label = ev.attributes.get("gen_ai.evaluation.score.label")
         value: float | None
         try:
             value = float(raw_value) if raw_value is not None else None
         except (TypeError, ValueError):
             value = None
+        string_value: str | None
+        if label is not None:
+            string_value = _to_str_or_none(label)
+        else:
+            string_value = None if value is not None else _to_str_or_none(raw_value)
         judge_model = ev.attributes.get("gen_ai.response.model") or ev.attributes.get(
             "gen_ai.request.model"
         )
@@ -111,7 +138,7 @@ def normalize_scores(span: Span) -> list[Score]:
                 observation_id=observation_id,
                 name=score_name,
                 value=value,
-                string_value=None if value is not None else _to_str_or_none(raw_value),
+                string_value=string_value,
                 source="LLM_JUDGE",
                 comment=_to_str_or_none(explanation),
                 judge_model=_to_str_or_none(judge_model),
@@ -129,6 +156,33 @@ def normalize_scores(span: Span) -> list[Score]:
 
 def _has_prefix(attrs: dict[str, Any], prefix: str) -> bool:
     return any(k.startswith(prefix) for k in attrs)
+
+
+def _to_int(v: Any) -> int:
+    """Coerce an OTLP token-count attribute to a non-negative int.
+
+    Malformed values ('lots', NaN, a list, ...) become 0 instead of
+    failing the whole export batch. Accepted inputs keep their previous
+    value (floats truncate: 12.5 → 12).
+    """
+    out: int
+    if isinstance(v, bool | int):
+        out = int(v)
+    elif isinstance(v, float):
+        out = int(v) if math.isfinite(v) else 0
+    elif isinstance(v, str):
+        txt = v.strip()
+        try:
+            out = int(txt)
+        except ValueError:
+            try:
+                f = float(txt)
+            except ValueError:
+                return 0
+            out = int(f) if math.isfinite(f) else 0
+    else:
+        return 0
+    return out if out > 0 else 0
 
 
 def _to_str_or_none(v: Any) -> str | None:
@@ -177,10 +231,13 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
     tags_raw: Any = (
         span.attributes.get("tag.tags") or span.attributes.get("hfao.tags") or []
     )
+    tags: list[str]
     if isinstance(tags_raw, str):
         tags = [tags_raw]
-    else:
+    elif isinstance(tags_raw, list | tuple):
         tags = [str(t) for t in cast("list[Any]", tags_raw)]
+    else:
+        tags = []
     metadata = _extract_metadata(span.attributes)
     return {
         "project_id": project_id,
@@ -265,15 +322,11 @@ def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
             model_params[canonical_key] = _to_str_or_none(attrs[otel_key]) or ""
 
     usage = TokenUsage(
-        prompt_tokens=int(attrs.get("gen_ai.usage.input_tokens") or 0),
-        completion_tokens=int(attrs.get("gen_ai.usage.output_tokens") or 0),
-        cache_read_tokens=int(
-            attrs.get("gen_ai.usage.cache_read.input_tokens") or 0
-        ),
-        cache_creation_tokens=int(
-            attrs.get("gen_ai.usage.cache_creation.input_tokens") or 0
-        ),
-        total_tokens=int(attrs.get("gen_ai.usage.total_tokens") or 0),
+        prompt_tokens=_to_int(attrs.get("gen_ai.usage.input_tokens")),
+        completion_tokens=_to_int(attrs.get("gen_ai.usage.output_tokens")),
+        cache_read_tokens=_to_int(attrs.get("gen_ai.usage.cache_read.input_tokens")),
+        cache_creation_tokens=_to_int(attrs.get("gen_ai.usage.cache_creation.input_tokens")),
+        total_tokens=_to_int(attrs.get("gen_ai.usage.total_tokens")),
     )
     if usage.total_tokens == 0 and (usage.prompt_tokens or usage.completion_tokens):
         usage = TokenUsage(
@@ -309,7 +362,7 @@ def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
         handoff_target_agent_id=_to_str_or_none(
             attrs.get("gen_ai.handoff.target_agent.id")
         ),
-        event_version=1,
+        event_version=_next_event_version(),
         ingested_at=datetime.now(timezone.utc),
         **common,
     )
@@ -358,13 +411,11 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
         }
 
     usage = TokenUsage(
-        prompt_tokens=int(attrs.get("llm.token_count.prompt") or 0),
-        completion_tokens=int(attrs.get("llm.token_count.completion") or 0),
-        cache_read_tokens=int(attrs.get("llm.token_count.prompt_cache.read") or 0),
-        cache_creation_tokens=int(
-            attrs.get("llm.token_count.prompt_cache.write") or 0
-        ),
-        total_tokens=int(attrs.get("llm.token_count.total") or 0),
+        prompt_tokens=_to_int(attrs.get("llm.token_count.prompt")),
+        completion_tokens=_to_int(attrs.get("llm.token_count.completion")),
+        cache_read_tokens=_to_int(attrs.get("llm.token_count.prompt_cache.read")),
+        cache_creation_tokens=_to_int(attrs.get("llm.token_count.prompt_cache.write")),
+        total_tokens=_to_int(attrs.get("llm.token_count.total")),
     )
     if usage.total_tokens == 0 and (usage.prompt_tokens or usage.completion_tokens):
         usage = TokenUsage(
@@ -404,7 +455,7 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
         agent_id=agent_id,
         agent_role=agent_role,
         handoff_target_agent_id=_to_str_or_none(attrs.get("openinference.handoff.target")),
-        event_version=1,
+        event_version=_next_event_version(),
         ingested_at=datetime.now(timezone.utc),
         **common,
     )
@@ -478,7 +529,7 @@ def _from_generic(span: Span, common: dict[str, Any]) -> Observation:
         type="SPAN",
         usage=_empty_usage(),
         cost=_empty_cost(),
-        event_version=1,
+        event_version=_next_event_version(),
         ingested_at=datetime.now(timezone.utc),
         **common,
     )

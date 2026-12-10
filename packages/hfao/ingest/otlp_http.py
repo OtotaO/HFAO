@@ -16,7 +16,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from google.protobuf.json_format import Parse
+from google.protobuf.json_format import ParseDict
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from opentelemetry.proto.common.v1 import common_pb2
@@ -73,10 +73,40 @@ def _parse_proto(body: bytes, content_type: str, msg_cls: Any) -> Any:
     if ct in ("application/x-protobuf", "application/protobuf", ""):
         msg.ParseFromString(body)
     elif ct == "application/json":
-        Parse(body.decode("utf-8"), msg)
+        obj: object = json.loads(body)
+        # OTLP/JSON ignores unknown fields so newer exporters keep working.
+        ParseDict(_hex_ids_to_base64(obj), msg, ignore_unknown_fields=True)
     else:
         raise ValueError(f"Unsupported Content-Type: {content_type!r}")
     return msg
+
+
+# OTLP/JSON deviates from proto3 JSON: trace/span ids are lowercase hex,
+# not base64. Map key → id byte length.
+_HEX_ID_BYTES = {"traceId": 16, "spanId": 8, "parentSpanId": 8}
+
+
+def _hex_ids_to_base64(node: object) -> object:
+    """Rewrite hex ``traceId``/``spanId``/``parentSpanId`` as base64 for ParseDict.
+
+    Values that are not hex of the exact id length (e.g. legacy proto3-JSON
+    base64, which is 24/12 chars) are left as they are.
+    """
+    if isinstance(node, list):
+        return [_hex_ids_to_base64(x) for x in cast("list[object]", node)]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, object] = {}
+    for k, v in cast("dict[str, object]", node).items():
+        n = _HEX_ID_BYTES.get(k)
+        if n is not None and isinstance(v, str) and len(v) == 2 * n:
+            try:
+                out[k] = base64.b64encode(bytes.fromhex(v)).decode("ascii")
+                continue
+            except ValueError:
+                pass
+        out[k] = _hex_ids_to_base64(v)
+    return out
 
 
 def _span_from_proto(
