@@ -50,6 +50,8 @@ _AUTO_INSTRUMENT_MODULES: tuple[tuple[str, str], ...] = (
 
 _state_lock = threading.Lock()
 _initialized: HFAOContext | None = None
+# Provider built by _build_provider (not caller-supplied); shut down on reset.
+_owned_provider: TracerProvider | None = None
 
 
 def init(
@@ -84,7 +86,7 @@ def init(
     """
     from hfao.sdk.context import HFAOContext
 
-    global _initialized
+    global _initialized, _owned_provider
     with _state_lock:
         if _initialized is not None:
             return _initialized
@@ -103,12 +105,24 @@ def init(
             cfg = msgspec.structs.replace(cfg, **overrides)
 
         provider = tracer_provider if tracer_provider is not None else _build_provider(cfg)
+        _owned_provider = provider if tracer_provider is None else None
         from hfao.sdk.context import HFAOBaggageSpanProcessor
 
         provider.add_span_processor(HFAOBaggageSpanProcessor())
         if span_processor is not None:
             provider.add_span_processor(span_processor)
-        trace.set_tracer_provider(provider)
+        existing = trace.get_tracer_provider()
+        if isinstance(existing, TracerProvider) and existing is not provider:
+            # OTel refuses to override a global provider. HFAO's own
+            # surfaces (@observe, score, prompt, the framework extras)
+            # resolve the HFAO provider via tracer_for(), so they still
+            # export; third-party code using the global keeps its own.
+            _logger.warning(
+                "hfao.init(): a global TracerProvider is already installed; "
+                "HFAO spans use HFAO's private provider instead"
+            )
+        else:
+            trace.set_tracer_provider(provider)
 
         instrumented: tuple[str, ...] = ()
         if auto_instrument:
@@ -142,12 +156,33 @@ def require_context() -> HFAOContext:
     return _initialized
 
 
+def tracer_for(name: str) -> trace.Tracer:
+    """Return a tracer on the HFAO provider, resolved at call time.
+
+    Falls back to the global provider before :func:`init` (a no-op
+    tracer unless the application installed one). Using the HFAO
+    provider explicitly keeps HFAO spans flowing when another
+    ``TracerProvider`` already owns the OTel global, or after
+    ``reset_for_testing()`` + a second ``init``.
+    """
+    ctx = _initialized
+    if ctx is not None:
+        return ctx.tracer_provider.get_tracer(name)
+    return trace.get_tracer(name)
+
+
 def reset_for_testing() -> None:
     """Clear the ``HFAOContext`` singleton. Test-only."""
-    global _initialized
+    global _initialized, _owned_provider
     with _state_lock:
         if _initialized is not None:
             _uninstrument(_initialized.instrumentors)
+        if _owned_provider is not None:
+            try:
+                _owned_provider.shutdown()
+            except Exception as exc:  # noqa: BLE001 — best-effort teardown
+                _logger.debug("hfao reset: provider shutdown failed: %s", exc)
+        _owned_provider = None
         _initialized = None
 
 
@@ -228,4 +263,4 @@ def _patch_mcp_meta() -> bool:
     return False
 
 
-__all__ = ["init", "current_context", "require_context", "reset_for_testing"]
+__all__ = ["init", "current_context", "require_context", "reset_for_testing", "tracer_for"]

@@ -5,11 +5,14 @@ also exposes the module-level helpers ``hfao.session`` and ``hfao.prompt``.
 
 Session identity propagation works in two layers:
 
-1. The :func:`session` context manager opens a parent span and sets
-   OpenTelemetry *baggage* (``session.id`` / ``user.id`` /
-   ``gen_ai.conversation.id``) on the active context.
+1. The :func:`session` context manager opens a parent span and stores the
+   session / user ids under *private* OTel context keys. They are
+   deliberately not W3C baggage: the default propagator would serialise
+   baggage into outbound HTTP / MCP requests and leak ``user.id`` to
+   third parties.
 2. :class:`HFAOBaggageSpanProcessor`, registered by :func:`hfao.init`,
-   reads those baggage keys at span-start time and stamps them as
+   reads those context keys at span-start time and stamps
+   ``session.id`` / ``user.id`` / ``gen_ai.conversation.id`` as
    attributes on every descendant span. This is what makes
    ``with hfao.session(user_id="alice"): agent.run(...)`` tag every
    LLM / tool / chain span produced by auto-instrumented frameworks,
@@ -25,38 +28,40 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from opentelemetry import baggage, trace
 from opentelemetry import context as otel_context
+from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace import Span as SDKSpan
 from opentelemetry.trace import Span, Tracer
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from types import TracebackType
 
     from opentelemetry.context import Context
     from opentelemetry.sdk.trace import TracerProvider
 
     from hfao.config import HFAOConfig
+    from hfao.sdk.decorators import ObserveKind
+    from hfao.sdk.score import ScoreSource
 
 
 _TRACER_NAME = "hfao.sdk"
 
-# Baggage keys carried on the OTel context. We set both OpenInference
-# (session.id / user.id) and OTel GenAI (gen_ai.conversation.id) so the
-# normalizer resolves session_id regardless of which mapper it takes
-# per §0 reader contract (OpenInference wins on collision).
+# Span attribute names stamped on every span inside a session. We set
+# both OpenInference (session.id / user.id) and OTel GenAI
+# (gen_ai.conversation.id) so the normalizer resolves session_id
+# regardless of which mapper it takes per §0 reader contract.
 _BAGGAGE_SESSION_ID = "session.id"
 _BAGGAGE_USER_ID = "user.id"
 _BAGGAGE_CONVERSATION_ID = "gen_ai.conversation.id"
-_PROPAGATED_BAGGAGE_KEYS: tuple[str, ...] = (
-    _BAGGAGE_SESSION_ID,
-    _BAGGAGE_USER_ID,
-    _BAGGAGE_CONVERSATION_ID,
-)
+
+# Private, in-process OTel context keys. Propagators never serialise
+# these, so session identity does not leave the process.
+_CTX_SESSION_ID = otel_context.create_key("hfao.session_id")
+_CTX_USER_ID = otel_context.create_key("hfao.user_id")
 
 
 class _SessionState:
@@ -73,18 +78,23 @@ _current_session: ContextVar[_SessionState | None] = ContextVar(
 
 
 class HFAOBaggageSpanProcessor(SpanProcessor):
-    """Copy HFAO session baggage onto every starting span.
+    """Copy the HFAO session identity onto every starting span.
 
     Registered by ``hfao.init()`` so descendants of a :func:`session`
     block — including spans produced by auto-instrumented OpenInference
     packages — carry the session attributes the normalizer expects.
+    (The name is kept for API stability; the ids live in private context
+    keys, not W3C baggage.)
     """
 
     def on_start(self, span: SDKSpan, parent_context: Context | None = None) -> None:
-        for key in _PROPAGATED_BAGGAGE_KEYS:
-            value = baggage.get_baggage(key, parent_context)
-            if value is not None:
-                span.set_attribute(key, str(value))
+        session_id = otel_context.get_value(_CTX_SESSION_ID, parent_context)
+        if session_id is not None:
+            span.set_attribute(_BAGGAGE_SESSION_ID, str(session_id))
+            span.set_attribute(_BAGGAGE_CONVERSATION_ID, str(session_id))
+        user_id = otel_context.get_value(_CTX_USER_ID, parent_context)
+        if user_id is not None:
+            span.set_attribute(_BAGGAGE_USER_ID, str(user_id))
 
     def on_end(self, span: ReadableSpan) -> None:
         return
@@ -139,6 +149,55 @@ class HFAOContext:
         label: str | None = None,
     ) -> None:
         _tag_current_span_with_prompt(name=name, version=version, label=label)
+
+    def score(
+        self,
+        name: str,
+        *,
+        value: float | None = None,
+        string_value: str | None = None,
+        source: ScoreSource = "EXTERNAL",
+        comment: str | None = None,
+        judge_model: str | None = None,
+        observation_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> None:
+        """Same as :func:`hfao.score` (§12.1)."""
+        from hfao.sdk.score import score as _score
+
+        _score(
+            name,
+            value=value,
+            string_value=string_value,
+            source=source,
+            comment=comment,
+            judge_model=judge_model,
+            observation_id=observation_id,
+            trace_id=trace_id,
+        )
+
+    def observe(
+        self,
+        func: Callable[..., Any] | None = None,
+        /,
+        *,
+        name: str | None = None,
+        type: ObserveKind = "CHAIN",  # noqa: A002 — spec §5.3 OpenInference field name
+        capture_input: bool = True,
+        capture_output: bool = True,
+    ) -> Any:  # noqa: ANN401 — decorator boundary, mirrors hfao.observe
+        """Same as :func:`hfao.observe` (§12.1 rule 5)."""
+        from hfao.sdk.decorators import observe as _observe
+
+        decorate = _observe(
+            name=name,
+            type=type,
+            capture_input=capture_input,
+            capture_output=capture_output,
+        )
+        if func is None:
+            return decorate
+        return decorate(func)
 
 
 @contextmanager
@@ -205,10 +264,9 @@ class _SessionContext:
     def __enter__(self) -> Span:
         ctx = otel_context.get_current()
         if self._session_id is not None:
-            ctx = baggage.set_baggage(_BAGGAGE_SESSION_ID, self._session_id, context=ctx)
-            ctx = baggage.set_baggage(_BAGGAGE_CONVERSATION_ID, self._session_id, context=ctx)
+            ctx = otel_context.set_value(_CTX_SESSION_ID, self._session_id, ctx)
         if self._user_id is not None:
-            ctx = baggage.set_baggage(_BAGGAGE_USER_ID, self._user_id, context=ctx)
+            ctx = otel_context.set_value(_CTX_USER_ID, self._user_id, ctx)
         self._otel_token = otel_context.attach(ctx)
 
         state = _SessionState(session_id=self._session_id, user_id=self._user_id)

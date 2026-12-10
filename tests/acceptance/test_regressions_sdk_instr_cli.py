@@ -7,11 +7,12 @@ use an in-memory OTel exporter.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import random
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,15 +23,19 @@ from hfao.cli import _duckdb_path_for, _export_duckdb_parquet, _synthetic_span, 
 from hfao.config import HFAOConfig
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_traces
+from hfao.instrumentations import langgraph_extra, transformers_agents_extra
 from hfao.schema.otlp import Span as OtlpSpan
 from hfao.schema.otlp import SpanEvent
 from hfao.sdk.context import HFAOContext
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry import propagate
+from opentelemetry import trace as otel_trace
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from typer.testing import CliRunner
 
 _PKG_ROOT = Path(__file__).resolve().parents[2] / "packages"
@@ -588,3 +593,308 @@ def test_prompt_fields_on_every_normalizer_path(attrs: dict[str, Any]) -> None:
         None,
         None,
     )
+
+
+# ---------------------------------------------------------------------------
+# @observe on generators (finding 6)
+# ---------------------------------------------------------------------------
+
+
+def _by_name(exporter: InMemorySpanExporter, name: str) -> ReadableSpan:
+    [span] = [s for s in exporter.get_finished_spans() if s.name == name]
+    return span
+
+
+def test_observed_generator_does_not_leak_span_into_caller(sdk: SDK) -> None:
+    ctx, exporter = sdk
+
+    @hfao.observe(name="gen")
+    def gen() -> Iterator[int]:
+        yield 1
+        yield 2
+
+    tracer = ctx.tracer_provider.get_tracer("t")
+    g = gen()
+    assert next(g) == 1
+    assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
+    with tracer.start_as_current_span("caller.work"):
+        pass
+    assert list(g) == [2]
+
+    caller = _by_name(exporter, "caller.work")
+    assert caller.parent is None, "caller span must not be parented under gen"
+    gen_span = _by_name(exporter, "gen")
+    assert gen_span.status.status_code is StatusCode.UNSET
+    assert (gen_span.attributes or {})["output.value"] == "[1, 2]"
+
+
+def test_observed_generator_body_spans_are_children(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    tracer = ctx.tracer_provider.get_tracer("t")
+
+    @hfao.observe(name="gen")
+    def gen() -> Iterator[int]:
+        with tracer.start_as_current_span("inner"):
+            yield 1
+
+    assert list(gen()) == [1]
+    inner = _by_name(exporter, "inner")
+    gen_span = _by_name(exporter, "gen")
+    assert inner.parent is not None
+    assert inner.parent.span_id == gen_span.context.span_id
+
+
+def test_observed_generator_early_close_is_not_an_error(sdk: SDK) -> None:
+    _, exporter = sdk
+
+    @hfao.observe(name="gen")
+    def gen() -> Iterator[int]:
+        yield from range(10)
+
+    g = gen()
+    next(g)
+    g.close()
+    span = _by_name(exporter, "gen")
+    assert span.status.status_code is StatusCode.UNSET
+    assert [e.name for e in span.events] == []
+    assert span.end_time is not None
+
+    for x in gen():
+        if x == 2:
+            break
+    del x
+    import gc
+
+    gc.collect()
+    spans = [s for s in exporter.get_finished_spans() if s.name == "gen"]
+    assert len(spans) == 2
+    assert all(s.status.status_code is StatusCode.UNSET for s in spans)
+
+
+def test_observed_generator_error_still_recorded_once(sdk: SDK) -> None:
+    _, exporter = sdk
+
+    @hfao.observe(name="gen")
+    def gen() -> Iterator[int]:
+        yield 1
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        list(gen())
+    span = _by_name(exporter, "gen")
+    assert span.status.status_code is StatusCode.ERROR
+    assert [e.name for e in span.events] == ["exception"]
+
+
+def test_interleaved_generators_restore_context(sdk: SDK) -> None:
+    @hfao.observe(name="g1")
+    def g1() -> Iterator[int]:
+        yield 1
+        yield 2
+
+    @hfao.observe(name="g2")
+    def g2() -> Iterator[int]:
+        yield 3
+        yield 4
+
+    a, b = g1(), g2()
+    next(a)
+    next(b)
+    assert list(a) == [2]
+    assert list(b) == [4]
+    assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
+
+
+def test_observed_async_generator(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    tracer = ctx.tracer_provider.get_tracer("t")
+
+    @hfao.observe(name="agen")
+    async def agen() -> AsyncIterator[int]:
+        yield 1
+        yield 2
+
+    @hfao.observe(name="abad")
+    async def abad() -> AsyncIterator[int]:
+        yield 1
+        raise ValueError("boom")
+
+    async def main() -> None:
+        it = agen()
+        assert await it.__anext__() == 1
+        assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
+        with tracer.start_as_current_span("caller.work"):
+            pass
+        await it.aclose()
+
+        with pytest.raises(ValueError, match="boom"):
+            async for _ in abad():
+                pass
+
+    asyncio.run(main())
+    assert _by_name(exporter, "caller.work").parent is None
+    agen_span = _by_name(exporter, "agen")
+    assert agen_span.status.status_code is StatusCode.UNSET
+    assert agen_span.events == ()
+    bad = _by_name(exporter, "abad")
+    assert bad.status.status_code is StatusCode.ERROR
+    assert [e.name for e in bad.events] == ["exception"]
+
+
+# ---------------------------------------------------------------------------
+# hfao.init() with a pre-existing global provider (finding 7)
+# ---------------------------------------------------------------------------
+
+
+def test_observe_reaches_hfao_provider_when_global_already_set() -> None:
+    hfao.reset_for_testing()
+    app_provider = TracerProvider()
+    app_mem = InMemorySpanExporter()
+    app_provider.add_span_processor(SimpleSpanProcessor(app_mem))
+    # Refused (with a warning) if a global is already installed — either
+    # way the global is now a provider that is NOT HFAO's.
+    otel_trace.set_tracer_provider(app_provider)
+
+    mem = InMemorySpanExporter()
+    hfao_provider = TracerProvider()
+    try:
+        hfao.init(
+            tracer_provider=hfao_provider,
+            span_processor=SimpleSpanProcessor(mem),
+            auto_instrument=False,
+            patch_mcp=False,
+        )
+        assert otel_trace.get_tracer_provider() is not hfao_provider
+
+        @hfao.observe(name="work")
+        def work() -> int:
+            return 1
+
+        with hfao.session(session_id="s1"):
+            work()
+            with transformers_agents_extra.using_code_action("1+1"):
+                pass
+
+        names = {s.name for s in mem.get_finished_spans()}
+        assert {"hfao.session", "work", "smolagents.code_action"} <= names
+        for s in mem.get_finished_spans():
+            assert (s.attributes or {}).get("session.id") == "s1", s.name
+    finally:
+        hfao.reset_for_testing()
+
+
+def test_observe_follows_reinit_after_reset() -> None:
+    first = InMemorySpanExporter()
+    second = InMemorySpanExporter()
+
+    @hfao.observe(name="work")
+    def work() -> int:
+        return 1
+
+    try:
+        for mem in (first, second):
+            hfao.reset_for_testing()
+            tp = TracerProvider()
+            tp.add_span_processor(SimpleSpanProcessor(mem))
+            hfao.init(tracer_provider=tp, auto_instrument=False, patch_mcp=False)
+            work()
+        assert [s.name for s in first.get_finished_spans()] == ["work"]
+        assert [s.name for s in second.get_finished_spans()] == ["work"]
+    finally:
+        hfao.reset_for_testing()
+
+
+# ---------------------------------------------------------------------------
+# Session identity must not leak via W3C baggage (finding 13)
+# ---------------------------------------------------------------------------
+
+
+def test_session_ids_are_not_propagated_as_baggage(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    tracer = ctx.tracer_provider.get_tracer("t")
+    with hfao.session(session_id="s1", user_id="alice@example.com"):
+        carrier: dict[str, str] = {}
+        propagate.inject(carrier)
+        assert "baggage" not in carrier, carrier
+        assert "traceparent" in carrier
+        with tracer.start_as_current_span("child"):
+            pass
+
+    child = dict(_by_name(exporter, "child").attributes or {})
+    assert child["session.id"] == "s1"
+    assert child["user.id"] == "alice@example.com"
+    assert child["gen_ai.conversation.id"] == "s1"
+
+
+def test_langgraph_thread_id_is_not_propagated_as_baggage(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    langgraph_extra.install(ctx.tracer_provider)
+    tracer = ctx.tracer_provider.get_tracer("t")
+    with langgraph_extra.using_thread("t1"):
+        carrier: dict[str, str] = {}
+        propagate.inject(carrier)
+        assert "baggage" not in carrier, carrier
+        with tracer.start_as_current_span("chain"):
+            pass
+    attrs = dict(_by_name(exporter, "chain").attributes or {})
+    assert attrs["session.id"] == "t1"
+    assert attrs["gen_ai.conversation.id"] == "t1"
+
+
+def test_langgraph_install_defaults_to_hfao_provider(sdk: SDK) -> None:
+    ctx, exporter = sdk
+    langgraph_extra.install()
+    tracer = ctx.tracer_provider.get_tracer("t")
+    with langgraph_extra.using_thread("t9"), tracer.start_as_current_span("chain"):
+        pass
+    assert (_by_name(exporter, "chain").attributes or {})["session.id"] == "t9"
+
+
+# ---------------------------------------------------------------------------
+# HFAOContext.score / .observe, single exception event (finding 14 a, b)
+# ---------------------------------------------------------------------------
+
+
+def test_context_exposes_score_and_observe(sdk: SDK) -> None:
+    ctx, exporter = sdk
+
+    @ctx.observe(name="ctx.work", type="TOOL")
+    def work() -> int:
+        ctx.score("q", value=1.0)
+        return 1
+
+    @ctx.observe
+    def bare() -> int:
+        return 2
+
+    assert work() == 1
+    assert bare() == 2
+    span = _by_name(exporter, "ctx.work")
+    assert (span.attributes or {})["openinference.span.kind"] == "TOOL"
+    assert [e.name for e in span.events] == ["gen_ai.evaluation.result"]
+    assert any(s.name.endswith("bare") for s in exporter.get_finished_spans())
+
+
+def test_observe_records_exception_exactly_once(sdk: SDK) -> None:
+    _, exporter = sdk
+
+    @hfao.observe(name="sync")
+    def sync_fail() -> None:
+        raise ValueError("x")
+
+    @hfao.observe(name="async")
+    async def async_fail() -> None:
+        raise ValueError("x")
+
+    with pytest.raises(ValueError):
+        sync_fail()
+    with pytest.raises(ValueError):
+        asyncio.run(async_fail())
+    with pytest.raises(ValueError), transformers_agents_extra.using_code_action("x"):
+        raise ValueError("x")
+
+    for name in ("sync", "async", "smolagents.code_action"):
+        span = _by_name(exporter, name)
+        assert [e.name for e in span.events] == ["exception"], name
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.status.description == "ValueError: x"
