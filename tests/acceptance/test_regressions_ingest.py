@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -310,6 +310,7 @@ def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) ->
     for i in range(95):
         buf.put([_obs(i)], [])
         obs, _ = buf.drain(timeout=0.05)
+        buf.commit()
         assert [o.observation_id for o in obs] == [f"o{i}"]
     assert buf.near_full() is False
     assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
@@ -320,6 +321,7 @@ def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) ->
     drained = 0
     while True:
         obs, _ = buf.drain(timeout=0.05)
+        buf.commit()
         if not obs:
             break
         drained += len(obs)
@@ -334,6 +336,7 @@ def test_redis_buffer_put_never_evicts_unconsumed(redis_url: str) -> None:
     seen: list[str] = []
     while True:
         obs, _ = buf.drain(timeout=0.05)
+        buf.commit()
         if not obs:
             break
         seen.extend(o.observation_id for o in obs)
@@ -1130,6 +1133,7 @@ def _drain_batches(buf: IngestBufferLike) -> list[list[Observation]]:
     batches: list[list[Observation]] = []
     while True:
         o, _ = buf.drain(timeout=0.05)
+        buf.commit()
         if not o:
             return batches
         batches.append(o)
@@ -1205,17 +1209,21 @@ def test_redis_replicas_do_not_redeliver_each_others_pending(redis_url: str) -> 
     got = a._read_one(">", None)  # pyright: ignore[reportPrivateUsage]
     assert got is not None
     obs, _ = b.drain(timeout=0.05)
+    b.commit()
     assert obs == []
 
     # A's over-cap leftover stays with A, not B.
     a.put(_obs_many("x", 6_000), [])
     a.put(_obs_many("y", 6_000), [])
     first, _ = a.drain(timeout=0.05)
+    a.commit()
     ids = {o.observation_id for o in first}
     assert {"o0", "o1", "o2"} <= ids and "y0" not in ids
     obs, _ = b.drain(timeout=0.05)
+    b.commit()
     assert obs == []
     rest, _ = a.drain(timeout=0.05)
+    a.commit()
     assert [o.observation_id for o in rest] == [f"y{i}" for i in range(6_000)]
 
 
@@ -1230,6 +1238,7 @@ def test_redis_dead_consumer_pending_is_reclaimed(
     monkeypatch.setattr(buffer_mod, "_CLAIM_MIN_IDLE_MS", 0)
     live = RedisBuffer(redis_url)
     obs, _ = live.drain(timeout=0.05)
+    live.commit()
     assert [o.observation_id for o in obs] == ["oorphan"]
 
 
@@ -1238,9 +1247,81 @@ def test_redis_undecodable_entry_is_dead_lettered_not_retried(redis_url: str) ->
     buf._client.xadd(buf._stream, {"payload": b"\xc1not-msgpack"})  # pyright: ignore[reportPrivateUsage]
     buf.put([_obs(1)], [])
     obs, _ = buf.drain(timeout=0.05)
+    buf.commit()
     assert [o.observation_id for o in obs] == ["o1"]
     assert buf.dlq_size == 1
     buf.put([_obs(2)], [])
     obs, _ = buf.drain(timeout=0.05)
+    buf.commit()
     assert [o.observation_id for o in obs] == ["o2"]
     assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+# ---------------------------------------------------------------------------
+# §7.2 — a drained Redis batch stays pending until the writer has persisted
+# it, so a writer that dies mid-flush does not lose accepted spans
+# ---------------------------------------------------------------------------
+
+
+def test_redis_buffer_crash_before_flush_is_reclaimed(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hfao.ingest.buffer as buffer_mod
+
+    a = RedisBuffer(redis_url, consumer="crashy")
+    a.put([_obs(i) for i in range(5)], [])
+    obs, _ = a.drain(timeout=0.1)
+    assert len(obs) == 5
+    # The writer dies here: no flush, no commit.
+    monkeypatch.setattr(buffer_mod, "_CLAIM_MIN_IDLE_MS", 0)
+    b = RedisBuffer(redis_url, consumer="survivor")
+    rec, _ = b.drain(timeout=0.1)
+    assert sorted(o.observation_id for o in rec) == [f"o{i}" for i in range(5)]
+    b.commit()
+    assert int(b._client.xlen(b._stream)) == 0  # pyright: ignore[reportPrivateUsage]
+    c, _ = b.drain(timeout=0.05)
+    assert c == []
+
+
+def test_writer_commits_redis_batch_only_after_flush(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hfao.ingest.server as server_mod
+
+    class _FailingDlqBuffer(RedisBuffer):
+        def put_dlq(
+            self, observations: Iterable[Observation], scores: Iterable[Score]
+        ) -> None:
+            raise ConnectionError("dlq down")
+
+    monkeypatch.setattr(server_mod.time, "sleep", lambda _s: None)
+    buf = _FailingDlqBuffer(redis_url, consumer="w")
+    buf.put([_obs(1)], [])
+    writer = IngestWriter(
+        backend=cast(StorageBackend, _RecordingBackend(fail=True)), buffer=buf
+    )
+    obs, scs = buf.drain(timeout=0.1)
+    with pytest.raises(ConnectionError):
+        writer._flush(obs, scs)  # pyright: ignore[reportPrivateUsage]
+    # Neither persisted nor dead-lettered: the entry must still be pending
+    # and is redelivered by the next drain (at-least-once).
+    again, _ = buf.drain(timeout=0.1)
+    assert [o.observation_id for o in again] == ["o1"]
+
+
+def test_writer_loop_commits_after_successful_flush(redis_url: str) -> None:
+    backend = _RecordingBackend()
+    buf = RedisBuffer(redis_url, consumer="loop")
+    writer = IngestWriter(backend=cast(StorageBackend, backend), buffer=buf)
+    writer.start()
+    try:
+        buf.put([_obs(i) for i in range(3)], [])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(backend.written) < 3:
+            time.sleep(0.02)
+    finally:
+        writer.stop()
+    assert len(backend.written) == 3
+    assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
+    pending: Any = buf._client.xpending(buf._stream, buf._group)  # pyright: ignore[reportPrivateUsage]
+    assert int(pending["pending"]) == 0

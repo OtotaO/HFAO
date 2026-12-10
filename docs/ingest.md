@@ -330,7 +330,11 @@ buffer is at least 80% full. There is no Prometheus counter for backpressure;
 the 429 is the only signal.
 
 With the in-memory buffer a batch that has been accepted (HTTP 200) but not yet
-flushed is lost if the process dies. Spans therefore become visible to readers
+flushed is lost if the process dies. With `RedisBuffer` a drained batch is
+acknowledged only after it has been written or dead-lettered; if the writer
+dies first, the entries stay pending and another writer reclaims them after
+they have been idle for 5 minutes. Delivery is at-least-once, and a re-written
+event is deduplicated by `event_version`. Spans therefore become visible to readers
 up to about two seconds after they are accepted.
 
 ## Running the endpoint
