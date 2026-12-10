@@ -198,7 +198,7 @@ async def _handle_traces(
         for obs in normalize(sp, default_project_id=config.project):
             redacted = redactor.redact_observation(obs)
             observations.append(body_offloader.offload(redacted))
-        scores.extend(normalize_scores(sp))
+        scores.extend(redactor.redact_score(s) for s in normalize_scores(sp))
     buffer.put(observations, scores)
     return JSONResponse({"accepted": len(observations)})
 
@@ -212,7 +212,6 @@ async def _handle_logs(
     redactor: Redactor,
 ) -> Response:
     _ = backend  # reserved: log-to-score merging will hit backend directly
-    _ = redactor  # log scores carry no bodies, but the param keeps parity
     if buffer.near_full():
         return JSONResponse(
             {"error": "buffer near full"},
@@ -232,7 +231,7 @@ async def _handle_logs(
     scores: list[Score] = []
     for span_id, ev in pairs:
         synthetic = _synthetic_span_for_event(span_id, ev, config.project)
-        scores.extend(normalize_scores(synthetic))
+        scores.extend(redactor.redact_score(s) for s in normalize_scores(synthetic))
     buffer.put([], scores)
     return JSONResponse({"accepted": len(scores)})
 

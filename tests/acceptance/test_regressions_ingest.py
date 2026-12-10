@@ -19,18 +19,22 @@ import urllib.request
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import msgspec
 import pytest
+from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer, RedisBuffer, _Batch, make_buffer
-from hfao.ingest.server import IngestWriter
-from hfao.schema.events import Observation
+from hfao.ingest.redact import RedactionConfig, Redactor
+from hfao.ingest.server import IngestWriter, create_app
+from hfao.schema.events import Observation, ToolCall
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
 from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from opentelemetry.proto.trace.v1 import trace_pb2
+from starlette.testclient import TestClient
 
 _TRACE_HEX = "5b8efff798038103d269b633813fc60c"
 _SPAN_HEX = "eee19b7ec3c1b174"
@@ -326,3 +330,153 @@ def test_redis_buffer_put_never_evicts_unconsumed(redis_url: str) -> None:
             break
         seen.extend(o.observation_id for o in obs)
     assert seen == [f"o{i}" for i in range(250)]
+
+
+# ---------------------------------------------------------------------------
+# §6.5 — redaction is linear-time and covers every free-text field
+# ---------------------------------------------------------------------------
+
+_ALL_KINDS = {"email", "phone", "cc", "ssn", "aws_key", "anthropic_key", "openai_key", "ip"}
+
+
+@pytest.mark.parametrize("unit", ["a.", "a@", "1-"])
+def test_redaction_regex_linear_time(unit: str) -> None:
+    r = Redactor(RedactionConfig(builtin_kinds=set(_ALL_KINDS)))
+    text = unit * (1 << 19)  # 1 MiB
+    started = time.monotonic()
+    r.redact_text(text)
+    assert time.monotonic() - started < 2.0
+
+
+def test_redaction_email_still_matches() -> None:
+    r = Redactor()
+    assert (
+        r.redact_text("mail bob@example.com, a.b+c@x.co.uk.")
+        == "mail [REDACTED:email], [REDACTED:email]."
+    )
+
+
+def _pii_observation() -> Observation:
+    now = datetime.now(timezone.utc)
+    return Observation(
+        project_id="p1",
+        trace_id="t1",
+        observation_id="o1",
+        name="execute_tool",
+        type="TOOL",
+        start_time=now,
+        ingested_at=now,
+        tool_calls=[
+            ToolCall(
+                id="c1",
+                name="lookup",
+                arguments='{"email":"bob@example.com","key":"AKIAABCDEFGHIJKLMNOP"}',
+                result="SSN 123-45-6789",
+                error="mail bob@example.com",
+            )
+        ],
+        metadata={"contact": "bob@example.com"},
+        model_parameters={"stop_sequences": "bob@example.com"},
+        tool_definitions={"lookup": "call bob@example.com"},
+    )
+
+
+def test_redaction_covers_tool_calls_and_metadata() -> None:
+    out = Redactor().redact_observation(_pii_observation())
+    blob = msgspec.json.encode(out).decode()
+    for raw in ("bob@example.com", "AKIAABCDEFGHIJKLMNOP", "123-45-6789"):
+        assert raw not in blob
+    for marker in ("[REDACTED:email]", "[REDACTED:aws_key]", "[REDACTED:ssn]"):
+        assert marker in blob
+    [tc] = out.tool_calls
+    assert (tc.id, tc.name) == ("c1", "lookup")
+    assert set(out.metadata) == {"contact"}
+    assert set(out.model_parameters) == {"stop_sequences"}
+
+
+def test_redaction_disabled_is_identity() -> None:
+    r = Redactor(RedactionConfig(enabled=False))
+    obs = _pii_observation()
+    assert r.redact_observation(obs) is obs
+    now = datetime.now(timezone.utc)
+    s = Score(
+        project_id="p",
+        trace_id="t",
+        observation_id="o",
+        name="n",
+        comment="bob@example.com",
+        source="LLM_JUDGE",
+        timestamp=now,
+    )
+    assert r.redact_score(s) is s
+
+
+def _eval_event_attrs(pb_attrs: Any) -> None:
+    for key, val in [
+        ("gen_ai.evaluation.name", "helpfulness"),
+        ("gen_ai.evaluation.explanation", "user bob@example.com SSN 123-45-6789"),
+        ("gen_ai.evaluation.score", "bob@example.com"),
+    ]:
+        a = pb_attrs.add()
+        a.key = key
+        a.value.string_value = val
+
+
+@pytest.fixture
+def ingest_client(tmp_path: Path) -> Iterator[tuple[TestClient, MemoryBuffer]]:
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    buffer = MemoryBuffer()
+    cfg = HFAOConfig(project="acme", bodies_path=str(tmp_path / "bodies"))
+    app = create_app(backend=backend, buffer=buffer, config=cfg)
+    with TestClient(app) as c:
+        yield c, buffer
+
+
+def _drain_all(buffer: MemoryBuffer) -> tuple[list[Observation], list[Score]]:
+    obs: list[Observation] = []
+    scores: list[Score] = []
+    while True:
+        o, s = buffer.drain(timeout=0.05)
+        if not o and not s:
+            return obs, scores
+        obs.extend(o)
+        scores.extend(s)
+
+
+def test_redaction_covers_score_comment(
+    ingest_client: tuple[TestClient, MemoryBuffer],
+) -> None:
+    client, buffer = ingest_client
+    treq = _trace_request()
+    ev = treq.resource_spans[0].scope_spans[0].spans[0].events.add()
+    ev.name = "gen_ai.evaluation.result"
+    ev.time_unix_nano = 1700000000_000_000_000
+    _eval_event_attrs(ev.attributes)
+    r = client.post(
+        "/v1/traces",
+        content=treq.SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 200
+
+    lreq = logs_service_pb2.ExportLogsServiceRequest()
+    lr = lreq.resource_logs.add().scope_logs.add().log_records.add()
+    lr.time_unix_nano = 1700000000_000_000_000
+    lr.span_id = bytes.fromhex(_SPAN_HEX)
+    lr.event_name = "gen_ai.evaluation.result"
+    _eval_event_attrs(lr.attributes)
+    r = client.post(
+        "/v1/logs",
+        content=lreq.SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert r.status_code == 200
+
+    _, scores = _drain_all(buffer)
+    assert len(scores) == 2
+    for s in scores:
+        blob = f"{s.comment} {s.string_value}"
+        assert "bob@example.com" not in blob
+        assert "123-45-6789" not in blob
+        assert "[REDACTED:email]" in blob
