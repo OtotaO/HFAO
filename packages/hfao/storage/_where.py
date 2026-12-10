@@ -3,11 +3,13 @@
 ``StorageBackend.list_traces(where_sql=...)`` accepts a SQL WHERE fragment
 from the cockpit Traces tab and the §9.2 ``list_traces`` MCP tool. The
 fragment must be a *predicate over the scoped row's columns* — nothing
-else. Both backends additionally evaluate it against a project-filtered
-subquery, so even a fragment that slips past this check cannot widen the
-result to another project; this check closes the remaining holes
-(subqueries, table functions that read local files or env vars, and
-schema-qualified references to unscoped tables).
+else. Both backends evaluate it against a project-filtered subquery, but
+that alone does NOT stop a fragment that names a table itself (a nested
+query sees the unscoped table), so this check must reject every escape:
+subqueries including DuckDB's SELECT-less ``TABLE`` / ``PIVOT`` /
+``UNPIVOT`` / ``VALUES`` forms, bare table names, table functions that
+read local files or env vars, and schema-qualified references to unscoped
+tables.
 """
 
 from __future__ import annotations
@@ -19,7 +21,11 @@ _STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
 _FORBIDDEN_KEYWORDS = re.compile(
     r"\b(select|from|union|intersect|except|with|join|insert|update|delete|"
     r"drop|create|alter|attach|detach|copy|export|import|truncate|install|"
-    r"load|pragma|set|reset|call|describe|show|summarize|use)\b",
+    r"load|pragma|set|reset|call|describe|show|summarize|use|"
+    # DuckDB SELECT-less subquery forms: ``(TABLE t)``, ``(PIVOT t ...)``,
+    # ``(UNPIVOT t ...)``, ``(VALUES ...)``. ``TABLE '/x.csv'`` / ``PIVOT
+    # '/x.csv'`` also trigger replacement scans that read local files.
+    r"table|pivot|pivot_wider|pivot_longer|unpivot|values)\b",
     re.IGNORECASE,
 )
 
@@ -32,6 +38,20 @@ _FORBIDDEN_FUNCTIONS = re.compile(
     r"remote\w*|cluster\w*|mysql|postgresql|sqlite|jdbc|odbc|executable|"
     r"input|dictget\w*|dictionary|merge|azureblobstorage|iceberg\w*|"
     r"deltalake\w*|hudi|numbers|system)\s*\(",
+    re.IGNORECASE,
+)
+
+# Bare references to storage tables / views. A predicate only needs the
+# scoped row's columns (none of which share these names); naming a table
+# reaches unscoped rows (``x IN events`` in ClickHouse, ``exists(TABLE
+# events)`` in DuckDB).
+_TABLE_NAMES = re.compile(
+    r"\b(events|events_current|causal_edges|scores|cost_daily|insights|"
+    r"monitors|monitor_alerts|datasets|dataset_items|experiments|"
+    r"experiment_definitions|experiment_pairings|experiment_runs|"
+    r"experiment_verdicts|annotation_items|annotation_queues|prompt_labels|"
+    r"prompt_versions|projects|workspaces|"
+    r"api_keys|audit_log|retention_policies|subscriptions)\b",
     re.IGNORECASE,
 )
 
@@ -74,6 +94,8 @@ def assert_where_fragment(where_sql: str) -> None:
         )
     if _FORBIDDEN_FUNCTIONS.search(code):
         raise PermissionError("Table / file / environment functions are not allowed in where_sql")
+    if _TABLE_NAMES.search(code):
+        raise PermissionError("Table references are not allowed in where_sql")
     if _QUALIFIED_NAME.search(code):
         raise PermissionError("Qualified table references are not allowed in where_sql")
 
