@@ -196,38 +196,48 @@ class RedisBuffer:
         if not observations and not scores:
             return
         payload = _ENCODER.encode(_Batch(observations=observations, scores=scores))
-        self._client.xadd(
-            self._stream,
-            {"payload": payload},
-            maxlen=self._max_len,
-            approximate=True,
-        )
+        # No MAXLEN trim: trimming would silently evict unconsumed batches.
+        # ``max_len`` bounds the stream through the 429 gate in near_full().
+        self._client.xadd(self._stream, {"payload": payload})
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
-        block_ms = max(int(timeout * 1000), 1)
-        resp: Any = self._client.xreadgroup(
-            self._group,
-            self._consumer,
-            {self._stream: ">"},
-            count=_BATCH_MAX_SIZE,
-            block=block_ms,
-        )
-        if not resp:
-            return [], []
+        """Read up to ~``_BATCH_MAX_SIZE`` observations, then ack + delete.
+
+        Entries are read one batch at a time so only consumed entries are
+        ever delivered to this consumer; consumed entries are XDEL'd so
+        ``XLEN`` (and thus ``near_full``) reflects the unconsumed backlog.
+        """
+        block_ms: int | None = max(int(timeout * 1000), 1)
         obs: list[Observation] = []
         scs: list[Score] = []
         ack_ids: list[bytes] = []
-        for _stream_name, entries in resp:
-            for entry_id, fields in entries:
-                ack_ids.append(entry_id)
-                raw = fields.get(b"payload") or fields.get("payload")
-                if not raw:
-                    continue
-                b = _DECODER.decode(raw)
-                obs.extend(b.observations)
-                scs.extend(b.scores)
+        while len(obs) < _BATCH_MAX_SIZE:
+            resp: Any = self._client.xreadgroup(
+                self._group,
+                self._consumer,
+                {self._stream: ">"},
+                count=1,
+                block=block_ms,
+            )
+            block_ms = None  # only the first read waits
+            if not resp:
+                break
+            got = False
+            for _stream_name, entries in resp:
+                for entry_id, fields in entries:
+                    got = True
+                    ack_ids.append(entry_id)
+                    raw = fields.get(b"payload") or fields.get("payload")
+                    if not raw:
+                        continue
+                    b = _DECODER.decode(raw)
+                    obs.extend(b.observations)
+                    scs.extend(b.scores)
+            if not got:
+                break
         if ack_ids:
             self._client.xack(self._stream, self._group, *ack_ids)
+            self._client.xdel(self._stream, *ack_ids)
         return obs, scs
 
     def put_dlq(

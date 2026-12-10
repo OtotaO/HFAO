@@ -7,6 +7,7 @@ reproduced against the shipped code and fails without its fix.
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -15,13 +16,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
 import msgspec
 import pytest
-from hfao.ingest.buffer import MemoryBuffer, _Batch, make_buffer
+from hfao.ingest.buffer import MemoryBuffer, RedisBuffer, _Batch, make_buffer
 from hfao.ingest.server import IngestWriter
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
@@ -258,3 +260,69 @@ def test_dlq_written_to_dead_letter_directory(
     assert isinstance(mb, MemoryBuffer)
     mb.put_dlq([_obs(2)], [])
     assert len(list(other.iterdir())) == 1
+
+
+# ---------------------------------------------------------------------------
+# §7.3 — Redis buffer backpressure tracks the backlog, never evicts
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def redis_url(tmp_path: Path) -> Iterator[str]:
+    server = shutil.which("redis-server")
+    if server is None:
+        pytest.skip("redis-server not installed")
+    port = _free_port()
+    proc = subprocess.Popen(
+        [server, "--port", str(port), "--bind", "127.0.0.1", "--save", "",
+         "--appendonly", "no", "--dir", str(tmp_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        yield f"redis://127.0.0.1:{port}/0"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) -> None:
+    buf = RedisBuffer(redis_url, max_len=100)
+    for i in range(95):
+        buf.put([_obs(i)], [])
+        obs, _ = buf.drain(timeout=0.05)
+        assert [o.observation_id for o in obs] == [f"o{i}"]
+    assert buf.near_full() is False
+    assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
+
+    for i in range(80):
+        buf.put([_obs(i)], [])
+    assert buf.near_full() is True
+    drained = 0
+    while True:
+        obs, _ = buf.drain(timeout=0.05)
+        if not obs:
+            break
+        drained += len(obs)
+    assert drained == 80
+    assert buf.near_full() is False
+
+
+def test_redis_buffer_put_never_evicts_unconsumed(redis_url: str) -> None:
+    buf = RedisBuffer(redis_url, max_len=10)
+    for i in range(250):
+        buf.put([_obs(i)], [])
+    seen: list[str] = []
+    while True:
+        obs, _ = buf.drain(timeout=0.05)
+        if not obs:
+            break
+        seen.extend(o.observation_id for o in obs)
+    assert seen == [f"o{i}" for i in range(250)]
