@@ -23,7 +23,11 @@ from hfao.cli import _duckdb_path_for, _export_duckdb_parquet, _synthetic_span, 
 from hfao.config import HFAOConfig
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_traces
-from hfao.instrumentations import langgraph_extra, transformers_agents_extra
+from hfao.instrumentations import (
+    langgraph_extra,
+    openai_agents_extra,
+    transformers_agents_extra,
+)
 from hfao.schema.otlp import Span as OtlpSpan
 from hfao.schema.otlp import SpanEvent
 from hfao.sdk.context import HFAOContext
@@ -898,3 +902,145 @@ def test_observe_records_exception_exactly_once(sdk: SDK) -> None:
         assert [e.name for e in span.events] == ["exception"], name
         assert span.status.status_code is StatusCode.ERROR
         assert span.status.description == "ValueError: x"
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Agents SDK processor (findings 4, 5)
+# ---------------------------------------------------------------------------
+
+
+class HandoffSpanData:
+    def __init__(self) -> None:
+        self.from_agent: str | None = "triage"
+        self.to_agent: str | None = None
+
+
+class GuardrailSpanData:
+    def __init__(self) -> None:
+        self.name = "pii"
+        self.triggered = False
+
+
+class MCPListToolsSpanData:
+    def __init__(self) -> None:
+        self.server: str | None = "fs"
+        self.result: list[str] | None = None
+
+
+class FunctionSpanData:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.input: str | None = None
+        self.output: str | None = None
+
+
+class _AgentsSpan:
+    """Shape of ``agents.tracing.Span``: ids + mutable ``span_data``."""
+
+    def __init__(
+        self, span_id: str, data: object, parent_id: str | None = None
+    ) -> None:
+        self.span_id = span_id
+        self.parent_id = parent_id
+        self.span_data = data
+        self.error: object = None
+
+
+def test_agents_processor_captures_fields_filled_after_start(sdk: SDK) -> None:
+    _, exporter = sdk
+    proc = openai_agents_extra.HFAOTracingProcessor()
+
+    h_data = HandoffSpanData()
+    handoff = _AgentsSpan("h", h_data)
+    g_data = GuardrailSpanData()
+    guard = _AgentsSpan("g", g_data)
+    m_data = MCPListToolsSpanData()
+    mcp = _AgentsSpan("m", m_data)
+    f_data = FunctionSpanData("lookup")
+    fn = _AgentsSpan("f", f_data)
+    for s in (handoff, guard, mcp, fn):
+        proc.on_span_start(s)
+    h_data.to_agent = "billing"
+    g_data.triggered = True
+    m_data.result = ["a", "b"]
+    f_data.input = '{"q": 1}'
+    f_data.output = "42"
+    for s in (handoff, guard, mcp, fn):
+        proc.on_span_end(s)
+
+    h = _by_name(exporter, "handoff")
+    h_attrs = dict(h.attributes or {})
+    assert h_attrs["openinference.handoff.target"] == "billing"
+    assert h_attrs["agent.name"] == "triage"
+
+    g_attrs = dict(_by_name(exporter, "pii").attributes or {})
+    assert g_attrs["guardrail.triggered"] == "True"
+
+    m_attrs = dict(_by_name(exporter, "mcp.list_tools").attributes or {})
+    assert m_attrs["mcp.tools.count"] == "2"
+    assert m_attrs["tool.name"] == "mcp.list_tools"
+
+    f_attrs = dict(_by_name(exporter, "lookup").attributes or {})
+    assert f_attrs["input.value"] == '{"q": 1}'
+    assert f_attrs["output.value"] == "42"
+
+    # Through the normalizer the handoff carries its target (§4.1).
+    [wire] = [s for s in _wire_roundtrip([h]) if s.name == "handoff"]
+    [obs] = normalize(wire)
+    assert obs.type == "AGENT"
+    assert obs.handoff_target_agent_id == "billing"
+
+
+def test_agents_processor_out_of_order_end_keeps_context_clean(sdk: SDK) -> None:
+    _, exporter = sdk
+    proc = openai_agents_extra.HFAOTracingProcessor()
+    a = _AgentsSpan("a", FunctionSpanData("A"))
+    b = _AgentsSpan("b", FunctionSpanData("B"))
+    before = otel_trace.get_current_span()
+    proc.on_span_start(a)
+    proc.on_span_start(b)
+    proc.on_span_end(a)
+    proc.on_span_end(b)
+    assert otel_trace.get_current_span() is before
+    assert {s.name for s in exporter.get_finished_spans()} == {"A", "B"}
+
+
+def test_agents_processor_cross_task_end_no_detach_error(
+    sdk: SDK, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, exporter = sdk
+    proc = openai_agents_extra.HFAOTracingProcessor()
+    span = _AgentsSpan("x", FunctionSpanData("cross"))
+
+    async def main() -> None:
+        async def start() -> None:
+            proc.on_span_start(span)
+
+        async def end() -> None:
+            proc.on_span_end(span)
+
+        await asyncio.create_task(start())
+        await asyncio.create_task(end())
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(main())
+    assert "Failed to detach context" not in caplog.text
+    assert [s.name for s in exporter.get_finished_spans()] == ["cross"]
+
+
+def test_agents_processor_uses_sdk_parent_id(sdk: SDK) -> None:
+    _, exporter = sdk
+    proc = openai_agents_extra.HFAOTracingProcessor()
+    parent = _AgentsSpan("p", FunctionSpanData("parent"))
+    child = _AgentsSpan("c", FunctionSpanData("child"), parent_id="p")
+    sibling_task = _AgentsSpan("s", FunctionSpanData("unrelated"))
+    proc.on_span_start(parent)
+    proc.on_span_start(sibling_task)
+    proc.on_span_start(child)
+    proc.on_span_end(child)
+    proc.on_span_end(sibling_task)
+    proc.on_span_end(parent)
+    p = _by_name(exporter, "parent")
+    c = _by_name(exporter, "child")
+    assert c.parent is not None
+    assert c.parent.span_id == p.context.span_id
