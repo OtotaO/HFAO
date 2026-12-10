@@ -543,6 +543,26 @@ def test_cli_eval_run_gate_exits_nonzero(
     assert result.exit_code == 1
     assert "passed=False" in result.stdout
 
+    # A passing gate exits 0; bad input is a clean usage error (exit 2),
+    # never a traceback.
+    sys.modules.pop("hfao.cli", None)
+    from hfao.cli import app as app2
+
+    ok = runner.invoke(
+        app2,
+        ["eval", "run", ds["id"], "-e", "exact_match", "--gate", "exact_match>=0"],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert "passed=True" in ok.stdout
+    for args in (
+        ["eval", "run", ds["id"], "-e", "exact_match", "--gate", "exact_match>>0.9"],
+        ["eval", "run", "no-such-dataset", "-e", "exact_match"],
+    ):
+        bad = runner.invoke(app2, args)
+        assert bad.exit_code == 2, (args, bad.output, bad.exception)
+        assert not isinstance(bad.exception, (KeyError, ValueError)), bad.exception
+        assert "Traceback" not in bad.output
+
 
 # --------------------------------------------------------------------------- #
 # Regressions: offline runner, gate parser, sampler, latency / cost evaluators
