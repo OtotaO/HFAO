@@ -1186,3 +1186,61 @@ def test_redis_buffer_batch_caps_and_pending_carry(redis_url: str) -> None:
         + [f"c{i}" for i in range(25_000)]
     )
     assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+# ---------------------------------------------------------------------------
+# §7.1-§7.2 — Redis consumers never share a pending list; poison entries DLQ
+# ---------------------------------------------------------------------------
+
+
+def test_redis_replicas_do_not_redeliver_each_others_pending(redis_url: str) -> None:
+    # Two ingest replicas / Granian workers built the production way.
+    a = make_buffer(redis_url)
+    b = make_buffer(redis_url)
+    assert isinstance(a, RedisBuffer) and isinstance(b, RedisBuffer)
+    assert a._consumer != b._consumer  # pyright: ignore[reportPrivateUsage]
+
+    a.put([_obs(i) for i in range(3)], [])
+    # A has read the entry but not yet acked it (in flight).
+    got = a._read_one(">", None)  # pyright: ignore[reportPrivateUsage]
+    assert got is not None
+    obs, _ = b.drain(timeout=0.05)
+    assert obs == []
+
+    # A's over-cap leftover stays with A, not B.
+    a.put(_obs_many("x", 6_000), [])
+    a.put(_obs_many("y", 6_000), [])
+    first, _ = a.drain(timeout=0.05)
+    ids = {o.observation_id for o in first}
+    assert {"o0", "o1", "o2"} <= ids and "y0" not in ids
+    obs, _ = b.drain(timeout=0.05)
+    assert obs == []
+    rest, _ = a.drain(timeout=0.05)
+    assert [o.observation_id for o in rest] == [f"y{i}" for i in range(6_000)]
+
+
+def test_redis_dead_consumer_pending_is_reclaimed(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hfao.ingest.buffer as buffer_mod
+
+    dead = RedisBuffer(redis_url)
+    dead.put([_obs("orphan")], [])
+    assert dead._read_one(">", None) is not None  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(buffer_mod, "_CLAIM_MIN_IDLE_MS", 0)
+    live = RedisBuffer(redis_url)
+    obs, _ = live.drain(timeout=0.05)
+    assert [o.observation_id for o in obs] == ["oorphan"]
+
+
+def test_redis_undecodable_entry_is_dead_lettered_not_retried(redis_url: str) -> None:
+    buf = RedisBuffer(redis_url)
+    buf._client.xadd(buf._stream, {"payload": b"\xc1not-msgpack"})  # pyright: ignore[reportPrivateUsage]
+    buf.put([_obs(1)], [])
+    obs, _ = buf.drain(timeout=0.05)
+    assert [o.observation_id for o in obs] == ["o1"]
+    assert buf.dlq_size == 1
+    buf.put([_obs(2)], [])
+    obs, _ = buf.drain(timeout=0.05)
+    assert [o.observation_id for o in obs] == ["o2"]
+    assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]

@@ -8,7 +8,8 @@ the storage flush loop (readers) with a bounded buffer:
   ``near_full()`` drives the HTTP 429.
 - ``RedisBuffer`` — a Redis Streams backed buffer for the Docker/K8s shape,
   enabling horizontal scaling of ingest workers. Reads use a consumer
-  group so multiple writers can drain the same stream without duplication.
+  group, with a unique consumer name per process, so multiple writers can
+  drain the same stream without duplication.
 
 Both buffers round-trip through msgspec msgpack for compactness. The DLQ
 is part of the buffer so a failing writer can persist its batch without
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -39,6 +41,13 @@ log = logging.getLogger(__name__)
 _BATCH_MAX_SIZE = 10_000
 _BATCH_MAX_BYTES = 32 * 1024 * 1024
 _BACKPRESSURE_PCT = 0.8
+
+# Redis: a pending entry owned by another consumer is reclaimed only after it
+# has sat unread this long. Live consumers re-read their own pending entries
+# on every drain (resetting the idle time), so only a dead process's entries
+# ever get this old.
+_CLAIM_MIN_IDLE_MS = 5 * 60 * 1000
+_CLAIM_INTERVAL_S = 30.0
 
 
 class _Batch(msgspec.Struct, frozen=True, kw_only=True):
@@ -209,6 +218,12 @@ class RedisBuffer:
     Uses ``XADD`` to enqueue msgpack-encoded batches and ``XREADGROUP`` to
     drain them with acknowledgement. The DLQ is a second Redis stream
     (``hfao:dlq``) so a crashed writer's pending ack doesn't lose the batch.
+
+    Every instance gets a unique consumer name by default, so Granian
+    workers and ingest replicas never share a pending-entries list: each
+    entry is delivered to one consumer. Entries left pending by a consumer
+    that died are reclaimed with ``XAUTOCLAIM`` once idle for
+    ``_CLAIM_MIN_IDLE_MS``.
     """
 
     def __init__(
@@ -218,7 +233,7 @@ class RedisBuffer:
         stream: str = "hfao:ingest",
         dlq_stream: str = "hfao:dlq",
         group: str = "hfao-writers",
-        consumer: str = "writer-0",
+        consumer: str | None = None,
         max_len: int = 1_000_000,
     ) -> None:
         import redis  # noqa: PLC0415
@@ -228,8 +243,9 @@ class RedisBuffer:
         self._stream = stream
         self._dlq_stream = dlq_stream
         self._group = group
-        self._consumer = consumer
+        self._consumer = consumer or _unique_consumer_name()
         self._max_len = max_len
+        self._next_claim = 0.0
         self._ensure_group()
 
     def _ensure_group(self) -> None:
@@ -280,11 +296,14 @@ class RedisBuffer:
         """Read one §7.2 batch (≤10,000 items, ≤32 MiB), then ack + delete.
 
         Entries are read one at a time. An entry that would overflow the
-        batch is left un-acked in this consumer's pending list; every drain
+        batch is left un-acked in this consumer's own pending list (the
+        consumer name is unique per instance); every drain
         re-reads its own pending entries (id ``0``) before new ones (id
         ``>``), so nothing is skipped. Consumed entries are XDEL'd so
         ``XLEN`` (and thus ``near_full``) reflects the unconsumed backlog.
+        An entry that fails to decode is moved to the DLQ stream and acked.
         """
+        self._maybe_reclaim()
         obs: list[Observation] = []
         scs: list[Score] = []
         ack_ids: list[bytes] = []
@@ -310,7 +329,14 @@ class RedisBuffer:
             if not raw:
                 ack_ids.append(entry_id)
                 continue
-            b = _DECODER.decode(raw)
+            try:
+                b = _DECODER.decode(raw)
+            except (msgspec.DecodeError, msgspec.ValidationError) as e:
+                # Undecodable (corrupt, or schema drift across a rolling
+                # upgrade): park the raw payload in the DLQ and ack it so it
+                # cannot block every later drain (§7.2).
+                self._dead_letter_raw(entry_id, raw, e)
+                continue
             n = len(b.observations) + len(b.scores)
             if count and (
                 count + n > _BATCH_MAX_SIZE or size + len(raw) > _BATCH_MAX_BYTES
@@ -325,6 +351,52 @@ class RedisBuffer:
             self._client.xack(self._stream, self._group, *ack_ids)
             self._client.xdel(self._stream, *ack_ids)
         return obs, scs
+
+    def _dead_letter_raw(self, entry_id: bytes, raw: Any, err: Exception) -> None:
+        log.error(
+            "undecodable ingest entry %r moved to %s: %s",
+            entry_id,
+            self._dlq_stream,
+            err,
+        )
+        self._client.xadd(
+            self._dlq_stream,
+            {"payload": raw, "error": str(err)[:1024], "source_id": entry_id},
+        )
+        self._client.xack(self._stream, self._group, entry_id)
+        self._client.xdel(self._stream, entry_id)
+
+    def _maybe_reclaim(self) -> None:
+        """Claim entries a dead consumer left pending.
+
+        Runs at most every ``_CLAIM_INTERVAL_S``. Claimed entries join this
+        consumer's pending list, which drain() reads first. Dead consumer
+        names are left in the group: deleting one could race a live
+        consumer's read and drop its pending entries.
+        """
+        now = time.monotonic()
+        if now < self._next_claim:
+            return
+        self._next_claim = now + _CLAIM_INTERVAL_S
+        start_cursor: Any = "0-0"
+        cursor: Any = start_cursor
+        while True:
+            resp: Any = self._client.xautoclaim(
+                self._stream,
+                self._group,
+                self._consumer,
+                _CLAIM_MIN_IDLE_MS,
+                start_id=cursor,
+                count=100,
+                justid=False,
+            )
+            # [next_cursor, claimed_entries, deleted_ids]
+            parts: list[Any] = list(resp or [])
+            if not parts:
+                break
+            cursor = parts[0]
+            if cursor in (b"0-0", "0-0") or cursor == start_cursor:
+                break
 
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
@@ -345,6 +417,11 @@ class RedisBuffer:
             return int(depth)
         except (TypeError, ValueError):
             return 0
+
+
+def _unique_consumer_name() -> str:
+    """Per-process consumer name: no two workers/replicas share a PEL."""
+    return f"writer-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
 def make_buffer(
