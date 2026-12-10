@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import pytest
+from hfao.auth import api_keys
+from hfao.auth.rbac import Permission, PermissionDeniedError
 from hfao.mcp_server.where import WhereFragmentError, validate_where_fragment
+from hfao.storage.control_plane import ControlPlane
 
 # --------------------------------------------------------------------------- #
 # list_traces ``where`` grammar (§9.2 / §9.3 workspace isolation)
@@ -56,3 +59,128 @@ def test_where_validator_error_is_permission_error() -> None:
 @pytest.mark.parametrize("where", _ACCEPTED)
 def test_where_validator_accepts_plain_filters(where: str) -> None:
     assert validate_where_fragment(where) == where
+
+
+# --------------------------------------------------------------------------- #
+# API key issuance / revocation scoping (§13.1, §13.2, §13.4)
+# --------------------------------------------------------------------------- #
+
+
+class _Two:
+    """Control plane with two workspaces and one admin + one owner key in each."""
+
+    def __init__(self) -> None:
+        self.cp = ControlPlane("sqlite:///:memory:")
+        self.cp.init_schema()
+        self.a = self.cp.create_workspace(slug="acme", name="Acme")["id"]
+        self.b = self.cp.create_workspace(slug="globex", name="Globex")["id"]
+        _, self.a_admin = self.cp.issue_api_key(workspace_id=self.a, role="admin", name="aa")
+        _, self.a_member = self.cp.issue_api_key(
+            workspace_id=self.a, role="member", name="am"
+        )
+        self.b_raw, self.b_owner = self.cp.issue_api_key(
+            workspace_id=self.b, role="owner", name="bo"
+        )
+
+    def actions(self, ws: str) -> list[str]:
+        return [a["action"] for a in self.cp.list_audit(ws)]
+
+
+def test_pat_revoke_is_workspace_scoped() -> None:
+    env = _Two()
+    with pytest.raises(api_keys.APIKeyError):
+        api_keys.revoke(
+            env.cp,
+            actor_role="admin",
+            actor_key_id=env.a_admin["id"],
+            workspace_id=env.a,
+            key_id=env.b_owner["id"],
+        )
+    assert api_keys.verify(env.cp, env.b_raw) is not None
+    with pytest.raises(api_keys.APIKeyError):
+        api_keys.revoke(
+            env.cp,
+            actor_role="admin",
+            actor_key_id=env.a_admin["id"],
+            workspace_id=env.a,
+            key_id="key_does_not_exist",
+        )
+    # A's admin claiming workspace B is refused too (actor key not in B).
+    with pytest.raises(api_keys.APIKeyError):
+        api_keys.revoke(
+            env.cp,
+            actor_role="admin",
+            actor_key_id=env.a_admin["id"],
+            workspace_id=env.b,
+            key_id=env.b_owner["id"],
+        )
+    assert api_keys.verify(env.cp, env.b_raw) is not None
+    assert Permission.API_KEY_REVOKE.value not in env.actions(env.a)
+    assert Permission.API_KEY_REVOKE.value not in env.actions(env.b)
+
+    # Same-workspace revoke still works and audits in the right workspace.
+    api_keys.revoke(
+        env.cp,
+        actor_role="owner",
+        actor_key_id=env.b_owner["id"],
+        workspace_id=env.b,
+        key_id=env.b_owner["id"],
+    )
+    assert api_keys.verify(env.cp, env.b_raw) is None
+    assert Permission.API_KEY_REVOKE.value in env.actions(env.b)
+    assert Permission.API_KEY_REVOKE.value not in env.actions(env.a)
+
+
+def test_admin_cannot_issue_owner_key() -> None:
+    env = _Two()
+    with pytest.raises(PermissionDeniedError):
+        api_keys.issue(
+            env.cp,
+            actor_role="admin",
+            actor_key_id=env.a_admin["id"],
+            workspace_id=env.a,
+            role="owner",
+            name="escalate",
+        )
+    assert all(k["role"] != "owner" for k in env.cp.list_api_keys(workspace_id=env.a))
+    assert Permission.API_KEY_ISSUE.value not in env.actions(env.a)
+    for role in ("admin", "member", "viewer"):
+        issued = api_keys.issue(
+            env.cp,
+            actor_role="admin",
+            actor_key_id=env.a_admin["id"],
+            workspace_id=env.a,
+            role=role,
+            name=role,
+        )
+        assert issued.role == role
+
+
+def test_issue_refuses_cross_workspace_actor() -> None:
+    env = _Two()
+    before = len(env.cp.list_api_keys(workspace_id=env.b))
+    with pytest.raises(api_keys.APIKeyError):
+        api_keys.issue(
+            env.cp,
+            actor_role="admin",
+            actor_key_id=env.a_admin["id"],
+            workspace_id=env.b,
+            role="admin",
+            name="foreign",
+        )
+    assert len(env.cp.list_api_keys(workspace_id=env.b)) == before
+    assert Permission.API_KEY_ISSUE.value not in env.actions(env.b)
+
+
+def test_issue_refuses_role_mismatch() -> None:
+    env = _Two()
+    with pytest.raises(api_keys.APIKeyError):
+        api_keys.issue(
+            env.cp,
+            actor_role="owner",
+            actor_key_id=env.a_member["id"],
+            workspace_id=env.a,
+            role="owner",
+            name="claimed",
+        )
+    assert all(k["role"] != "owner" for k in env.cp.list_api_keys(workspace_id=env.a))
