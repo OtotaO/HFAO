@@ -190,6 +190,13 @@ class ClickHouseBackend:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         _assert_where_fragment(where_sql)
+        # clickhouse-connect binds %(p)s client-side with Python %-formatting
+        # over the *whole* query string, so any '%' in the caller's fragment
+        # (a LIKE pattern, the modulo operator, or a literal such as
+        # '%(p)s') would be re-interpreted after validation and could splice
+        # the project_id bind into the fragment, escaping project scoping
+        # (SPEC §9.3). Doubling it makes every '%' in the fragment literal.
+        where_sql = where_sql.replace("%", "%%")
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,

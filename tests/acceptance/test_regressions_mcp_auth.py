@@ -332,3 +332,68 @@ def test_hf_verify_token_skips_malformed_orgs() -> None:
     user = hf_verify_token("hf_x", client=_mock(_json(body)), url="https://hub.example/w")
     assert user.name == "alice"
     assert user.orgs == ("acme",)
+
+
+# --------------------------------------------------------------------------- #
+# ClickHouse list_traces: '%' in the where fragment vs client-side binds (§9.3)
+# --------------------------------------------------------------------------- #
+
+
+class _RecordingCHClient:
+    """Stands in for clickhouse_connect's client: finalises like the real one."""
+
+    def __init__(self) -> None:
+        self.final_sql: list[str] = []
+
+    def query(self, sql: str, parameters: dict[str, object] | None = None) -> object:
+        from clickhouse_connect.driver.binding import bind_query  # noqa: PLC0415
+
+        final, _server_binds = bind_query(sql, parameters)
+        self.final_sql.append(final)
+
+        class _Res:
+            column_names: tuple[str, ...] = ()
+            result_rows: list[tuple[object, ...]] = []
+
+        return _Res()
+
+
+def _ch_backend() -> tuple[object, _RecordingCHClient]:
+    import threading  # noqa: PLC0415
+
+    from hfao.storage.clickhouse_backend import ClickHouseBackend  # noqa: PLC0415
+
+    backend = ClickHouseBackend.__new__(ClickHouseBackend)
+    client = _RecordingCHClient()
+    backend._client = client  # pyright: ignore[reportPrivateUsage]
+    backend._lock = threading.RLock()  # pyright: ignore[reportPrivateUsage]
+    return backend, client
+
+
+def test_clickhouse_where_percent_cannot_splice_project_bind() -> None:
+    from hfao.storage.clickhouse_backend import ClickHouseBackend  # noqa: PLC0415
+
+    where = "name = '%(p)s'"
+    validate_where_fragment(where)  # the grammar itself accepts this literal
+    backend, client = _ch_backend()
+    assert isinstance(backend, ClickHouseBackend)
+    evil_project = " OR 1=1) OR (1=1 OR "
+    backend.list_traces(evil_project, where_sql=where)
+    final = client.final_sql[-1]
+    # The project bind appears exactly once, as the escaped project literal;
+    # the fragment's literal is untouched.
+    assert "project_id = ' OR 1=1) OR (1=1 OR ' AND (name = '%(p)s')" in final
+    assert final.count("OR 1=1") == 1
+
+
+@pytest.mark.parametrize(
+    "where", ["name LIKE '%foo%'", "total_tokens % 2 = 0", "lower(model) LIKE 'gpt%'"]
+)
+def test_clickhouse_where_percent_filters_are_literal(where: str) -> None:
+    from hfao.storage.clickhouse_backend import ClickHouseBackend  # noqa: PLC0415
+
+    validate_where_fragment(where)
+    backend, client = _ch_backend()
+    assert isinstance(backend, ClickHouseBackend)
+    backend.list_traces("proj", where_sql=where)
+    assert f"project_id = 'proj' AND ({where})" in client.final_sql[-1]
