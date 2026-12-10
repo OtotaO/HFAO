@@ -399,8 +399,10 @@ def up(
             raise
         Console(stderr=True).print(
             "[red]hfao up:[/red] the cockpit package (apps.cockpit) is not "
-            "importable from this environment. Run `hfao up` from a source "
-            "checkout of the HFAO repository root."
+            "importable from this environment. From a source checkout of the "
+            "HFAO repository root, run `PYTHONPATH=. uv run hfao up` (the "
+            "console script does not put the current directory on the import "
+            "path)."
         )
         raise typer.Exit(code=1) from exc
 

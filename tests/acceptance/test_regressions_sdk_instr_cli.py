@@ -1173,3 +1173,16 @@ def test_up_without_cockpit_package_fails_cleanly(
     assert r.exit_code == 1, repr(r.exception)
     assert isinstance(r.exception, SystemExit)
     assert "apps.cockpit" in r.output
+    # The remedy must be one the user has not already followed: running from
+    # the repository root is not enough, the root must be on the import path.
+    flat = " ".join(r.output.split())
+    assert "PYTHONPATH=. uv run hfao up" in flat
+    assert "Traceback" not in r.output
+
+
+def test_docs_quote_the_current_hfao_up_error() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for doc in ("known-limitations.md", "cockpit.md", "getting-started.md"):
+        text = (root / "docs" / doc).read_text()
+        assert "No module named 'apps'" not in text, doc
+        assert "PYTHONPATH=. uv run hfao up" in text, doc
