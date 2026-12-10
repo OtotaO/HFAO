@@ -75,11 +75,12 @@ pending).
 - the ingest app (`build_default_app`),
 - the cockpit,
 - the eval runner,
-- `hfao migrate`, which initialises the ClickHouse schema in addition to a
-  DuckDB file.
+- every `hfao` CLI command that opens storage (`migrate`, `seed`, `query`,
+  `ingest send`, `dashboard`, `retention run`).
 
-The other CLI commands (`query`, `seed`, `ingest send`, `parquet export`,
-`retention run`) always open DuckDB, whatever `HFAO_BACKEND` says.
+`hfao parquet export` supports only DuckDB. Under ClickHouse it exits 2 with
+"hfao parquet export is not supported with HFAO_BACKEND=clickhouse; it uses
+DuckDB's COPY ... TO PARQUET".
 
 ## Control plane
 

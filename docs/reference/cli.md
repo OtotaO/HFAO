@@ -174,14 +174,15 @@ $ hfao eval --help
 
 ```console
 $ hfao eval run --help
- Usage: hfao eval run [OPTIONS] DATASET
+ Usage: hfao eval run [OPTIONS] [DATASET]
 
  Run evaluators offline against a dataset and print a summary table.
 
 ╭─ Arguments ──────────────────────────────────────────────────────────────────────────────────────╮
-│ *    dataset      TEXT  Dataset id OR name. [required]                                           │
+│   dataset_arg      [DATASET]  Dataset id OR name (positional alias of --dataset).                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --dataset     -d      TEXT  Dataset id OR name (SPEC §8.2).                                      │
 │ --evaluators  -e      TEXT  Comma-separated evaluator names. [default: exact_match]              │
 │ --project             TEXT  Project id; defaults to HFAO_PROJECT.                                │
 │ --runtime             TEXT  HTTP runtime URL; POST {input, metadata}.                            │
@@ -266,7 +267,9 @@ $ hfao retention set --help
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
 │ --hot-days                       INTEGER  Hot-tier retention. [default: 30]                      │
-│ --warm-days                      INTEGER  Warm-tier retention. [default: 365]                    │
+│ --warm-days                      INTEGER  Warm-tier retention (stored; not enforced until v1.1,  │
+│                                           §16 Q-13).                                             │
+│                                           [default: 365]                                         │
 │ --bodies-days                    INTEGER  Offloaded-body retention. [default: 90]                │
 │ --enabled        --no-enabled             Enable retention for this project. [default: enabled]  │
 │ --help                                    Show this message and exit.                            │

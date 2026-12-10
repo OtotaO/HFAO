@@ -54,11 +54,15 @@ api_keys.revoke(control, actor_role="admin", actor_key_id=None, workspace_id=ws[
 print(api_keys.verify(control, key.raw))
 print([a["action"] for a in control.list_audit(ws["id"])])
 
-try:
-    api_keys.issue(control, actor_role="member", actor_key_id=key.id,
-                   workspace_id=ws["id"], role="admin", name="escalate")
-except PermissionError as exc:
-    print(type(exc).__name__, exc)
+for actor in (key.id, api_keys.issue(
+    control, actor_role="owner", actor_key_id=None,
+    workspace_id=ws["id"], role="member", name="ci-2",
+).id):
+    try:
+        api_keys.issue(control, actor_role="member", actor_key_id=actor,
+                       workspace_id=ws["id"], role="admin", name="escalate")
+    except PermissionError as exc:
+        print(type(exc).__name__, exc)
 ```
 
 ```text
@@ -67,6 +71,7 @@ member
 True False
 None
 ['api_key:revoke', 'api_key:issue']
+APIKeyError actor key is revoked
 PermissionDeniedError role 'member' lacks permission 'api_key:issue'
 ```
 
@@ -82,7 +87,9 @@ PermissionDeniedError role 'member' lacks permission 'api_key:issue'
 `issue` and `revoke` require that key to be a live key of `workspace_id` whose
 stored role equals `actor_role`, and `issue` refuses a role ranked above the
 actor's. With `actor_key_id=None` (the bootstrap path) the caller is trusted.
-`revoke` only revokes live keys of `workspace_id`. *(read)*
+`revoke` only revokes live keys of `workspace_id`. A revoked actor key is
+refused with `APIKeyError: actor key is revoked` before any role check, as the
+first exception above shows.
 
 ## Roles and permissions
 
@@ -117,14 +124,14 @@ The role matrix is a library. Whether it applies depends on the surface:
 | Surface | Authentication | Workspace isolation | Role matrix |
 | :-- | :-- | :-- | :-- |
 | OTLP ingest (`/v1/traces`, `/v1/logs`) | **none** — the `Authorization` header is not read | none — the project comes from the span's attributes | not applied |
-| HFAO MCP server | API key on every tool call | yes — a key can only name projects in its own workspace | **not applied** — a `viewer` key can call the write tools |
+| HFAO MCP server | API key on every tool call | yes — a key can only name projects in its own workspace | applied — read tools need `trace:read`, and each write tool needs its own permission ([MCP server](mcp.md#authentication-and-authorization)) |
 | Cockpit UI | **none** | none | not applied |
 | Cockpit's Gradio MCP export | **none** | none | not applied |
 | `hfao` CLI | none — whoever can run it has the data files | n/a | not applied |
 | `api_keys.issue` / `api_keys.revoke` | n/a (library call) | n/a | applied to the caller-supplied `actor_role` |
 
 In practice: the MCP server is the only network surface that authenticates,
-and it separates workspaces but not roles. Treat the ingest endpoint and the
+and it separates both workspaces and roles. Treat the ingest endpoint and the
 cockpit as unauthenticated services and protect them at the network layer.
 
 Project-level isolation inside the storage layer does hold: read-only SQL is
@@ -141,14 +148,15 @@ The control plane has an append-only `audit_log` per workspace
 Entries are written by:
 
 - `api_keys.issue` and `api_keys.revoke`;
-- the MCP tool `score_observation`;
-- the cockpit's write functions (create dataset, create prompt, move prompt
-  label, create annotation queue, create monitor). Since the cockpit has no login, the actor on those
-  entries is a fixed cockpit identity, not a person.
+- the MCP write tools `score_observation`, `create_subscription` and
+  `run_eval`;
+- the cockpit's write functions (create dataset, add a dataset item from a
+  trace, create prompt, move prompt label, launch eval, create annotation
+  queue, create monitor). Since the cockpit has no login, the actor on those
+  entries is a fixed cockpit identity, not a person. *(read)*
 
 SPEC §13.5 asks for "every write" to be audited. Writes made directly through
-the Python API or the CLI — and the MCP tool `create_subscription` — do not
-add audit entries.
+the Python API or the CLI do not add audit entries.
 
 ## Single sign-on
 

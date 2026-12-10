@@ -33,9 +33,14 @@ into a pass/fail gate for CI.
 
 When an evaluator is resolved by name (CLI, MCP, `run_offline`), it is built
 with its defaults; per-run parameters come from each dataset item's metadata.
-The metadata-driven evaluators (`latency_p95`, `cost_per_call`,
-`tool_use_correct`) score whatever numbers are in the item's metadata — the
-runner does not measure latency or cost of the runtime call for you.
+
+- `run_offline` and experiment runs time each runtime call and put the result
+  in `metadata["duration_ms"]`, unless the item already has `duration_ms` or
+  `latencies_ms`. So `latency_p95` works with no setup.
+- Cost is not measured. `cost_per_call` reads only `metadata["cost_usd"]`.
+- When there is no usable sample (no latency, or no numeric `cost_usd`),
+  `latency_p95` and `cost_per_call` record a score whose value is `None`
+  ("no data"), not 0.0.
 
 ## From Python
 
@@ -226,14 +231,13 @@ print(round(corrected.value, 4), round(corrected.calibration_bias, 4))
 ```
 
 ```text
-3 0.1667 0.0471
+3 0.1667 0.1732
 0.7333 0.1667
 ```
 
 - `bias` is the mean of (judge − human).
-- The field named `rmse` is computed as the spread of those differences
-  around the bias (their population standard deviation), not the root mean
-  square of the raw differences.
+- `rmse` is the root mean square of the (judge − human) differences,
+  sqrt(mean(d²)).
 - `apply_bias` returns a copy with `value` shifted by the bias, clamped to
   `[0, 1]`, and `calibration_bias` recorded so the raw value can be recovered.
 

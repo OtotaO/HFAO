@@ -24,7 +24,7 @@ Data goes to `$HFAO_DEMO_HOME` (default: a fresh temp directory).
 ## What you get
 
 From a real run (ids and the temp path vary; the numbers were the same on
-three consecutive runs):
+two consecutive runs):
 
 ```text
 persisted     : 56 experiment runs, 28 pairings, 2 verdicts
@@ -34,7 +34,7 @@ rank variant        mean   95% bootstrap CI
 1    challenger    0.821   [0.679, 0.964]
 2    baseline      0.286   [0.143, 0.464]
 n_pairings    : 28
-paired test   : wilcoxon_signed_rank  p_value=4.14e-03
+paired test   : wilcoxon_signed_rank  p_value=1.49e-03
 reading       : challenger leads by +0.536; the paired difference is significant at alpha=0.05.
 
 -- Verdict: levenshtein_ratio --
@@ -42,7 +42,8 @@ rank variant        mean   95% bootstrap CI
 1    challenger    0.870   [0.752, 0.968]
 2    baseline      0.439   [0.300, 0.584]
 n_pairings    : 28
-paired test   : wilcoxon_signed_rank  p_value=6.39e-03
+paired test   : wilcoxon_signed_rank  p_value=4.10e-03
+reading       : challenger leads by +0.431; the paired difference is significant at alpha=0.05.
 ```
 
 Each pairing is one ticket run under both prompts with the same seed, so the
@@ -68,8 +69,10 @@ Stand-in:
   against the ticket, breaking ties with the pairing's seed. It was written so
   that the outcome depends on the prompt text; the size of the gap between the
   two prompts says nothing about how real models respond to these prompts.
-- The p-value uses the runner's normal approximation to the Wilcoxon
-  signed-rank distribution.
+- Nothing about the statistics is a stand-in: with 50 or fewer non-zero
+  differences (as here) the p-value comes from the exact Wilcoxon signed-rank
+  null distribution, conditional on tied ranks. Above 50 the runner uses the
+  normal approximation.
 
 One run per item and variant is intentional: repeat runs of a deterministic
 model are near-copies and would overstate the evidence. Raise

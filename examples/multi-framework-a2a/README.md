@@ -34,7 +34,7 @@ ingest    : 9 spans accepted over OTLP/HTTP; 9 observations stored in DuckDB
 -- Causal pipeline --
 stage 1 static edges        : 13
 stage 3 judge hypotheses    : 1 (judge=deterministic-judge, offline stand-in for an LLM judge)
-stage 2 replay candidates   : 5 ranked, 1 flipped the failure
+stage 2 replay candidates   : 2 ranked, 1 flipped the failure
   replay: openai_agents.generation re-run from its recorded run state -> still fails (...)
   replay: langgraph.node.plan re-run without the stale context line -> ok: Acme Robotics reported total revenue of $57.3 million for fiscal year FY2024.
 causal edges persisted      : 15
@@ -65,8 +65,8 @@ Real — HFAO code paths, exercised on every run:
 - `hfao.init()` / `hfao.session()` on an OpenTelemetry SDK `TracerProvider`.
 - OTLP protobuf POSTed to HFAO's ingest ASGI app (`/v1/traces`), then
   normalize → redact → body-offload → buffer → `IngestWriter` → DuckDB.
-- `hfao.compute.causal.attribute_failure`: Stage 1 static, Stage 3 judge,
-  Stage 2 counterfactual replay; `CausalEdge` rows persisted and read back.
+- `hfao.compute.causal.attribute_failure`: Stage 1 static, Stage 2
+  counterfactual replay, Stage 3 judge; `CausalEdge` rows persisted and read back.
 - `LangGraphReplayDriver` and `OpenAIAgentsReplayDriver`, registered via their
   `install_replay_driver` hooks. Each replay re-executes the agents.
 

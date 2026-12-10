@@ -103,9 +103,9 @@ pipeline gives you: structure and a ranked guess.
 | `persist` | `True` (default) writes the edges to the backend. |
 | `force` | Run even when the trace has no failure signal. |
 
-Without `force`, the pipeline runs only when some observation has
-`status == "error"`. SPEC §8.1 also lists a `success` score below 0.5 as a
-trigger; the code does not check scores — pass `force=True` for those traces.
+Without `force`, the pipeline runs when some observation has
+`status == "error"` or a stored score named `success` is below 0.5
+(SPEC §8.1).
 
 ## Stage 1 — static dataflow
 
@@ -153,10 +153,17 @@ A hypothesis naming an observation id that is not in the trace is dropped.
 `HFAO_API_KEY` is not a model credential. None of `anthropic`, `openai` is a
 dependency of `hfao`; install the one you use.
 
-!!! warning "Judge selection does not fall back"
-    `select_judge` is documented as trying the configured provider, then
-    Anthropic, OpenAI and Hugging Face. In practice the constructors never
-    fail — the SDK is imported on first use — so the first entry always wins:
+!!! warning "Check `skipped_judge`"
+    `select_judge` tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
+    Anthropic, OpenAI and Hugging Face, and takes a rung only when its SDK is
+    importable and its credential is present (`ANTHROPIC_API_KEY`,
+    `OPENAI_API_KEY`, or a Hugging Face token). `HFAO_JUDGE_MODEL` is used
+    only for the configured provider; other rungs use their defaults
+    (`claude-haiku-4-5`, `gpt-4o-mini`). The Hugging Face rung is used only
+    when it is the configured provider and `HFAO_JUDGE_MODEL` is set (SPEC
+    §16 Q-29, pending). When no rung is usable, the configured provider's
+    judge is returned anyway and fails on first use. With no SDK installed
+    and no credentials set:
 
     ```python
     from hfao.compute.causal import select_judge
@@ -177,12 +184,11 @@ dependency of `hfao`; install the one you use.
 
     Inside `attribute_failure` any judge exception is swallowed: Stage 1 edges
     are still written and the result has `skipped_judge=True`. Check that flag.
-    `HFAO_JUDGE_MODEL` is passed unchanged to whichever provider is selected,
-    so set both variables together.
 
 ## Stage 2 — counterfactual replay
 
-Stage 2 runs after Stages 1 and 3. For each of the top five hinted
+Stage 2 runs after Stage 1 and before Stage 3 (SPEC §8.1); its verified edges
+are passed to Stage 3 as hints. For each of the top five hinted
 observations whose framework is replay-capable **and** has a registered
 driver, it asks the driver to re-run the agent from that point with a
 perturbed input. If the failure flips to success it adds an edge with

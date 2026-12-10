@@ -62,10 +62,13 @@ def _resolve_actor(
     if actor_key_id is None:
         return actor_role
     for row in control.list_api_keys(workspace_id=workspace_id):
-        if row["id"] == actor_key_id and row["revoked_at"] is None:
-            if row["role"] != actor_role:
-                raise APIKeyError("actor role does not match the actor key")
-            return actor_role
+        if row["id"] != actor_key_id:
+            continue
+        if row["revoked_at"] is not None:
+            raise APIKeyError("actor key is revoked")
+        if row["role"] != actor_role:
+            raise APIKeyError("actor role does not match the actor key")
+        return actor_role
     raise APIKeyError("actor key does not belong to workspace")
 
 

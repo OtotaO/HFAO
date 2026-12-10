@@ -101,7 +101,7 @@ print(verdict_matrix(result.verdicts))
 12 runs, 6 pairings
 exact_match ['terse', 'chatty'] {'terse': 1.0, 'chatty': 0.16666666666666666}
 CI low: {'terse': 1.0, 'chatty': 0.0} CI high: {'terse': 1.0, 'chatty': 0.5}
-wilcoxon_signed_rank p = 0.0431 n = 6
+wilcoxon_signed_rank p = 0.0625 n = 6
 {'exact_match': {'terse': 1.0, 'chatty': 0.16666666666666666}}
 ```
 
@@ -145,16 +145,16 @@ correction.
 
 | `paired_test=` | Implementation |
 | :-- | :-- |
-| `wilcoxon_signed_rank` (default) | two-sided; zero differences dropped; average ranks for ties; **normal approximation**, no continuity or tie correction |
+| `wilcoxon_signed_rank` (default) | two-sided; zero differences dropped; average ranks for ties; **exact** null distribution (conditional on tied ranks) for 50 or fewer non-zero differences, normal approximation (no continuity or tie correction) above that |
 | `paired_t` | two-sided; sample standard deviation of the differences; exact Student's t tail at n−1 degrees of freedom |
 | `sign_test` | exact two-sided binomial, zero differences dropped |
 | `none` | no test |
 
-These are implemented in pure Python to avoid a SciPy dependency. The
-Wilcoxon normal approximation is rough for small samples: with the six
-pairings above, an exact Wilcoxon test would not give the same p-value. Treat a small-sample
-p-value as indicative, and export the per-run scores if you need an exact
-test.
+These are implemented in pure Python to avoid a SciPy dependency. With the
+six pairings above (five non-zero differences, all in the same direction) the
+exact Wilcoxon p-value is 2/32 = 0.0625; the normal approximation is used only
+above 50 non-zero differences. Six pairings is still a small sample: read the
+p-value together with the bootstrap intervals.
 
 `verdict_matrix(verdicts)` reshapes a list of verdicts into
 `{evaluator: {variant_id: mean}}` for display.

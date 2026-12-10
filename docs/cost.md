@@ -87,12 +87,13 @@ print(cost.refresh(backend).row_count, "rollup rows")
 for row in backend.cost_rollup(
     "demo", date_from=now - timedelta(days=1), date_to=now + timedelta(days=1), group_by=["model"]
 ):
-    print(row)
+    # Float sums depend on aggregation order; round for display.
+    print({**row, "total_cost_usd": round(row["total_cost_usd"], 6)})
 ```
 
 ```text
 2 rollup rows
-{'model': 'model-a', 'total_cost_usd': 0.30000000000000004, 'total_tokens': 0, 'call_count': 5}
+{'model': 'model-a', 'total_cost_usd': 0.3, 'total_tokens': 0, 'call_count': 5}
 {'model': 'model-b', 'total_cost_usd': 0.25, 'total_tokens': 0, 'call_count': 5}
 ```
 
@@ -110,9 +111,10 @@ The same query is available as:
 - the cockpit's **Costs** tab (a group-by selector and a window box);
 - SQL over `cost_daily` through `hfao query` or `execute_readonly_sql`.
 
-`prompt_name` is only populated on observations written with it set;
-[the SDK's `hfao.prompt()` does not currently reach the stored
-row](known-limitations.md#sdk-score-and-prompt-do-not-round-trip).
+`prompt_name` is only populated on observations that carry it: set by
+`hfao.prompt()` in the SDK (the normalizer reads the `hfao.prompt.*`
+attributes, see [Ingest](ingest.md#prompt-fields)) or written directly with
+it set.
 
 ## Cost in evals and monitors
 
