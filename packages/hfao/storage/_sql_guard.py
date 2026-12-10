@@ -247,20 +247,47 @@ def with_body_offset(tokens: list[Token]) -> tuple[bool, int]:
     return False, tokens[1].start
 
 
-def cte_names(tokens: list[Token]) -> set[str]:
-    """Names introduced as ``name AS (`` anywhere in the statement."""
+def top_level_cte_names(tokens: list[Token]) -> set[str]:
+    """Names of the CTEs declared by the statement's leading WITH clause.
+
+    Only these are visible to every table reference in the statement. A CTE
+    declared inside a sub-query is visible only within that sub-query, so an
+    outer reference to the same name resolves to a real table; such names
+    are therefore never returned (and references to them are rejected by
+    :func:`assert_table_refs`). Quoted CTE names are refused outright: they
+    can spell internal relation names (``.inner_id.<uuid>``) and have no
+    legitimate use here.
+    """
     names: set[str] = set()
-    for i in range(len(tokens) - 2):
-        a, b, c = tokens[i], tokens[i + 1], tokens[i + 2]
-        name = ident_name(a)
+    if leading_keyword(tokens) != "with":
+        return names
+    depth = 0
+    n = len(tokens)
+    for i in range(1, n):
+        t = tokens[i]
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+            continue
+        if t.kind == "punct" and t.text == ")":
+            depth -= 1
+            continue
+        if depth != 0:
+            continue
+        if t.kind == "word" and t.text in {"select", "from"}:
+            break  # end of the WITH list: the main query starts here
+        nxt = tokens[i + 1] if i + 1 < n else None
+        after = tokens[i + 2] if i + 2 < n else None
         if (
-            name is not None
-            and b.kind == "word"
-            and b.text == "as"
-            and c.kind == "punct"
-            and c.text == "("
+            nxt is not None
+            and after is not None
+            and nxt.kind == "word"
+            and nxt.text == "as"
+            and after.kind == "punct"
+            and after.text == "("
         ):
-            names.add(name)
+            if t.kind != "word":
+                raise PermissionError("Quoted CTE names are not allowed")
+            names.add(t.text)
     return names
 
 
@@ -278,11 +305,15 @@ _FROM_LIST_END = frozenset(
 )
 
 
+_IN_FUNCTION_RE = re.compile(r"^(global)?(not)?(null)?in(ignoreset)?$")
+
+
 def assert_table_refs(
     tokens: list[Token],
     *,
     allowed: set[str],
     forbidden_functions: frozenset[str],
+    clickhouse_in_functions: bool = False,
 ) -> None:
     """Require every table reference to be a sub-query or an allowed name.
 
@@ -291,6 +322,13 @@ def assert_table_refs(
     walk continues) or a bare, unqualified name in ``allowed``. Table
     functions (``name(``) and database-qualified names (``db.t``) are
     rejected, as is any call to a function in ``forbidden_functions``.
+
+    With ``clickhouse_in_functions`` the ClickHouse functional IN forms are
+    covered too: ``in(x, tbl)`` (indistinguishable from ``x IN (tbl)`` at
+    the token level) has every argument that is a bare or dotted name
+    checked as a table reference, and the merged-name variants (``notIn``,
+    ``globalIn``, ``nullIn``, ``...IgnoreSet``) are rejected, since their
+    right-hand side may name a table.
     """
     n = len(tokens)
 
@@ -320,9 +358,53 @@ def assert_table_refs(
             )
         return j + 1
 
+    def _check_in_args(open_idx: int) -> None:
+        """Check each top-level argument of the paren group at open_idx."""
+        args: list[tuple[int, int]] = []
+        depth = 0
+        arg_start = open_idx + 1
+        j = open_idx + 1
+        while j < n:
+            u = tokens[j]
+            if _is(u, "punct", "("):
+                depth += 1
+            elif _is(u, "punct", ")"):
+                if depth == 0:
+                    args.append((arg_start, j))
+                    break
+                depth -= 1
+            elif depth == 0 and _is(u, "punct", ","):
+                args.append((arg_start, j))
+                arg_start = j + 1
+            j += 1
+        for a, b in args:
+            # Strip balanced wrapping parentheses: in(x, (tbl)).
+            while (
+                b - a >= 2
+                and _is(tokens[a], "punct", "(")
+                and _is(tokens[b - 1], "punct", ")")
+            ):
+                a, b = a + 1, b - 1
+            # A (possibly dotted) name: ident ( . ident )*
+            span = tokens[a:b]
+            if len(span) % 2 == 1 and all(
+                (u.kind in ("word", "qident")) if k % 2 == 0 else _is(u, "punct", ".")
+                for k, u in enumerate(span)
+            ):
+                _check_ref(a)
+
     # Function-call contexts whose FROM keywords are argument syntax.
     paren_stack: list[bool] = []
     for i, t in enumerate(tokens):
+        if (
+            clickhouse_in_functions
+            and t.kind == "word"
+            and _IN_FUNCTION_RE.match(t.text)
+            and _is(_at(i + 1), "punct", "(")
+        ):
+            if t.text != "in":
+                raise PermissionError(f"Function {t.text!r} is not allowed")
+            _check_in_args(i + 1)
         if t.kind == "word" and t.text in forbidden_functions and _is(
             _at(i + 1), "punct", "("
         ):
@@ -380,8 +462,7 @@ def assert_table_refs(
 __all__ = [
     "Token",
     "assert_table_refs",
-    "cte_names",
-    "assert_no_forbidden_words",
+        "assert_no_forbidden_words",
     "assert_single_statement",
     "assert_where_fragment",
     "check_paren_balance",
@@ -389,5 +470,6 @@ __all__ = [
     "leading_keyword",
     "metadata_statement",
     "tokenize",
+    "top_level_cte_names",
     "with_body_offset",
 ]

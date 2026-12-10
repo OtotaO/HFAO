@@ -434,7 +434,10 @@ def _split_ddl(text: str) -> list[str]:
 def _assert_where_fragment(where_sql: str) -> None:
     tokens = guard.assert_where_fragment(where_sql, dialect="clickhouse")
     guard.assert_table_refs(
-        tokens, allowed=set(), forbidden_functions=_FORBIDDEN_FUNCTIONS
+        tokens,
+        allowed=set(),
+        forbidden_functions=_FORBIDDEN_FUNCTIONS,
+        clickhouse_in_functions=True,
     )
 
 
@@ -455,13 +458,17 @@ def _assert_read_only(sql: str) -> list[guard.Token]:
                 raise PermissionError("FORMAT clauses are not allowed")
     if guard.metadata_statement(tokens, _SCOPED_TABLES):
         return tokens
-    user_ctes = guard.cte_names(tokens)
+    # Only CTEs of the leading WITH clause are in scope for every reference;
+    # a CTE declared in a sub-query is not visible outside it, where the same
+    # name would resolve to a real (unscoped) table.
+    user_ctes = guard.top_level_cte_names(tokens)
     if user_ctes & set(_SCOPED_TABLES):
         raise PermissionError("CTE names may not reuse the scoped table names")
     guard.assert_table_refs(
         tokens,
         allowed=set(_SCOPED_TABLES) | user_ctes,
         forbidden_functions=_FORBIDDEN_FUNCTIONS,
+        clickhouse_in_functions=True,
     )
     return tokens
 

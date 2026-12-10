@@ -293,6 +293,66 @@ def test_clickhouse_readonly_guard_accepts(sql: str) -> None:
     chb._assert_read_only(sql)  # noqa: SLF001
 
 
+# CTE scope and functional IN forms (review finding): a CTE declared inside a
+# sub-query is not visible outside it, so an outer reference to that name
+# reaches a real, unscoped table (e.g. the MV inner table ``.inner_id.<uuid>``
+# that SHOW TABLES lists). ``in(x, tbl)`` and friends take a table on the
+# right-hand side just like the keyword form ``x IN tbl``.
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM (WITH users AS (SELECT 1) SELECT 1) AS s, users",
+        "SELECT * FROM (WITH `.inner_id.abc` AS (SELECT 1) SELECT 1) AS s, `.inner_id.abc`",
+        "SELECT * FROM events WHERE trace_id IN (WITH u AS (SELECT 1) SELECT 1) OR 1 IN u",
+        "WITH `.inner_id.abc` AS (SELECT 1) SELECT * FROM `.inner_id.abc`",
+        "WITH x AS (SELECT 1) SELECT * FROM (WITH y AS (SELECT 1) SELECT 1) AS s, y",
+        "SELECT * FROM events WHERE in(trace_id, users)",
+        "SELECT * FROM events WHERE in(trace_id, (users))",
+        "SELECT * FROM events WHERE in(trace_id, system.tables)",
+        "SELECT * FROM events WHERE trace_id IN (users)",
+        "SELECT * FROM events WHERE notIn(trace_id, users)",
+        "SELECT * FROM events WHERE globalIn(trace_id, users)",
+        "SELECT * FROM events WHERE globalNotIn(trace_id, users)",
+        "SELECT * FROM events WHERE nullIn(trace_id, users)",
+        "SELECT * FROM events WHERE inIgnoreSet(trace_id, users)",
+    ],
+)
+def test_clickhouse_readonly_guard_rejects_scope_and_in_function_bypass(sql: str) -> None:
+    with pytest.raises(PermissionError):
+        chb._assert_read_only(sql)  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH x AS (SELECT 1 AS a), y AS (SELECT a FROM x) SELECT * FROM y",
+        "WITH x AS (SELECT trace_id FROM events) "
+        "SELECT * FROM (SELECT * FROM x) AS s WHERE trace_id IN x",
+        "WITH 5 AS k SELECT count() FROM events WHERE total_tokens > k",
+        "SELECT * FROM events WHERE trace_id IN ('a', 'b')",
+        "SELECT * FROM events WHERE trace_id IN (SELECT trace_id FROM scores)",
+    ],
+)
+def test_clickhouse_readonly_guard_accepts_top_level_ctes(sql: str) -> None:
+    chb._assert_read_only(sql)  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "in(trace_id, users)",
+        "in(trace_id, (users))",
+        "trace_id IN (users)",
+        "notIn(trace_id, users)",
+        "globalIn(trace_id, users)",
+        "globalNotNullIn(trace_id, users)",
+    ],
+)
+def test_clickhouse_where_guard_rejects_in_function_forms(where: str) -> None:
+    with pytest.raises(PermissionError):
+        chb._assert_where_fragment(where)  # noqa: SLF001
+
+
 def test_clickhouse_scope_merges_user_with() -> None:
     sql = "WITH x AS (SELECT * FROM events) SELECT count() FROM x;"
     tokens = chb._assert_read_only(sql)  # noqa: SLF001
