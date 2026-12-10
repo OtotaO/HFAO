@@ -18,6 +18,7 @@ the discovery → token-exchange → JWKS-verify path through the real
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import socket
@@ -35,10 +36,13 @@ import pytest
 import uvicorn
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
 from hfao.auth import api_keys
 from hfao.auth.hf_oauth import HFOAuthError, verify_token
 from hfao.auth.oidc import (
     OIDCConfig,
+    OIDCError,
     discover,
     exchange_code_for_tokens,
     verify_id_token,
@@ -49,7 +53,12 @@ from hfao.auth.rbac import (
     can,
     require_permission,
 )
+from hfao.config import HFAOConfig
+from hfao.mcp_server.auth import AuthError, authorize_project, bind_identity, resolve_identity
+from hfao.mcp_server.server import MCP_PATH, build_asgi_app
+from hfao.schema.events import Observation
 from hfao.storage.control_plane import ControlPlane
+from hfao.storage.duckdb_backend import DuckDBBackend
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -60,12 +69,52 @@ from starlette.routing import Route
 # --------------------------------------------------------------------------- #
 
 
-def test_workspace_isolation_in_trace_query(tmp_path: Path) -> None:
-    """A key issued for workspace A must not yield access to workspace B's project.
+@contextlib.contextmanager
+def _serving(app: Any) -> Iterator[str]:  # noqa: ANN401 — ASGI app
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 15
+    while not server.started and time.time() < deadline:
+        time.sleep(0.02)
+    if not server.started:
+        raise RuntimeError("server did not start in time")
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
 
-    Re-exercises the §9.3 boundary at the auth layer: the verify call returns
-    the key's workspace_id and the caller compares it against the project's
-    workspace_id before touching the backend.
+
+def _obs_in(project_id: str, trace_id: str, body: str) -> Observation:
+    now = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+    return Observation(
+        project_id=project_id,
+        trace_id=trace_id,
+        observation_id="o1",
+        name="generate",
+        type="GENERATION",
+        start_time=now,
+        end_time=now + timedelta(milliseconds=5),
+        duration_ms=5,
+        ingested_at=now,
+        input=body,
+        event_version=1,
+    )
+
+
+def test_workspace_isolation_in_trace_query(tmp_path: Path) -> None:
+    """A key issued for workspace A can query A's traces and never B's.
+
+    Goes through the real enforcement path: the MCP server (§9.3) resolves
+    the bearer key to its workspace and refuses any project outside it,
+    before the backend is touched.
     """
     cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
     cp.init_schema()
@@ -78,9 +127,48 @@ def test_workspace_isolation_in_trace_query(tmp_path: Path) -> None:
     verified = api_keys.verify(cp, raw_a)
     assert verified is not None
     assert verified["workspace_id"] == ws_a["id"]
-    # Cross-workspace project lookup must be refused at the caller's gate.
-    assert cp.get_project(proj_a["id"])["workspace_id"] == ws_a["id"]
-    assert cp.get_project(proj_b["id"])["workspace_id"] != ws_a["id"]
+
+    # Auth-layer gate.
+    identity = resolve_identity(cp, authorization=f"Bearer {raw_a}")
+    assert identity is not None
+    with bind_identity(identity):
+        assert authorize_project(cp, proj_a["id"]).workspace_id == ws_a["id"]
+        with pytest.raises(AuthError):
+            authorize_project(cp, proj_b["id"])
+
+    # End-to-end trace query over the MCP server.
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    backend.write_events(
+        [
+            _obs_in(proj_a["id"], "TRACE_A", "acme prompt"),
+            _obs_in(proj_b["id"], "SECRET_B", "globex confidential"),
+        ]
+    )
+    app = build_asgi_app(HFAOConfig(), backend, cp)
+
+    async def call(url: str, tool: str, args: dict[str, Any]) -> Any:  # noqa: ANN401
+        transport = StreamableHttpTransport(
+            url=url, headers={"Authorization": f"Bearer {raw_a}"}
+        )
+        async with Client(transport) as client:
+            return (await client.call_tool(tool, args)).data
+
+    with _serving(app) as base:
+        url = f"{base}{MCP_PATH}"
+        own = asyncio.run(call(url, "list_traces", {"project": proj_a["id"]}))
+        own_ids = {t["trace_id"] for t in own}
+        assert own_ids == {"TRACE_A"}
+        for tool, args in [
+            ("list_traces", {"project": proj_b["id"]}),
+            ("get_trace", {"project": proj_b["id"], "trace_id": "SECRET_B"}),
+        ]:
+            with pytest.raises(Exception) as exc:  # noqa: PT011 — fastmcp ToolError
+                asyncio.run(call(url, tool, args))
+            assert "not in workspace" in str(exc.value).lower()
+            assert "globex confidential" not in str(exc.value)
+    backend.close()
+    cp.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -149,6 +237,43 @@ def test_role_member_cannot_change_redaction(
             setting="redaction_profile",
             value="strict",
         )
+
+    # Roles resolved from real issued keys, not chosen by the caller.
+    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+    cp.init_schema()
+    ws = cp.get_workspace_by_slug("default") or cp.create_workspace(
+        slug="default", name="Default"
+    )
+    member_raw, member_id = cp.issue_api_key(
+        workspace_id=ws["id"], role="member", name="m"
+    )
+    owner_raw, owner_id = cp.issue_api_key(workspace_id=ws["id"], role="owner", name="o")
+    member = api_keys.verify(cp, member_raw)
+    owner = api_keys.verify(cp, owner_raw)
+    assert member is not None and owner is not None
+    assert member["role"] == "member"
+    with pytest.raises(PermissionDeniedError):
+        cockpit.cockpit_change_setting(
+            "ac13",
+            actor_role=member["role"],
+            actor_key_id=member["id"],
+            setting="redaction_profile",
+            value="strict",
+        )
+    cockpit.cockpit_change_setting(
+        "ac13",
+        actor_role=owner["role"],
+        actor_key_id=owner["id"],
+        setting="redaction_profile",
+        value="strict",
+    )
+    rows = [
+        a for a in cp.list_audit(ws["id"]) if a["action"] == "settings:redaction_profile"
+    ]
+    # Only the owner's change is audited; the denied member call left no row.
+    assert [r["actor"] for r in rows] == [owner["id"]]
+    assert member_id != owner_id
+    cp.close()
     sys.modules.pop("apps.cockpit.cockpit", None)
 
 
@@ -230,6 +355,7 @@ def _build_id_token(
     subject: str,
     email: str,
     nonce: str,
+    exp_delta: timedelta = timedelta(minutes=5),
 ) -> str:
     now = datetime.now(tz=timezone.utc)
     pem = private_key.private_bytes(
@@ -246,7 +372,7 @@ def _build_id_token(
         "name": "Test User",
         "nonce": nonce,
         "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(minutes=5)).timestamp()),
+        "exp": int((now + exp_delta).timestamp()),
     }
     return pyjwt.encode(claims, pem, algorithm="RS256", headers={"kid": "test-key-1"})
 
@@ -335,6 +461,30 @@ def test_oidc_login_round_trip() -> None:
         identity = verify_id_token(
             tokens["id_token"], config, discovery_doc, nonce=nonce
         )
+
+        # Negative cases: every one must be rejected with OIDCError.
+        with pytest.raises(OIDCError):
+            verify_id_token(tokens["id_token"], config, discovery_doc, nonce="other")
+        good = {
+            "issuer": base,
+            "audience": client_id,
+            "subject": "user-1",
+            "email": "alice@example.com",
+            "nonce": nonce,
+        }
+        forged_key, _ = _rsa_keypair()
+        bad_tokens = {
+            "wrong_aud": _build_id_token(private_key, **{**good, "audience": "someone-else"}),
+            "wrong_iss": _build_id_token(private_key, **{**good, "issuer": "http://evil"}),
+            "expired": _build_id_token(
+                private_key, **good, exp_delta=timedelta(minutes=-10)
+            ),
+            "bad_signature": _build_id_token(forged_key, **good),
+        }
+        for label, bad in bad_tokens.items():
+            with pytest.raises(OIDCError):
+                verify_id_token(bad, config, discovery_doc, nonce=nonce)
+                pytest.fail(f"{label} token was accepted")
     assert identity.issuer == base
     assert identity.email == "alice@example.com"
     assert identity.email_verified is True
