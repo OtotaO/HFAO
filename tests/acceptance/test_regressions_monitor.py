@@ -402,8 +402,8 @@ def test_create_monitor_accepts_valid_window(control: ControlPlane, project: str
 
 
 # --------------------------------------------------------------------------- #
-# http_webhook: no response body in delivery_errors, http(s) only, no
-# redirects (destination restrictions are SPEC §16 Q-33)
+# http_webhook: 2xx only, no response body or exception text, http(s) only,
+# redirects not followed (destination restrictions are SPEC §16 Q-33)
 # --------------------------------------------------------------------------- #
 
 

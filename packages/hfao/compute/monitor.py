@@ -340,21 +340,38 @@ WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 
 
 def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
-    """POST ``payload`` as JSON to ``url``. Returns ``(ok, error_message)``.
+    """POST ``payload`` as JSON once. Returns ``(ok, error_message)``.
 
-    Only absolute ``http``/``https`` URLs are posted to, and redirects are
-    never followed. The error message carries the status code only: the
-    receiver's response body is not persisted into ``delivery_errors``.
-    Destination-address restrictions are SPEC §16 Q-33 (pending).
+    Only absolute ``http``/``https`` URLs are posted to, redirects are not
+    followed, and only a 2xx response is success. The error is one of
+    ``unsupported channel URL``, ``HTTP <status>``, or ``HTTP request failed``:
+    response bodies and exception text are not copied into
+    ``delivery_errors``. A malformed URL or an IDNA failure in the socket
+    resolver is reported the same way, so one bad channel cannot skip alert
+    recording.
+
+    Destination-address restrictions are SPEC §16 Q-33 (pending). Email
+    channels are SPEC §16 Q-34 (pending).
     """
-    parsed = urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        # ``hostname`` can raise UnicodeError while decoding the netloc.
+        hostname = parsed.hostname
+    except (ValueError, UnicodeError):
+        # ``urlsplit`` rejects some broken IPv6 literals (``http://[::1``)
+        # with ValueError. That must not escape: MonitorEngine records the
+        # alert only after every channel returns.
+        return False, "unsupported channel URL"
+    if scheme not in ("http", "https") or not hostname:
         return False, "unsupported channel URL"
     try:
         resp = httpx.post(url, json=payload, timeout=5.0, follow_redirects=False)
-    except httpx.HTTPError as exc:
-        return False, str(exc)
-    if resp.status_code >= 400:
+    except (httpx.HTTPError, UnicodeError):
+        # httpcore wraps OSError, not the UnicodeError the resolver raises
+        # for an over-long or empty DNS label.
+        return False, "HTTP request failed"
+    if not 200 <= resp.status_code < 300:
         return False, f"HTTP {resp.status_code}"
     return True, None
 

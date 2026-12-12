@@ -244,13 +244,14 @@ The SPEC §14.3 gates are implemented in `tests/perf` (`make perf`) with the
 workload choices recorded as the proposed default of §16 Q-37 (pending). They
 are not part of `uv run pytest tests/acceptance` or CI.
 
-The ingest gate currently fails. Its sender
-(`tests/perf/test_perf_ingest.py`) still reads the old `{"accepted": N}` JSON
-reply, but `/v1/traces` now returns a protobuf OTLP
-`ExportTraceServiceResponse`, so `resp.json()` raises `JSONDecodeError`.
-`HFAO_PERF_DURATION_S=10 uv run pytest tests/perf -m perf` reported 1 failed
-(ingest) and 2 passed (Causal Stage 1, Trace detail). No ingest throughput
-or latency figure has been measured against the §14.3 budget.
+The ingest sender parses the protobuf `ExportTraceServiceResponse` that
+`/v1/traces` returns (SPEC §5.1). An earlier revision of this page said the
+gate failed because `tests/perf/test_perf_ingest.py` still read a JSON
+`{"accepted": N}` body; that reader is gone. A 10-second run
+(`HFAO_PERF_DURATION_S=10 uv run pytest tests/perf -m perf`) passed all three
+gates: ingest p99 48.9 ms with 50,000/50,000 spans persisted, Causal Stage 1
+worst 0.072 s, Trace detail worst 100 ms. The spec's ingest duration is 60 s;
+that full duration was not run here.
 
 ## Not published
 

@@ -19,6 +19,7 @@ from typing import Any
 
 import duckdb
 import hfao
+import hfao.cli as cli_mod
 import pytest
 from hfao.cli import (
     _bodies_root_for,
@@ -47,6 +48,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
+from rich.console import Console as RichConsole
 from typer.testing import CliRunner
 
 _PKG_ROOT = Path(__file__).resolve().parents[2] / "packages"
@@ -454,6 +456,14 @@ def test_parquet_export_only_writes_closed_hours_inside_range(tmp_path: Path) ->
 def test_query_and_dashboard_escape_rich_markup_in_data(
     isolated_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def wide_console(*args: Any, **kwargs: Any) -> RichConsole:
+        # TERM=dumb makes Rich ignore a width-only Console and render at
+        # 80 columns, which ellipsizes the op cell through "[/INST]".
+        kwargs.setdefault("width", 160)
+        kwargs.setdefault("height", 40)
+        return RichConsole(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "Console", wide_console)
     db = isolated_env / "hfao.duckdb"
     monkeypatch.setenv("HFAO_DUCKDB_PATH", str(db))
     monkeypatch.setenv("HFAO_PROJECT", "markup")
