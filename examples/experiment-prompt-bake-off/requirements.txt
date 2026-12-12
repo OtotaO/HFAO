@@ -1,0 +1,3 @@
+# No framework packages and no API keys: this demo runs on HFAO alone.
+# hfao is not on PyPI yet: install it from this repository (`uv sync` at the
+# repo root, or `pip install -e .`).

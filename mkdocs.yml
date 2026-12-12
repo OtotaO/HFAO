@@ -1,0 +1,92 @@
+site_name: HFAO — Hugging Face Agent Observatory
+site_description: >-
+  Open-source agent observability: OpenTelemetry GenAI + OpenInference ingest,
+  an MCP query surface, and an eval-trace loop on one schema.
+repo_url: https://github.com/OtotaO/HFAO
+repo_name: OtotaO/HFAO
+edit_uri: ""
+docs_dir: docs
+site_dir: site
+strict: true
+
+# The generator script lives next to the pages it writes but is not a page.
+exclude_docs: |
+  _gen/
+
+theme:
+  name: material
+  # No web-font download: the built site makes no third-party requests.
+  font: false
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Concepts:
+      - Data model: concepts/data-model.md
+      - Ingest & wire protocol: ingest.md
+      - Storage & deployment shapes: storage.md
+      - Retention & warm tier: retention.md
+  - Analysis:
+      - Causal attribution: causal/index.md
+      - Fine-tuning a judge: causal/finetune.md
+      - Evals & CI gates: evals.md
+      - Experiments: experiments.md
+      - Cost: cost.md
+      - Monitors: monitors.md
+      - Insights & routing: insights.md
+  - Surfaces:
+      - MCP server: mcp.md
+      - Cockpit: cockpit.md
+      - Auth & RBAC: auth.md
+  - Framework integrations:
+      - Overview & tiers: integrations/index.md
+      - LangGraph: quickstarts/langgraph.md
+      - OpenAI Agents SDK: quickstarts/openai-agents.md
+      - Claude Agent SDK: quickstarts/claude-agent-sdk.md
+      - smolagents: quickstarts/smolagents.md
+      - "Dogfood: Claude Code telemetry": DOGFOOD_CLAUDE_CODE.md
+  - Reference:
+      - CLI: reference/cli.md
+      - MCP tools: reference/mcp-tools.md
+      - Configuration: reference/configuration.md
+  - Known limitations: known-limitations.md
+  - Building these docs: building-the-docs.md

@@ -16,3 +16,4 @@ control.db
 data/
 .env
 .venv/
+site/

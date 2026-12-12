@@ -5,9 +5,10 @@
 """HFAO MCP tool surface.
 
 SPEC §9.2. Every read tool wraps the :class:`~hfao.storage.StorageBackend`
-protocol; the one write tool (``score_observation``) is gated by
-``HFAO_MCP_READ_ONLY`` (§9.1). Workspace isolation is enforced per call through
-:func:`hfao.mcp_server.auth.authorize_project` (§9.3).
+protocol; the write tools (``score_observation``, ``create_subscription``,
+``run_eval``) are gated by ``HFAO_MCP_READ_ONLY`` (§9.1) and audited.
+Workspace isolation (§9.3) and the caller's §13.2 role are enforced per call
+through :func:`hfao.mcp_server.auth.authorize_project_permission`.
 
 Tools return JSON-able builtins (``dict`` / ``list[dict]``) rather than msgspec
 Structs so the FastMCP serializer stays backend-agnostic; this matches the
@@ -27,7 +28,13 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from hfao.mcp_server.auth import AuthError, authorize_project, require_identity
+from hfao.auth.rbac import Permission
+from hfao.mcp_server.auth import (
+    AuthError,
+    authorize_project_permission,
+    require_identity,
+)
+from hfao.mcp_server.where import validate_where_fragment
 from hfao.schema.scores import Score
 
 if TYPE_CHECKING:
@@ -36,6 +43,8 @@ if TYPE_CHECKING:
     from hfao.config import HFAOConfig
     from hfao.storage import StorageBackend
     from hfao.storage.control_plane import ControlPlane
+
+_READ = Permission.TRACE_READ
 
 # Honest framing required by §8.1 / Appendix C rule 2 and §9.2.
 HYPOTHESIS_DISCLAIMER = (
@@ -59,7 +68,24 @@ def parse_window(window: str) -> timedelta:
     if not match:
         raise ValueError(f"invalid window: {window!r} (expected e.g. 5m, 24h, 7d)")
     qty, unit = int(match.group(1)), match.group(2)
-    return timedelta(**{_WINDOW_UNITS[unit]: qty})
+    try:
+        return timedelta(**{_WINDOW_UNITS[unit]: qty})
+    except OverflowError as exc:
+        raise ValueError(f"invalid window: {window!r} (too large)") from exc
+
+
+def _window_start(window: str) -> datetime:
+    """``now - parse_window(window)``, turning datetime underflow into ValueError."""
+    delta = parse_window(window)
+    try:
+        return datetime.now(timezone.utc) - delta
+    except OverflowError as exc:
+        raise ValueError(f"invalid window: {window!r} (too large)") from exc
+
+
+def _check_limit(limit: int) -> None:
+    if limit < 0:
+        raise ValueError("limit must be >= 0")
 
 
 def _builtins(value: Any) -> Any:
@@ -86,14 +112,25 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         project: str, where: str = "1=1", limit: int = 25
     ) -> list[dict[str, Any]]:
         """List trace summaries for a project. ``where`` is a SQL WHERE
-        fragment; the backend enforces project scoping."""
-        authorize_project(control, project)
-        return backend.list_traces(project, where_sql=where, limit=limit)
+        fragment over the project's observation columns; the backend enforces
+        project scoping and :mod:`hfao.mcp_server.where` keeps the fragment
+        inside a small allow-listed grammar (no subqueries, no functions
+        beyond lower/upper/coalesce, balanced parentheses)."""
+        authorize_project_permission(control, project, _READ)
+        _check_limit(limit)
+        validate_where_fragment(where)
+        try:
+            return backend.list_traces(project, where_sql=where, limit=limit)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            # Never echo raw engine errors: they can carry row contents.
+            raise ValueError("invalid where filter") from exc
 
     @mcp.tool
     def get_trace(project: str, trace_id: str) -> dict[str, Any]:
         """Return a trace's observations + scores + causal edges."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
         return {
             "trace_id": trace_id,
             "observations": [_builtins(o) for o in backend.get_trace(project, trace_id)],
@@ -108,14 +145,15 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         project: str, query: str, limit: int = 25
     ) -> list[dict[str, Any]]:
         """Keyword search over trace input/output bodies and span names."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
+        _check_limit(limit)
         return backend.search_traces_text(project, query, limit=limit)
 
     @mcp.tool
     def get_causal_attribution(project: str, trace_id: str) -> dict[str, Any]:
         """Ranked decisive-error hypotheses with evidence and a
         ``replay_supported`` flag per edge. NOTE: hypotheses, not verdicts."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
         edges = backend.get_causal_edges(project, trace_id)
         hypotheses = sorted(
             (_builtins(e) for e in edges),
@@ -133,8 +171,8 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         project: str, since: str = "24h", min_confidence: float = 0.3
     ) -> list[dict[str, Any]]:
         """Recent DECISIVE_ERROR edges across the project, ranked by confidence."""
-        authorize_project(control, project)
-        cutoff = datetime.now(timezone.utc) - parse_window(since)
+        authorize_project_permission(control, project, _READ)
+        cutoff = _window_start(since)
         sql = (
             "SELECT trace_id, source_observation_id, target_observation_id, "
             "confidence, method, evidence, replay_supported, computed_at "
@@ -151,7 +189,7 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         project: str, trace_id_a: str, trace_id_b: str
     ) -> dict[str, Any]:
         """Side-by-side comparison of two traces (spans, cost, status, scores)."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
 
         def _summary(tid: str) -> dict[str, Any]:
             obs = backend.get_trace(project, tid)
@@ -180,12 +218,15 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         dataset, invokes the runtime (HTTP if ``runtime_url`` is provided,
         echo runtime otherwise), runs each evaluator, and persists scores
         with the new ``eval_run_id`` so the cockpit Evals tab + MCP queries
-        can aggregate them.
+        can aggregate them. Gated by ``HFAO_MCP_READ_ONLY``; requires
+        ``eval:run``.
         """
-        authorize_project(control, project)
+        if deps.config.mcp_read_only:
+            raise AuthError("server is in read-only mode (HFAO_MCP_READ_ONLY=true)")
+        identity = authorize_project_permission(control, project, Permission.EVAL_RUN)
         from hfao.compute.eval.runner import run_eval as _run_eval
 
-        return _run_eval(
+        run = _run_eval(
             project=project,
             dataset=dataset,
             evaluators=evaluators,
@@ -193,13 +234,23 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
             backend=backend,
             control=control,
         )
+        control.record_audit(
+            workspace_id=identity.workspace_id,
+            actor=identity.key_id,
+            action="run_eval",
+            target=f"{project}/{run['id']}",
+            details=msgspec.json.encode(
+                {"dataset": dataset, "evaluators": evaluators, "runtime_url": runtime_url}
+            ).decode(),
+        )
+        return run
 
     @mcp.tool
     def get_prompt(
         project: str, name: str, label: str = "production"
     ) -> dict[str, Any]:
         """Resolve a prompt by label (default ``production``)."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
         prompt = control.get_prompt(project_id=project, name=name, label=label)
         if prompt is None:
             raise ValueError(f"no prompt {name!r} with label {label!r} in {project}")
@@ -208,7 +259,7 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     @mcp.tool
     def list_prompts(project: str) -> list[dict[str, Any]]:
         """List the latest version of every prompt in a project."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
         return control.list_prompts(project_id=project)
 
     @mcp.tool
@@ -223,7 +274,9 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         """Attach a human/agent annotation score. Gated by HFAO_MCP_READ_ONLY."""
         if deps.config.mcp_read_only:
             raise AuthError("server is in read-only mode (HFAO_MCP_READ_ONLY=true)")
-        identity = authorize_project(control, project)
+        identity = authorize_project_permission(
+            control, project, Permission.SCORE_WRITE
+        )
         score = Score(
             project_id=project,
             trace_id=trace_id,
@@ -251,11 +304,12 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     ) -> list[dict[str, Any]]:
         """Cost rollup grouped by any subset of
         (date, user_id, agent_id, model, prompt_name)."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
+        date_from = _window_start(window)
         now = datetime.now(timezone.utc)
         return backend.cost_rollup(
             project,
-            date_from=now - parse_window(window),
+            date_from=date_from,
             date_to=now,
             group_by=group_by,
         )
@@ -273,8 +327,9 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         cost-by window grammar. ``min_severity`` ∈ ``{info, notice, warning,
         critical}`` and filters by the severity ladder.
         """
-        authorize_project(control, project)
-        since_iso = (datetime.now(timezone.utc) - parse_window(since)).isoformat()
+        authorize_project_permission(control, project, _READ)
+        _check_limit(limit)
+        since_iso = _window_start(since).isoformat()
         return control.list_insights(
             project_id=project,
             since=since_iso,
@@ -285,13 +340,16 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     @mcp.tool
     def get_insight(project: str, insight_id: str) -> dict[str, Any]:
         """Fetch one insight by id."""
-        authorize_project(control, project)
-        return control.get_insight(project_id=project, insight_id=insight_id)
+        authorize_project_permission(control, project, _READ)
+        try:
+            return control.get_insight(project_id=project, insight_id=insight_id)
+        except KeyError as exc:
+            raise ValueError(f"no insight {insight_id!r} in {project}") from exc
 
     @mcp.tool
     def list_subscriptions(project: str) -> list[dict[str, Any]]:
         """List routing subscriptions for ``project`` (§16 Q-19)."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
         return control.list_subscriptions(project_id=project)
 
     @mcp.tool
@@ -307,8 +365,10 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         """Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``."""
         if deps.config.mcp_read_only:
             raise AuthError("server is in read-only mode (HFAO_MCP_READ_ONLY=true)")
-        identity = authorize_project(control, project)
-        return control.upsert_subscription(
+        identity = authorize_project_permission(
+            control, project, Permission.MONITOR_WRITE
+        )
+        sub = control.upsert_subscription(
             project_id=project,
             subscriber_kind=subscriber_kind,
             subscriber_id=subscriber_id,
@@ -318,11 +378,28 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
             match_min_severity=match_min_severity,
             created_by=identity.key_id,
         )
+        control.record_audit(
+            workspace_id=identity.workspace_id,
+            actor=identity.key_id,
+            action="create_subscription",
+            target=f"{project}/{sub['id']}",
+            details=msgspec.json.encode(
+                {
+                    "subscriber_kind": subscriber_kind,
+                    "subscriber_id": subscriber_id,
+                    "channels": channels,
+                    "match_kind": match_kind,
+                    "match_signal_name": match_signal_name,
+                    "match_min_severity": match_min_severity,
+                }
+            ).decode(),
+        )
+        return sub
 
     @mcp.resource("hfao://traces/{project}/{trace_id}")
     def trace_resource(project: str, trace_id: str) -> str:
         """Expose a trace as a readable JSON resource."""
-        authorize_project(control, project)
+        authorize_project_permission(control, project, _READ)
         payload = {
             "observations": [_builtins(o) for o in backend.get_trace(project, trace_id)],
             "scores": [_builtins(s) for s in backend.get_scores(project, trace_id)],

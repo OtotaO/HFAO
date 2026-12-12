@@ -14,23 +14,42 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import msgspec
 
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage import _sql_guard as guard
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "clickhouse.sql"
 
-_ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe")
-_FORBIDDEN_READONLY = re.compile(
-    r"\b(insert|update|delete|drop|create|alter|attach|detach|truncate|optimize|rename)\b",
-    re.IGNORECASE,
+_ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe", "desc")
+_FORBIDDEN_READONLY = frozenset(
+    {
+        "insert", "update", "delete", "drop", "create", "alter", "attach",
+        "detach", "truncate", "optimize", "rename", "system", "kill", "grant",
+        "revoke", "set", "exchange", "use", "settings", "into", "outfile",
+        "backup", "restore", "undrop", "move", "check",
+    }
+)
+
+# Table functions / engines that reach outside the project-scoped tables
+# (other databases, the filesystem, the network, other servers).
+_FORBIDDEN_FUNCTIONS = frozenset(
+    {
+        "file", "url", "urlcluster", "remote", "remotesecure", "s3", "s3cluster",
+        "gcs", "azureblobstorage", "azureblobstoragecluster", "hdfs",
+        "hdfscluster", "mysql", "postgresql", "mongodb", "redis", "sqlite",
+        "jdbc", "odbc", "executable", "input", "cluster", "clusterallreplicas",
+        "merge", "dictionary", "deltalake", "hudi", "iceberg", "numbers",
+        "numbers_mt", "zeros", "zeros_mt", "generaterandom", "view", "loop",
+        "fuzzjson", "format", "values", "null", "filecluster", "mergetreeindex",
+    }
 )
 
 _EVENT_COLUMNS = [
@@ -112,6 +131,11 @@ _EDGE_COLUMNS = [
 ]
 
 _SCOPED_TABLES = ("events", "scores", "causal_edges", "cost_daily_mv")
+# Relations the scoping rewrite defines on top of the scoped tables, so SQL
+# written against the canonical names (§4.2 ``events_current``: latest
+# version per observation) runs on both backends. Never real tables here.
+_VIRTUAL_TABLES = ("events_current",)
+_QUERYABLE = (*_SCOPED_TABLES, *_VIRTUAL_TABLES)
 
 
 class ClickHouseBackend:
@@ -142,7 +166,7 @@ class ClickHouseBackend:
 
     def init_schema(self) -> None:
         with self._lock:
-            self._client.command(f"CREATE DATABASE IF NOT EXISTS {self._database}")
+            self._client.command(f"CREATE DATABASE IF NOT EXISTS `{self._database}`")
             for stmt in _split_ddl(_DDL_PATH.read_text()):
                 self._client.command(stmt)
 
@@ -190,6 +214,14 @@ class ClickHouseBackend:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         _assert_where_fragment(where_sql)
+        # Project filter in a derived table: the fragment can only narrow the
+        # already-scoped rows, never be OR-ed against the scope (§13.5).
+        # The query is sent with no bind parameters, so clickhouse-connect
+        # neither %-formats it client-side (a '%' or '%(p)s' in the fragment
+        # stays literal) nor switches to server-side binding when the
+        # fragment holds a '{name:Type}' literal (§9.3). The project id is an
+        # escaped string literal instead.
+        safe = _ch_str_literal(project_id)
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -200,14 +232,14 @@ class ClickHouseBackend:
                max(status = 'error') AS has_error,
                any(session_id) AS session_id,
                any(user_id) AS user_id
-        FROM events FINAL
-        WHERE project_id = %(p)s AND ({where_sql})
+        FROM (SELECT * FROM events FINAL WHERE project_id = {safe}) AS events
+        WHERE ({where_sql})
         GROUP BY trace_id
         ORDER BY first_start DESC
         LIMIT {int(limit)} OFFSET {int(offset)}
         """
         with self._lock:
-            res = self._client.query(sql, parameters={"p": project_id})
+            res = self._client.query(sql)
         cols = list(res.column_names)
         out: list[dict[str, Any]] = []
         for r in res.result_rows:
@@ -297,24 +329,33 @@ class ClickHouseBackend:
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:
-        """ALTER TABLE DELETE — ClickHouse's lightweight mutation path."""
-        import contextlib
+        """Delete rows older than ``before`` (§6.4) via ``ALTER TABLE ...
+        DELETE`` mutations (asynchronous, not the lightweight ``DELETE FROM``).
 
-        before_iso = before.strftime("%Y-%m-%d %H:%M:%S")
-        for table, column in (
-            ("events", "start_time"),
-            ("scores", "timestamp"),
-            ("causal_edges", "computed_at"),
-        ):
-            with contextlib.suppress(Exception):
-                self._client.command(
-                    f"ALTER TABLE {table} DELETE WHERE project_id = "
-                    f"'{project_id}' AND {column} < toDateTime64('{before_iso}', 3)"
+        Returns per-table counts of rows matched when the mutation was
+        submitted; ClickHouse applies the mutation in the background. Errors
+        propagate so the retention worker records them per project.
+        """
+        if before.tzinfo is not None:
+            before = before.astimezone(timezone.utc)
+        params = {"p": project_id, "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}
+        counts: dict[str, int] = {}
+        with self._lock:
+            for table, column in (
+                ("events", "start_time"),
+                ("scores", "timestamp"),
+                ("causal_edges", "computed_at"),
+            ):
+                where = f"project_id = %(p)s AND {column} < toDateTime64(%(b)s, 3, 'UTC')"
+                pre = self._client.query(
+                    f"SELECT count() FROM {table} WHERE {where}", parameters=params
                 )
-        # ClickHouse mutations are async; the row-count response is not
-        # meaningful synchronously. Return zeros to keep the protocol
-        # contract honest: callers should not rely on the count here.
-        return {"events": 0, "scores": 0, "causal_edges": 0}
+                rows = pre.result_rows
+                counts[table] = int(rows[0][0]) if rows else 0
+                self._client.command(
+                    f"ALTER TABLE {table} DELETE WHERE {where}", parameters=params
+                )
+        return counts
 
     def refresh_cost_rollup(self) -> int:
         """No-op: ``cost_daily_mv`` is a ``SummingMergeTree`` materialized view
@@ -363,12 +404,58 @@ class ClickHouseBackend:
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
 
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
-        _assert_read_only(sql)
-        scoped = _scope_project(sql, project_id)
+        """Run one read-only query scoped to ``project_id`` (§6.2, §13.5).
+
+        The lexical guard restricts table references to the bare scoped
+        names (or the query's own CTEs) before the CTE rewrite; the server
+        additionally runs the statement with ``readonly=1``.
+        """
+        tokens = _assert_read_only(sql)
+        if guard.metadata_statement(tokens, _SCOPED_TABLES):
+            scoped = sql
+        else:
+            self._assert_no_shadowed_relations(tokens)
+            scoped = _scope_project(sql, tokens, project_id)
         with self._lock:
-            res = self._client.query(scoped)
+            res = self._client.query(scoped, settings={"readonly": 1})
         cols = list(res.column_names)
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
+
+    def _assert_no_shadowed_relations(self, tokens: list[guard.Token]) -> None:
+        """Refuse names the guard accepts but ClickHouse may resolve to a real,
+        unscoped relation.
+
+        The guard compares names case-insensitively and accepts a user CTE
+        name everywhere, but ClickHouse identifiers are case-sensitive and a
+        CTE's own body sees the real table of the same name. So no relation
+        in the database may match (ignoring case) a user CTE name, nor a
+        scoped/virtual name other than the physical scoped tables themselves
+        (``WITH other AS (SELECT * FROM other)``, ``... FROM FOO`` beside a
+        CTE ``foo``, a stray ``EVENTS`` table).
+        """
+        names = guard.top_level_cte_names(tokens) | set(_QUERYABLE)
+        clash = sorted(
+            n for n in self._catalog_relation_names()
+            if n.lower() in names and n not in _SCOPED_TABLES
+        )
+        if clash:
+            raise PermissionError(
+                f"CTE or table names may not shadow existing relations: {clash}"
+            )
+
+    def _catalog_relation_names(self) -> list[str]:
+        with self._lock:
+            res = self._client.query(
+                "SELECT name FROM system.tables WHERE database = currentDatabase()"
+            )
+        return [str(r[0]) for r in res.result_rows]
+
+
+# clickhouse-connect speaks HTTP(S) only. A ``clickhouse://`` DSN naming
+# the native-protocol port (the Appendix A example uses :9000) is mapped
+# to the server's matching HTTP port; http(s):// ports are used as given.
+_NATIVE_TO_HTTP_PORT = {9000: 8123, 9440: 8443}
+_DATABASE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def parse_dsn(dsn: str) -> dict[str, Any]:
@@ -378,14 +465,35 @@ def parse_dsn(dsn: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported ClickHouse DSN scheme: {scheme}")
     secure = scheme in {"clickhouses", "https"}
     default_port = 8443 if secure else 8123
+    port = parsed.port or default_port
+    if scheme in {"clickhouse", "clickhouses"}:
+        port = _NATIVE_TO_HTTP_PORT.get(port, port)
+    database = (parsed.path or "/default").lstrip("/") or "default"
+    if not _DATABASE_RE.match(database):
+        raise ValueError(
+            f"Invalid ClickHouse database name in DSN: {database!r} "
+            "(expected a single identifier of letters, digits, '_' or '-')"
+        )
     return {
         "host": parsed.hostname or "localhost",
-        "port": parsed.port or default_port,
-        "username": parsed.username or "default",
-        "password": parsed.password or "",
-        "database": (parsed.path or "/default").lstrip("/") or "default",
+        "port": port,
+        "username": unquote(parsed.username) if parsed.username else "default",
+        "password": unquote(parsed.password) if parsed.password else "",
+        "database": database,
         "secure": secure,
     }
+
+
+def _row_version(ts: datetime) -> int:
+    """Monotonic ReplacingMergeTree version for rows without one (§4.3).
+
+    Scores and causal edges carry no ``event_version`` field (§4.1), so
+    their wall-clock time in microseconds is used: a re-sent or recomputed
+    row with a later timestamp wins by version, not by merge order.
+    """
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return max(int(ts.timestamp() * 1_000_000), 0)
 
 
 def _split_ddl(text: str) -> list[str]:
@@ -394,29 +502,69 @@ def _split_ddl(text: str) -> list[str]:
 
 
 def _assert_where_fragment(where_sql: str) -> None:
-    if ";" in where_sql:
-        raise PermissionError("Semicolons are not allowed in where_sql")
-    if _FORBIDDEN_READONLY.search(where_sql):
-        raise PermissionError("Write/DDL keywords are not allowed in where_sql")
-
-
-def _assert_read_only(sql: str) -> None:
-    stripped = sql.strip().lower()
-    if not any(stripped.startswith(p) for p in _ALLOWED_READONLY_PREFIXES):
-        raise PermissionError("Only SELECT/WITH/SHOW/DESCRIBE queries are allowed")
-    if _FORBIDDEN_READONLY.search(sql):
-        raise PermissionError("Write/DDL statements are not allowed here")
-    if ";" in sql.rstrip(";").rstrip():
-        raise PermissionError("Multiple statements are not allowed")
-
-
-def _scope_project(sql: str, project_id: str) -> str:
-    safe = project_id.replace("'", "''")
-    ctes = ",\n".join(
-        f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = '{safe}')"
-        for t in _SCOPED_TABLES
+    tokens = guard.assert_where_fragment(where_sql, dialect="clickhouse")
+    guard.assert_table_refs(
+        tokens,
+        allowed=set(),
+        forbidden_functions=_FORBIDDEN_FUNCTIONS,
+        clickhouse_in_functions=True,
     )
-    return f"WITH {ctes}\n{sql}"
+
+
+def _assert_read_only(sql: str) -> list[guard.Token]:
+    """Statement checks on the literal/comment-stripped token stream.
+
+    Returns the tokens (without trailing ``;``) for the scoping rewrite.
+    """
+    tokens = guard.assert_single_statement(guard.tokenize(sql, dialect="clickhouse"))
+    if guard.leading_keyword(tokens) not in _ALLOWED_READONLY_PREFIXES:
+        raise PermissionError("Only SELECT/WITH/SHOW/DESCRIBE queries are allowed")
+    guard.assert_no_forbidden_words(tokens, _FORBIDDEN_READONLY)
+    for i, t in enumerate(tokens):
+        # FORMAT <name> changes the output format; format(...) is a function.
+        if t.kind == "word" and t.text == "format":
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+            if nxt is None or nxt.kind != "punct" or nxt.text != "(":
+                raise PermissionError("FORMAT clauses are not allowed")
+    if guard.metadata_statement(tokens, _SCOPED_TABLES):
+        return tokens
+    # Only CTEs of the leading WITH clause are in scope for every reference;
+    # a CTE declared in a sub-query is not visible outside it, where the same
+    # name would resolve to a real (unscoped) table.
+    user_ctes = guard.top_level_cte_names(tokens)
+    if user_ctes & set(_QUERYABLE):
+        raise PermissionError("CTE names may not reuse the scoped table names")
+    guard.assert_table_refs(
+        tokens,
+        allowed=set(_QUERYABLE) | user_ctes,
+        forbidden_functions=_FORBIDDEN_FUNCTIONS,
+        clickhouse_in_functions=True,
+    )
+    return tokens
+
+
+def _ch_str_literal(value: str) -> str:
+    """A ClickHouse single-quoted string literal for ``value``."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _scope_project(sql: str, tokens: list[guard.Token], project_id: str) -> str:
+    safe = _ch_str_literal(project_id)
+    ctes = ",\n".join(
+        [
+            f"{t} AS (SELECT * FROM {t} FINAL WHERE project_id = {safe})"
+            for t in _SCOPED_TABLES
+        ]
+        # Reads the already scoped, FINAL ``events`` CTE above, so it must
+        # come after it.
+        + ["events_current AS (SELECT * FROM events)"]
+    )
+    body = sql[: tokens[-1].end]  # drop any trailing ';'
+    if guard.leading_keyword(tokens) == "with":
+        recursive, offset = guard.with_body_offset(tokens)
+        head = "WITH RECURSIVE" if recursive else "WITH"
+        return f"{head} {ctes},\n{body[offset:]}"
+    return f"WITH {ctes}\n{body}"
 
 
 def _event_row(e: Observation) -> list[Any]:
@@ -484,7 +632,7 @@ def _score_row(s: Score) -> list[Any]:
         s.timestamp,
         s.annotator_id or "",
         s.eval_run_id or "",
-        1,  # event_version
+        _row_version(s.timestamp),  # event_version
     ]
 
 
@@ -501,7 +649,7 @@ def _edge_row(e: CausalEdge) -> list[Any]:
         e.replay_supported,
         e.judge_model or "",
         e.computed_at,
-        1,  # event_version
+        _row_version(e.computed_at),  # event_version
     ]
 
 

@@ -10,11 +10,32 @@ This guide is grounded in what the v1.0.0 ingest plane **actually** accepts toda
 Every claim cites a file. Where a Claude Code attribute does not yet map cleanly, that is
 stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-gaps)).
 
+!!! warning "Checked against the current tree when the docs site was built"
+    This guide predates the docs site and is kept as written. It was **not**
+    executed end to end (no Claude Code session was routed into HFAO for these
+    docs). Checks that were run against the tree bear on these steps:
+
+    - **`docker compose up` does not give a working stack** (not run here):
+      the cockpit reads `/app/hfao.duckdb` in its own container, not the
+      file ingest writes on the volume
+      ([Known limitations](known-limitations.md#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces)).
+      Use the "Without Docker" path; `python -m hfao.ingest.server` serves
+      OTLP on `:4318` as its own process.
+    - **Nothing listens on `:4319`** after `hfao up`, which is also what the
+      `cockpit` container runs. Start the MCP server yourself:
+      [MCP server](mcp.md#starting-it).
+    - **The cockpit's Settings tab cannot create a workspace, project or API
+      key.** It only lists keys. Issue a key from Python, as in
+      [MCP server](mcp.md#starting-it).
+
+    Also: HFAO does not derive cost from spans. Token counts are stored; cost
+    stays zero for OTLP-ingested spans ([Cost](cost.md)).
+
 ---
 
 ## TL;DR
 
-1. `docker compose up` — boots OTLP ingest on `:4318`, MCP on `:4319/mcp`, cockpit on `:7860`
+1. `docker compose up` — intended to boot OTLP ingest on `:4318` and the cockpit on `:7860` (see the warning above; the MCP server on `:4319/mcp` must be started separately)
    (`docker-compose.yml`).
 2. In Claude Code's `settings.json`, set the `env` block below — enable telemetry and point
    the **OTLP traces** exporter at `http://localhost:4318/v1/traces`.
@@ -110,7 +131,8 @@ hot tier, SQLite control plane, in-memory ingest buffer, local body offload:
 docker compose up
 # ingest  → http://localhost:4318/v1/traces   (OTLP/HTTP, §5.1)
 # cockpit → http://localhost:7860             (Gradio UI)
-# mcp     → http://localhost:4319/mcp         (Streamable HTTP, §9.1)
+# mcp     → http://localhost:4319/mcp         (Streamable HTTP, §9.1) — published, but not
+#           started by the cockpit container; see mcp.md "Starting it"
 ```
 
 To land Claude Code traces in a dedicated project, set `HFAO_PROJECT=claude-code` for the
@@ -242,8 +264,9 @@ read tools — the ones relevant here:
 **Auth:** MCP calls require an API key (`Authorization: Bearer hfao_pat_...`) bound to a
 workspace, and every tool enforces workspace→project isolation
 (`packages/hfao/mcp_server/auth.py`, `tools.authorize_project`). There is no CLI command to
-mint a PAT in v1.0.0 — create a workspace/project/key from the cockpit's Settings tab
-(`http://localhost:7860`), then register HFAO as an MCP server in your client. Example for a
+mint a PAT in v1.0.0, and the cockpit's Settings tab only lists keys — issue one from Python
+as in [MCP server](mcp.md#starting-it), start the MCP server the same way, then register
+HFAO as an MCP server in your client. Example for a
 second Claude Code instance acting as the "analyst":
 
 ```jsonc

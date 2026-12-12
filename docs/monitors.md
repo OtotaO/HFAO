@@ -1,0 +1,161 @@
+# Monitors
+
+A monitor is a threshold you configure in advance: one SQL query that returns
+one number, compared against a threshold, with webhooks to call when it is
+breached (SPEC §8.4). For patterns you did *not* configure, see
+[Insights & routing](insights.md).
+
+!!! note "What was run"
+    The example was executed on DuckDB with a capturing function in place of
+    the HTTP webhook, so no network request was made. `LLMSQLGenerator` with a
+    real model and the built-in `http_webhook` sender were not run.
+
+## Anatomy
+
+| Field | Meaning |
+| :-- | :-- |
+| `name` | Display name; also the `signal_name` when the alert is routed. |
+| `nl_description` | What you asked for, in words. Kept for reference. |
+| `sql_query` | Generated once from the description at creation, then **frozen**. |
+| `threshold`, `operator` | `gt`, `lt`, `gte`, `lte` or `eq` against the query's value. |
+| `window` | `<number><unit>` with unit `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h`, `24h`. |
+| `channels` | Webhook URLs. |
+| `enabled` | Disabled monitors are skipped. |
+
+## From description to SQL
+
+`create_monitor` turns the description into SQL with a generator. Without an
+explicit `generator=` it calls `default_sql_generator()`: an
+`LLMSQLGenerator` when a judge is usable (its SDK is installed and its
+credential is set; see [Causal attribution → Judges](causal/index.md#judges)),
+otherwise `KeywordTemplateGenerator`. The keyword generator needs no model: it
+looks for keywords in the description and fills in the window.
+
+| Description contains | Template | Value |
+| :-- | :-- | :-- |
+| "error" and "rate" | `error_rate` | errored observations ÷ all observations |
+| "cost" | `total_cost_usd` | sum of `total_cost_usd` |
+| "latency" and "p95" | `latency_p95_ms` | 95th percentile of `duration_ms` |
+| "token" and "usage" | `total_tokens` | sum of `total_tokens` |
+| none of the above | `default_count` | number of observations |
+
+The first matching row wins, in that order. Numbers in the description ("5%")
+are ignored; the threshold comes from the `threshold` argument. Check the
+generated SQL before relying on a monitor: a description the templates do not
+recognise silently becomes an observation count.
+
+The queries carry no project filter of their own. They run through
+`execute_readonly_sql`, which scopes every table to the monitor's project
+([Storage](storage.md#read-only-sql)). The templates are written in DuckDB's
+dialect and were only run on DuckDB.
+
+`LLMSQLGenerator` is the model-backed generator that SPEC §8.4 describes. It
+sends the description and window to the judge's `complete(system, user)`
+method (the Anthropic, OpenAI and HF judges all have one) and keeps the reply
+only if it is a single `SELECT`. On any failure, or with a judge that has no
+`complete` method, it falls back to the keyword templates and labels the
+result `llm_fallback:keyword_template`. To pin the behaviour, pass
+`generator=KeywordTemplateGenerator()` or your own object with a
+`generate(description=…, window=…)` method. The cockpit's "Preview SQL" button
+always uses the keyword generator.
+
+## Example
+
+This continues the script from the [Cost](cost.md#example) page, which
+created `backend` with ten observations, three of them errors. It was run with
+no judge credentials set, so `create_monitor` used the keyword templates.
+
+```python
+control = ControlPlane("sqlite:///:memory:")
+control.init_schema()
+ws = control.create_workspace(slug="default", name="Default")
+control.create_project_with_id(project_id="demo", workspace_id=ws["id"], slug="demo", name="demo")
+
+print(KeywordTemplateGenerator().generate(description="error rate", window="1h").sql)
+
+monitor = create_monitor(
+    control,
+    project_id="demo",
+    name="error-rate",
+    nl_description="alert when error rate > 5% over 1h",
+    threshold=0.05,
+    operator="gt",
+    window="1h",
+    channels=["https://hooks.example.com/hfao"],
+)
+
+sent: list[tuple[str, dict]] = []
+
+
+def capture(url: str, payload: dict) -> tuple[bool, str | None]:
+    sent.append((url, payload))
+    return True, None
+
+
+evaluation = MonitorEngine(backend, control, webhook=capture).evaluate(monitor)
+print(evaluation.threshold_breached, evaluation.message)
+print(sent[0][0], sent[0][1]["actual_value"])
+print(len(control.list_alerts(project_id="demo")), "alert recorded")
+```
+
+```text
+SELECT (count() FILTER (WHERE status = 'error') * 1.0) / NULLIF(count(), 0) AS value FROM events_current WHERE start_time >= now() - INTERVAL '1 HOUR'
+True error-rate: value=0.3000 gt 0.0500 over 1h
+https://hooks.example.com/hfao 0.3
+1 alert recorded
+```
+
+## What happens on a breach
+
+`MonitorEngine.evaluate(monitor)`:
+
+1. runs the frozen SQL and reads the `value` column of the first row (or the
+   first column if there is no `value` alias). If the query returns no rows,
+   or the value is NULL, non-numeric or non-finite, the result is *no data*:
+   the monitor is marked evaluated, `actual_value` is `None`, and no webhook or
+   alert is sent. No data is never treated as 0;
+2. compares the value with the threshold;
+3. on a breach, POSTs a JSON payload to every channel, then records an alert
+   in the control plane with the channels that accepted it and any delivery
+   errors;
+4. if the engine was built with a `router`, passes the alert to the
+   [subscription router](insights.md#routing) as kind
+   `threshold_breach_implicit`, severity `warning`, signal name = the monitor's
+   name.
+
+The webhook payload has the keys `monitor_id`, `monitor_name`, `project_id`,
+`actual_value`, `threshold`, `operator`, `window`, `message` and
+`nl_description`. The built-in sender `http_webhook` POSTs it with a 5-second
+timeout and treats any status of 400 or above as a failure. A failed delivery
+is recorded on the alert; it is not retried.
+
+Channels are URLs. SPEC §8.4 mentions e-mail as a channel; there is no e-mail
+sender: every entry in `channels` is treated as a URL to POST to.
+
+`evaluate()` itself has no de-duplication: every call that finds a breach
+sends the webhooks and records an alert. The worker limits this by running
+each monitor at most once per its `window` (see [Scheduling](#scheduling)), so
+a monitor that stays breached alerts about once per window.
+
+## Scheduling
+
+`MonitorWorker(engine, project_id=…, interval_s=60)` wakes every `interval_s`
+seconds and calls `MonitorEngine.evaluate_due(project_id=…)`. That evaluates
+only the enabled monitors whose `window` has elapsed since their
+`last_evaluated_at`, plus any never evaluated, so a 24h monitor runs about
+once a day, not every minute. `evaluate_all_enabled(project_id=…)` evaluates
+every enabled monitor at once, ignoring the window.
+
+**No shipped entrypoint starts the worker** — the cockpit does not, and there
+is no `hfao` subcommand for it (SPEC §16 Q-28, pending). Until one exists, run
+the worker in a process of your own, or call `evaluate_due` from a
+scheduler.
+
+## Managing monitors
+
+- **Cockpit** — the Monitors tab lists monitors and their alert history,
+  previews the SQL a description would generate, and creates monitors.
+- **Python** — `create_monitor(...)` as above; `control.list_monitors(...)`,
+  `control.list_alerts(...)`.
+- **MCP** — there are no monitor tools in the
+  [MCP tool list](reference/mcp-tools.md).

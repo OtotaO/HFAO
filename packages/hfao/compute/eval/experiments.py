@@ -28,18 +28,20 @@ one-Verdict-per-evaluator audit shape.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import random
 import statistics
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
-from hfao.compute.eval.engine import EvalContext, resolve
-from hfao.compute.eval.runner import maybe_json
+from hfao.compute.eval.engine import EvalContext, Evaluator, resolve
+from hfao.compute.eval.runner import maybe_json, with_measured_duration
 from hfao.schema.experiments import (
     PairedTest,
     Variant,
@@ -95,9 +97,21 @@ def run_experiment(
     to the variant's output. Tests inject a deterministic stub; production
     wires this to an HTTP runtime or in-process model invocation.
     """
+    if bootstrap_iterations < 1:
+        raise ValueError("bootstrap_iterations must be >= 1")
     experiment = control.get_experiment(
         project_id=project_id, experiment_id=experiment_id
     )
+    if experiment["status"] != "pending":
+        # One Experiment = one run set (ExperimentStatus lifecycle
+        # pending → running → complete | aborted). Re-running would reuse the
+        # deterministic trace ids and duplicate Pairings / Verdicts; create a
+        # new Experiment from the same (immutable) definition instead.
+        raise ValueError(
+            f"experiment {experiment_id} has status {experiment['status']!r}; "
+            "only 'pending' experiments can be run - create a new Experiment "
+            "from the same definition to re-run"
+        )
     definition = control.get_experiment_definition(
         project_id=project_id, def_id=str(experiment["definition_id"])
     )
@@ -130,6 +144,11 @@ def run_experiment(
             f"dataset {definition['dataset_id']!r} has no items; nothing to run"
         )
 
+    # Resolve everything that can fail before flipping status, so a bad
+    # definition leaves the experiment 'pending' rather than stuck 'running'.
+    planned = int(definition["planned_runs_per_variant"])
+    resolved_evaluators = {name: resolve(name) for name in evaluator_ids}
+
     started = datetime.now(timezone.utc)
     control.set_experiment_status(
         project_id=project_id,
@@ -138,9 +157,71 @@ def run_experiment(
         started_at=started.isoformat(),
     )
 
-    planned = int(definition["planned_runs_per_variant"])
-    resolved_evaluators = {name: resolve(name) for name in evaluator_ids}
+    try:
+        run_count, pairing_count, verdicts = _execute_runs(
+            backend=backend,
+            control=control,
+            project_id=project_id,
+            experiment_id=experiment_id,
+            runtime=runtime,
+            variants=variants,
+            evaluator_ids=evaluator_ids,
+            resolved_evaluators=resolved_evaluators,
+            items=items,
+            planned=planned,
+            bootstrap_iterations=bootstrap_iterations,
+            paired_test=paired_test,
+            rng_seed=rng_seed,
+        )
+    except BaseException:
+        # Any failure (evaluator, runtime plumbing, storage, Ctrl-C) ends the
+        # experiment as 'aborted'; never leave it 'running' forever. A failing
+        # control plane must not mask the original error.
+        with contextlib.suppress(Exception):
+            control.set_experiment_status(
+                project_id=project_id,
+                experiment_id=experiment_id,
+                status="aborted",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+            )
+        raise
 
+    finished = datetime.now(timezone.utc)
+    control.set_experiment_status(
+        project_id=project_id,
+        experiment_id=experiment_id,
+        status="complete",
+        finished_at=finished.isoformat(),
+    )
+
+    return ExperimentRunResult(
+        experiment_id=experiment_id,
+        run_count=run_count,
+        pairing_count=pairing_count,
+        verdicts=verdicts,
+    )
+
+
+def _execute_runs(
+    *,
+    backend: StorageBackend,
+    control: ControlPlane,
+    project_id: str,
+    experiment_id: str,
+    runtime: VariantRuntime,
+    variants: list[Variant],
+    evaluator_ids: list[str],
+    resolved_evaluators: dict[str, Evaluator],
+    items: list[dict[str, Any]],
+    planned: int,
+    bootstrap_iterations: int,
+    paired_test: PairedTest,
+    rng_seed: int,
+) -> tuple[int, int, list[Verdict]]:
+    """The run loop + verdicts of :func:`run_experiment`.
+
+    Returns ``(run_count, pairing_count, verdicts)``.
+    """
     # Per-evaluator: {variant_id: [score_value, ...]} aligned across variants
     # by pairing position so paired statistics see matched samples.
     paired_samples: dict[str, dict[str, list[float]]] = {
@@ -159,8 +240,9 @@ def run_experiment(
                 "dataset_item_id": item["id"],
                 "seed": seed,
             }
-            per_variant_scores: dict[str, dict[str, float]] = {}
+            per_variant_scores: dict[str, dict[str, float | None]] = {}
             run_ids_by_variant: dict[str, str] = {}
+            started_at_by_variant: dict[str, str] = {}
 
             for variant in variants:
                 trace_id = (
@@ -172,21 +254,19 @@ def run_experiment(
                     expected_output=ctx_expected,
                     metadata=ctx_metadata | {"variant_id": variant.id, "trace_id": trace_id},
                 )
+                t0 = time.perf_counter()
                 try:
                     output = runtime(variant, run_ctx)
+                    run_metadata = run_ctx.metadata
                 except Exception as exc:  # noqa: BLE001 — capture per-run errors
                     output = None
-                    run_ctx = EvalContext(
-                        input=run_ctx.input,
-                        output=None,
-                        expected_output=run_ctx.expected_output,
-                        metadata={**run_ctx.metadata, "runtime_error": str(exc)},
-                    )
+                    run_metadata = {**run_ctx.metadata, "runtime_error": str(exc)}
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 run_ctx = EvalContext(
                     input=run_ctx.input,
                     output=output,
                     expected_output=run_ctx.expected_output,
-                    metadata=run_ctx.metadata,
+                    metadata=with_measured_duration(run_metadata, elapsed_ms),
                 )
 
                 scores_for_run: list[Score] = []
@@ -210,36 +290,59 @@ def run_experiment(
                     )
                     scores_for_run.append(persisted)
                     per_variant_scores.setdefault(variant.id, {})[name] = (
-                        float(raw.value) if raw.value is not None else 0.0
+                        float(raw.value) if raw.value is not None else None
                     )
                 backend.write_scores(scores_for_run)
 
+                started_at = datetime.now(timezone.utc).isoformat()
                 control.record_experiment_run(
                     project_id=project_id,
                     experiment_id=experiment_id,
                     variant_id=variant.id,
                     trace_id=trace_id,
                     seed=seed,
-                    started_at=datetime.now(timezone.utc).isoformat(),
+                    started_at=started_at,
                 )
                 run_ids_by_variant[variant.id] = trace_id
+                started_at_by_variant[variant.id] = started_at
                 run_count += 1
 
             # Record a Pairing iff every variant produced a run for this seed
             # and item — the schema invariant Q-10a.2 protects against.
             if set(run_ids_by_variant.keys()) == {v.id for v in variants}:
-                control.record_pairing(
+                pairing = control.record_pairing(
                     experiment_id=experiment_id,
                     dataset_item_id=item["id"],
                     seed=seed,
                     run_ids_by_variant=run_ids_by_variant,
                 )
                 pairing_count += 1
+                # Link each ExperimentRun to its Pairing. record_experiment_run
+                # upserts on (project_id, experiment_id, trace_id), so this
+                # updates the row written above rather than adding one.
+                for variant in variants:
+                    control.record_experiment_run(
+                        project_id=project_id,
+                        experiment_id=experiment_id,
+                        variant_id=variant.id,
+                        trace_id=run_ids_by_variant[variant.id],
+                        seed=seed,
+                        started_at=started_at_by_variant[variant.id],
+                        pairing_id=str(pairing["id"]),
+                    )
                 for ev_name in evaluator_ids:
-                    for variant in variants:
-                        paired_samples[ev_name][variant.id].append(
-                            per_variant_scores.get(variant.id, {}).get(ev_name, 0.0)
-                        )
+                    values = [
+                        per_variant_scores.get(variant.id, {}).get(ev_name)
+                        for variant in variants
+                    ]
+                    # A pairing contributes to an evaluator's paired sample
+                    # only when every variant has a value: a missing score
+                    # (value=None, e.g. no data or judge failure) is not a 0.0.
+                    if any(v is None for v in values):
+                        continue
+                    for variant, value in zip(variants, values, strict=True):
+                        assert value is not None
+                        paired_samples[ev_name][variant.id].append(value)
 
     verdicts = compute_verdicts(
         experiment_id=experiment_id,
@@ -262,21 +365,7 @@ def run_experiment(
             paired_test=v.paired_test,
             p_value=v.p_value,
         )
-
-    finished = datetime.now(timezone.utc)
-    control.set_experiment_status(
-        project_id=project_id,
-        experiment_id=experiment_id,
-        status="complete",
-        finished_at=finished.isoformat(),
-    )
-
-    return ExperimentRunResult(
-        experiment_id=experiment_id,
-        run_count=run_count,
-        pairing_count=pairing_count,
-        verdicts=verdicts,
-    )
+    return run_count, pairing_count, verdicts
 
 
 # --------------------------------------------------------------------------- #
@@ -295,6 +384,8 @@ def compute_verdicts(
     rng_seed: int = 0,
 ) -> list[Verdict]:
     """One :class:`Verdict` per evaluator (Q-10a.2 → Option A)."""
+    if bootstrap_iterations < 1:
+        raise ValueError("bootstrap_iterations must be >= 1")
     rng = random.Random(rng_seed)
     out: list[Verdict] = []
     for ev_name in evaluator_ids:
@@ -400,9 +491,37 @@ def _paired_test(a: list[float], b: list[float], test: PairedTest) -> float | No
     return None
 
 
+# Up to this many non-zero differences the exact null distribution is used;
+# beyond it the normal approximation is accurate.
+_WILCOXON_EXACT_MAX_N = 50
+
+
+def _wilcoxon_exact_p(doubled_ranks: list[int], w_plus_doubled: int) -> float:
+    """Exact two-sided p for W+ under H0 (each sign ± with probability 1/2).
+
+    Ranks are passed doubled so tied (average, half-integer) ranks stay
+    integral; with ties this is the exact conditional permutation
+    distribution given the observed ranks.
+    """
+    total = sum(doubled_ranks)
+    counts = [0] * (total + 1)
+    counts[0] = 1
+    for r in doubled_ranks:
+        for s in range(total, r - 1, -1):
+            counts[s] += counts[s - r]
+    n_outcomes = 2 ** len(doubled_ranks)
+    lower = sum(counts[: w_plus_doubled + 1])
+    upper = sum(counts[w_plus_doubled:])
+    return min(1.0, 2 * min(lower, upper) / n_outcomes)
+
+
 def _wilcoxon_signed_rank(a: list[float], b: list[float]) -> float | None:
-    """Two-sided p-value via the normal approximation. Drops zero-difference
-    pairs (the standard Wilcoxon convention)."""
+    """Two-sided Wilcoxon signed-rank p-value. Drops zero-difference pairs
+    (the standard Wilcoxon convention).
+
+    Small samples (≤ 50 non-zero differences, the usual LLM-eval case) use
+    the exact null distribution; larger ones the normal approximation.
+    """
     diffs = [x - y for x, y in zip(a, b, strict=True) if x != y]
     n = len(diffs)
     if n < 2:
@@ -420,6 +539,8 @@ def _wilcoxon_signed_rank(a: list[float], b: list[float]) -> float | None:
             ranks[k] = avg
         i = j + 1
     w_plus = sum(r for r, (_, d) in zip(ranks, abs_diffs, strict=True) if d > 0)
+    if n <= _WILCOXON_EXACT_MAX_N:
+        return _wilcoxon_exact_p([round(2 * r) for r in ranks], round(2 * w_plus))
     mean = n * (n + 1) / 4
     var = n * (n + 1) * (2 * n + 1) / 24
     if var <= 0:
@@ -431,20 +552,84 @@ def _wilcoxon_signed_rank(a: list[float], b: list[float]) -> float | None:
 
 
 def _paired_t(a: list[float], b: list[float]) -> float | None:
+    """Two-sided paired t-test p-value (exact Student-t, df = n - 1).
+
+    Uses the sample standard deviation (n - 1 denominator) and the Student-t
+    tail via the regularized incomplete beta function, stdlib only — small n
+    is the default condition for LLM evals, where a normal approximation is
+    badly anti-conservative.
+    """
     diffs = [x - y for x, y in zip(a, b, strict=True)]
     n = len(diffs)
     if n < 2:
         return None
     mean = statistics.fmean(diffs)
-    sd = statistics.pstdev(diffs)
+    sd = statistics.stdev(diffs)
     if sd == 0:
         return 0.0 if mean != 0 else 1.0
     t = mean / (sd / math.sqrt(n))
-    # Two-sided p via the normal approximation (n is usually small but this
-    # avoids a scipy dependency; users wanting exact t can post-process the
-    # raw samples).
-    p = 2 * (1 - _phi(abs(t)))
+    df = float(n - 1)
+    # Two-sided tail: P(|T| >= |t|) = I_x(df/2, 1/2) with x = df / (df + t^2).
+    p = _betainc(df / 2.0, 0.5, df / (df + t * t))
     return max(0.0, min(1.0, p))
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) for a, b > 0."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln_front = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log1p(-x)
+    )
+    front = math.exp(ln_front)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the incomplete beta (modified Lentz)."""
+    tiny = 1e-300
+    eps = 1e-15
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, 400):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
 
 
 def _sign_test(a: list[float], b: list[float]) -> float | None:
@@ -453,9 +638,11 @@ def _sign_test(a: list[float], b: list[float]) -> float | None:
     if n < 2:
         return None
     positives = sum(1 for d in diffs if d > 0)
-    # Two-sided binomial p.
-    p_one = sum(_binom(n, k) for k in range(positives, n + 1)) / (2**n)
-    return min(1.0, 2 * p_one)
+    # Two-sided exact binomial p at 0.5 — symmetric in a / b, so the result
+    # does not depend on which variant is listed first.
+    k = min(positives, n - positives)
+    p_tail = sum(_binom(n, i) for i in range(0, k + 1)) / (2**n)
+    return min(1.0, 2 * p_tail)
 
 
 def _binom(n: int, k: int) -> int:

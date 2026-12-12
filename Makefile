@@ -3,12 +3,14 @@
 # All real build metadata lives in pyproject.toml + uv.lock. This file only
 # wraps frequent workflows behind short names.
 
-.PHONY: help sync test lint typecheck ac cli-demo cli-screenshot clean
+.PHONY: help sync test perf lint typecheck ac cli-demo cli-screenshot clean
 
 help:
 	@echo "HFAO — convenience targets:"
 	@echo "  make sync           Install/refresh deps via uv"
 	@echo "  make test           Run the full acceptance suite"
+	@echo "  make perf           Run the SPEC §14.3 perf gates (tests/perf); the ingest"
+	@echo "                      load lasts 60s, HFAO_PERF_DURATION_S=10 shortens it"
 	@echo "  make lint           ruff check"
 	@echo "  make typecheck      pyright --strict on packages/hfao"
 	@echo "  make ac             lint + typecheck + test (CI-equivalent)"
@@ -21,6 +23,11 @@ sync:
 
 test:
 	uv run pytest tests/acceptance -v
+
+# SPEC §14.3 performance gates. Not part of `make test` / `make ac`.
+# Knobs and what each gate measures: tests/perf/README.md.
+perf:
+	uv run pytest tests/perf -m perf -v
 
 lint:
 	uv run ruff check .

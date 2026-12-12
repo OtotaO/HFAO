@@ -22,6 +22,7 @@ land alongside their respective engines later this week.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,6 +35,11 @@ from hfao.compute.causal import (
     should_attribute,
     stage1_static,
     stage3_judge,
+)
+from hfao.compute.causal.judge import (
+    TOP_K,
+    JudgeHypothesis,
+    _parse_judge_json,  # pyright: ignore[reportPrivateUsage]
 )
 from hfao.config import HFAOConfig
 from hfao.schema.events import (
@@ -299,6 +305,95 @@ def test_judge_returns_ranked_hypotheses() -> None:
     assert 0.0 <= edge.confidence <= 1.0
 
 
+class _ListJudge:
+    """A judge that returns a fixed, unsorted hypothesis list."""
+
+    model = "stub-judge"
+
+    def __init__(self, hyps: list[JudgeHypothesis]) -> None:
+        self.hyps = hyps
+        self.seen_candidates: list[str] = []
+
+    def attribute(
+        self,
+        observations: Sequence[Observation],
+        candidates: Sequence[Observation],
+    ) -> list[JudgeHypothesis]:
+        del observations
+        self.seen_candidates = [c.observation_id for c in candidates]
+        return self.hyps
+
+
+def test_judge_ranks_caps_and_drops_hallucinated_ids() -> None:
+    """§8.1 Stage 3: edges are ranked by confidence (desc), capped at k,
+    hallucinated observation ids never become edges, and confidences are
+    clamped to [0, 1] — with a real multi-hypothesis judge reply."""
+    obs = [
+        _obs(obs_id=f"o{i}", name=f"step{i}", status="error", start_offset_ms=i * 10)
+        for i in range(8)
+    ]
+    judge = _ListJudge(
+        [
+            JudgeHypothesis("o1", 0.2, "weak"),
+            JudgeHypothesis("o5", 1.7, "overconfident"),
+            JudgeHypothesis("ghost", 0.95, "hallucinated id"),
+            JudgeHypothesis("o3", 0.6, "mid"),
+            JudgeHypothesis("o2", 0.9, "strong"),
+            JudgeHypothesis("o4", -0.3, "negative"),
+            JudgeHypothesis("o6", 0.4, "low"),
+        ]
+    )
+    edges = stage3_judge(obs, [], judge=judge)
+    assert judge.seen_candidates, "judge must be given candidates"
+    assert 1 <= len(edges) <= TOP_K
+    ids = [e.target_observation_id for e in edges]
+    assert "ghost" not in ids
+    confs = [e.confidence for e in edges]
+    assert confs == sorted(confs, reverse=True)
+    assert all(0.0 <= c <= 1.0 for c in confs)
+    # o5 (1.7 clamped to 1.0) ranks first; the top-k window is
+    # [o5, ghost, o2, o3, o6] so ghost is dropped and o1/o4 fall outside.
+    assert ids == ["o5", "o2", "o3", "o6"]
+    assert edges[0].confidence == 1.0
+    assert all(e.method == "LLM_JUDGE" and e.judge_model == "stub-judge" for e in edges)
+    assert {e.evidence for e in edges} == {"overconfident", "strong", "mid", "low"}
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ('{"hypotheses": []}', []),
+        ('{"hypotheses": {"a": 1}}', []),
+        (
+            'Here you go:\n```json\n{"hypotheses": [{"observation_id": "o1", '
+            '"confidence": 0.5, "reason": "r"}]}\n```',
+            [JudgeHypothesis("o1", 0.5, "r")],
+        ),
+        (
+            '{"hypotheses": [{"observation_id": "o1", "confidence": NaN, '
+            '"reason": "nan"}]}',
+            [],
+        ),
+    ],
+)
+def test_judge_reply_parsing(reply: str, expected: list[JudgeHypothesis]) -> None:
+    assert _parse_judge_json(reply) == expected
+
+
+@pytest.mark.parametrize("reply", ['"x"', "null", "[1, 2]"])
+def test_judge_reply_without_object_is_a_clean_error(reply: str) -> None:
+    """A non-object reply is a ValueError (the pipeline then marks the judge
+    as skipped), never an AttributeError crash."""
+    with pytest.raises(ValueError):
+        _parse_judge_json(reply)
+
+
+def test_judge_reply_bare_list_yields_no_hypotheses() -> None:
+    """A top-level list is not the {"hypotheses": [...]} envelope: no edge
+    is invented from it, and parsing does not crash."""
+    assert _parse_judge_json('[{"observation_id": "o1", "confidence": 0.5}]') == []
+
+
 def test_judge_replay_supported_correct_per_framework() -> None:
     """Edge.replay_supported reflects the candidate's framework, not the trace."""
     crew = _obs(obs_id="c1", name="step", status="error",
@@ -313,7 +408,8 @@ def test_judge_replay_supported_correct_per_framework() -> None:
 
 
 def test_judge_handles_no_candidates() -> None:
-    """All-ok trace + no hints → judge returns []."""
+    """All-ok trace + no hints: the deterministic judge still emits one
+    low-confidence edge for the latest observation."""
     o1 = _obs(obs_id="o1", name="ok-only")
     # Synthetic hint pointing to a non-existent observation should not crash.
     edges = stage3_judge([o1], [], judge=DeterministicJudge())

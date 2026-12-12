@@ -3,11 +3,13 @@
 SPEC §7.1–§7.3. The ingest path decouples the HTTP handlers (writers) from
 the storage flush loop (readers) with a bounded buffer:
 
-- ``MemoryBuffer`` — a ``queue.Queue`` of serialized batches, used by the
-  single-binary shape. Bounded size; ``near_full()`` drives the HTTP 429.
+- ``MemoryBuffer`` — a deque of serialized batches, used by the
+  single-binary shape. Bounded by queued items (observations + scores);
+  ``near_full()`` drives the HTTP 429.
 - ``RedisBuffer`` — a Redis Streams backed buffer for the Docker/K8s shape,
   enabling horizontal scaling of ingest workers. Reads use a consumer
-  group so multiple writers can drain the same stream without duplication.
+  group, with a unique consumer name per process, so multiple writers can
+  drain the same stream without duplication.
 
 Both buffers round-trip through msgspec msgpack for compactness. The DLQ
 is part of the buffer so a failing writer can persist its batch without
@@ -16,9 +18,15 @@ waking a separate service.
 
 from __future__ import annotations
 
-import queue
+import logging
+import os
+import socket
 import threading
+import time
+import uuid
+from collections import deque
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import msgspec
@@ -26,8 +34,20 @@ import msgspec
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
+log = logging.getLogger(__name__)
+
+# §7.2: a drained batch holds at most 10,000 observations or 32 MiB
+# serialized, whichever comes first.
 _BATCH_MAX_SIZE = 10_000
+_BATCH_MAX_BYTES = 32 * 1024 * 1024
 _BACKPRESSURE_PCT = 0.8
+
+# Redis: a pending entry owned by another consumer is reclaimed only after it
+# has sat unread this long. Live consumers re-read their own pending entries
+# on every drain (resetting the idle time), so only a dead process's entries
+# ever get this old.
+_CLAIM_MIN_IDLE_MS = 5 * 60 * 1000
+_CLAIM_INTERVAL_S = 30.0
 
 
 class _Batch(msgspec.Struct, frozen=True, kw_only=True):
@@ -39,6 +59,36 @@ _ENCODER = msgspec.msgpack.Encoder()
 _DECODER = msgspec.msgpack.Decoder(_Batch)
 
 
+def _encode_chunks(
+    observations: list[Observation], scores: list[Score]
+) -> list[tuple[bytes, int]]:
+    """Encode a put() into payloads that each fit one §7.2 batch.
+
+    Returns ``(payload, item_count)`` pairs. Each payload holds at most
+    ``_BATCH_MAX_SIZE`` items (observations + scores) and, unless it is a
+    single item, at most ``_BATCH_MAX_BYTES`` serialized, so no queued
+    payload can exceed a drained batch's caps on its own. Order is kept.
+    """
+    out: list[tuple[bytes, int]] = []
+
+    def emit(obs: list[Observation], scs: list[Score]) -> None:
+        # Called with observations only or scores only.
+        payload = _ENCODER.encode(_Batch(observations=obs, scores=scs))
+        n = len(obs) + len(scs)
+        if len(payload) > _BATCH_MAX_BYTES and n > 1:
+            mo, ms = len(obs) // 2, len(scs) // 2
+            emit(obs[:mo], scs[:ms])
+            emit(obs[mo:], scs[ms:])
+            return
+        out.append((payload, n))
+
+    for i in range(0, len(observations), _BATCH_MAX_SIZE):
+        emit(observations[i : i + _BATCH_MAX_SIZE], [])
+    for i in range(0, len(scores), _BATCH_MAX_SIZE):
+        emit([], scores[i : i + _BATCH_MAX_SIZE])
+    return out
+
+
 @runtime_checkable
 class IngestBuffer(Protocol):
     def near_full(self) -> bool: ...
@@ -46,6 +96,11 @@ class IngestBuffer(Protocol):
     def put(self, observations: list[Observation], scores: list[Score]) -> None: ...
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]: ...
+
+    def commit(self) -> None:
+        """Acknowledge the last drained batch once it is persisted or
+        dead-lettered. Until then a durable buffer keeps it recoverable."""
+        ...
 
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
@@ -56,64 +111,130 @@ class IngestBuffer(Protocol):
 
 
 class MemoryBuffer:
-    """In-process FIFO buffer backed by ``queue.Queue``."""
+    """In-process FIFO buffer backed by ``queue.Queue``.
 
-    def __init__(self, capacity: int = 100_000) -> None:
+    With ``dlq_dir`` set, dead-lettered batches are written as msgpack files
+    under that directory (§7.2 ``dead-letter/``) so they survive a restart;
+    without it they are kept in memory (used by tests).
+    """
+
+    def __init__(self, capacity: int = 100_000, *, dlq_dir: Path | None = None) -> None:
+        # ``capacity`` counts queued items (observations + scores); the
+        # 429 gate in ``near_full`` is what bounds memory (§7.3).
         self._capacity = capacity
-        self._queue: queue.Queue[bytes] = queue.Queue(maxsize=max(capacity // 128, 8))
+        self._queue: deque[tuple[bytes, int]] = deque()
+        self._queued_items = 0
+        self._cond = threading.Condition()
         self._dlq_lock = threading.Lock()
+        self._dlq_dir = dlq_dir
         self._dlq_obs: list[Observation] = []
         self._dlq_scores: list[Score] = []
+        self._dlq_file_rows = 0
 
     def near_full(self) -> bool:
-        qsize = self._queue.qsize()
-        maxsize = self._queue.maxsize or self._capacity
-        return qsize / max(maxsize, 1) >= _BACKPRESSURE_PCT
+        with self._cond:
+            queued = self._queued_items
+        return queued / max(self._capacity, 1) >= _BACKPRESSURE_PCT
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
             return
-        payload = _ENCODER.encode(_Batch(observations=observations, scores=scores))
-        self._queue.put(payload, block=True)
+        chunks = _encode_chunks(observations, scores)
+        with self._cond:
+            for payload, n in chunks:
+                self._queue.append((payload, n))
+                self._queued_items += n
+            self._cond.notify_all()
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
-        try:
-            first = self._queue.get(timeout=timeout)
-        except queue.Empty:
-            return [], []
-        batch = _DECODER.decode(first)
-        obs, scs = list(batch.observations), list(batch.scores)
-        while True:
-            try:
-                nxt = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            b = _DECODER.decode(nxt)
+        """Return the next batch: ≤10,000 items and ≤32 MiB serialized (§7.2).
+
+        The caps are checked before a payload is taken, so a payload that
+        would overflow the batch stays queued for the next drain. The first
+        payload is always taken so drain makes progress.
+        """
+        taken: list[bytes] = []
+        with self._cond:
+            if not self._queue and not self._cond.wait_for(
+                lambda: bool(self._queue), timeout=timeout
+            ):
+                return [], []
+            count = 0
+            size = 0
+            while self._queue:
+                payload, n = self._queue[0]
+                if taken and (
+                    count + n > _BATCH_MAX_SIZE or size + len(payload) > _BATCH_MAX_BYTES
+                ):
+                    break
+                self._queue.popleft()
+                self._queued_items -= n
+                taken.append(payload)
+                count += n
+                size += len(payload)
+        obs: list[Observation] = []
+        scs: list[Score] = []
+        for payload in taken:
+            b = _DECODER.decode(payload)
             obs.extend(b.observations)
             scs.extend(b.scores)
-            if len(obs) >= _BATCH_MAX_SIZE:
-                break
         return obs, scs
+
+    def commit(self) -> None:
+        """No-op: an in-process batch is lost with the process either way."""
 
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
     ) -> None:
+        obs_list = list(observations)
+        scs_list = list(scores)
+        if not obs_list and not scs_list:
+            return
         with self._dlq_lock:
-            self._dlq_obs.extend(observations)
-            self._dlq_scores.extend(scores)
+            if self._dlq_dir is not None:
+                try:
+                    _write_dlq_file(self._dlq_dir, obs_list, scs_list)
+                    self._dlq_file_rows += len(obs_list) + len(scs_list)
+                    return
+                except OSError:
+                    log.exception(
+                        "failed to write dead-letter file under %s; keeping in memory",
+                        self._dlq_dir,
+                    )
+            self._dlq_obs.extend(obs_list)
+            self._dlq_scores.extend(scs_list)
 
     @property
     def dlq_size(self) -> int:
         with self._dlq_lock:
-            return len(self._dlq_obs) + len(self._dlq_scores)
+            return len(self._dlq_obs) + len(self._dlq_scores) + self._dlq_file_rows
+
+
+def _write_dlq_file(dlq_dir: Path, obs: list[Observation], scs: list[Score]) -> None:
+    """Atomically write one dead-letter batch (same msgpack payload as Redis)."""
+    dlq_dir.mkdir(parents=True, exist_ok=True)
+    payload = _ENCODER.encode(_Batch(observations=obs, scores=scs))
+    name = f"{time.time_ns()}-{uuid.uuid4().hex}.msgpack"
+    tmp = dlq_dir / f".{name}.tmp"
+    tmp.write_bytes(payload)
+    os.replace(tmp, dlq_dir / name)
 
 
 class RedisBuffer:
     """Redis Streams backed buffer for the Docker/K8s shape.
 
     Uses ``XADD`` to enqueue msgpack-encoded batches and ``XREADGROUP`` to
-    drain them with acknowledgement. The DLQ is a second Redis stream
-    (``hfao:dlq``) so a crashed writer's pending ack doesn't lose the batch.
+    drain them with acknowledgement. A drained batch stays in this
+    consumer's pending-entries list until :meth:`commit` (called by the
+    writer after the batch is persisted or dead-lettered), so a writer that
+    dies mid-flush does not lose it. The DLQ is a second Redis stream
+    (``hfao:dlq``).
+
+    Every instance gets a unique consumer name by default, so Granian
+    workers and ingest replicas never share a pending-entries list: each
+    entry is delivered to one consumer. Entries left pending by a consumer
+    that died (including an uncommitted in-flight batch) are reclaimed with
+    ``XAUTOCLAIM`` once idle for ``_CLAIM_MIN_IDLE_MS``.
     """
 
     def __init__(
@@ -123,7 +244,7 @@ class RedisBuffer:
         stream: str = "hfao:ingest",
         dlq_stream: str = "hfao:dlq",
         group: str = "hfao-writers",
-        consumer: str = "writer-0",
+        consumer: str | None = None,
         max_len: int = 1_000_000,
     ) -> None:
         import redis  # noqa: PLC0415
@@ -133,8 +254,10 @@ class RedisBuffer:
         self._stream = stream
         self._dlq_stream = dlq_stream
         self._group = group
-        self._consumer = consumer
+        self._consumer = consumer or _unique_consumer_name()
         self._max_len = max_len
+        self._next_claim = 0.0
+        self._inflight: list[bytes] = []
         self._ensure_group()
 
     def _ensure_group(self) -> None:
@@ -157,40 +280,142 @@ class RedisBuffer:
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
             return
-        payload = _ENCODER.encode(_Batch(observations=observations, scores=scores))
-        self._client.xadd(
-            self._stream,
-            {"payload": payload},
-            maxlen=self._max_len,
-            approximate=True,
-        )
+        # No MAXLEN trim: trimming would silently evict unconsumed batches.
+        # ``max_len`` bounds the stream through the 429 gate in near_full().
+        for payload, _n in _encode_chunks(observations, scores):
+            self._client.xadd(self._stream, {"payload": payload})
 
-    def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
-        block_ms = max(int(timeout * 1000), 1)
+    def _read_one(
+        self, start_id: bytes | str, block_ms: int | None
+    ) -> tuple[bytes, Any] | None:
         resp: Any = self._client.xreadgroup(
             self._group,
             self._consumer,
-            {self._stream: ">"},
-            count=_BATCH_MAX_SIZE,
+            {self._stream: start_id},
+            count=1,
             block=block_ms,
         )
-        if not resp:
-            return [], []
+        streams: list[Any] = list(resp or [])
+        for stream_entry in streams:
+            entries: list[Any] = list(stream_entry[1])
+            for entry in entries:
+                entry_id: bytes = entry[0]
+                fields: Any = entry[1]
+                return entry_id, fields
+        return None
+
+    def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
+        """Read one §7.2 batch (≤10,000 items, ≤32 MiB); :meth:`commit` acks it.
+
+        Entries are read one at a time. An entry that would overflow the
+        batch is left un-acked in this consumer's own pending list (the
+        consumer name is unique per instance); every drain
+        re-reads its own pending entries (id ``0``) before new ones (id
+        ``>``), so nothing is skipped; a batch drained but never committed
+        is therefore delivered again (at-least-once; re-writes are
+        idempotent by ``event_version``, §7.4). Committed entries are
+        XDEL'd so ``XLEN`` (and thus ``near_full``) reflects the backlog.
+        An entry that fails to decode is moved to the DLQ stream and acked.
+        """
+        self._maybe_reclaim()
         obs: list[Observation] = []
         scs: list[Score] = []
         ack_ids: list[bytes] = []
-        for _stream_name, entries in resp:
-            for entry_id, fields in entries:
-                ack_ids.append(entry_id)
-                raw = fields.get(b"payload") or fields.get("payload")
-                if not raw:
+        count = 0
+        size = 0
+        pending_cursor: bytes | str | None = "0"
+        while True:
+            got: tuple[bytes, Any] | None
+            if pending_cursor is not None:
+                got = self._read_one(pending_cursor, None)
+                if got is None:
+                    pending_cursor = None
                     continue
+                pending_cursor = got[0]
+            else:
+                block_ms = None if ack_ids else max(int(timeout * 1000), 1)
+                got = self._read_one(">", block_ms)
+                if got is None:
+                    break
+            entry_id, fields = got
+            field_map: Any = fields or {}
+            raw: Any = field_map.get(b"payload") or field_map.get("payload")
+            if not raw:
+                ack_ids.append(entry_id)
+                continue
+            try:
                 b = _DECODER.decode(raw)
-                obs.extend(b.observations)
-                scs.extend(b.scores)
-        if ack_ids:
-            self._client.xack(self._stream, self._group, *ack_ids)
+            except (msgspec.DecodeError, msgspec.ValidationError) as e:
+                # Undecodable (corrupt, or schema drift across a rolling
+                # upgrade): park the raw payload in the DLQ and ack it so it
+                # cannot block every later drain (§7.2).
+                self._dead_letter_raw(entry_id, raw, e)
+                continue
+            n = len(b.observations) + len(b.scores)
+            if count and (
+                count + n > _BATCH_MAX_SIZE or size + len(raw) > _BATCH_MAX_BYTES
+            ):
+                break  # stays pending for the next drain
+            ack_ids.append(entry_id)
+            obs.extend(b.observations)
+            scs.extend(b.scores)
+            count += n
+            size += len(raw)
+        self._inflight = ack_ids
         return obs, scs
+
+    def commit(self) -> None:
+        """Ack and delete the entries of the last drained batch."""
+        ids, self._inflight = self._inflight, []
+        if ids:
+            self._client.xack(self._stream, self._group, *ids)
+            self._client.xdel(self._stream, *ids)
+
+    def _dead_letter_raw(self, entry_id: bytes, raw: Any, err: Exception) -> None:
+        log.error(
+            "undecodable ingest entry %r moved to %s: %s",
+            entry_id,
+            self._dlq_stream,
+            err,
+        )
+        self._client.xadd(
+            self._dlq_stream,
+            {"payload": raw, "error": str(err)[:1024], "source_id": entry_id},
+        )
+        self._client.xack(self._stream, self._group, entry_id)
+        self._client.xdel(self._stream, entry_id)
+
+    def _maybe_reclaim(self) -> None:
+        """Claim entries a dead consumer left pending.
+
+        Runs at most every ``_CLAIM_INTERVAL_S``. Claimed entries join this
+        consumer's pending list, which drain() reads first. Dead consumer
+        names are left in the group: deleting one could race a live
+        consumer's read and drop its pending entries.
+        """
+        now = time.monotonic()
+        if now < self._next_claim:
+            return
+        self._next_claim = now + _CLAIM_INTERVAL_S
+        start_cursor: Any = "0-0"
+        cursor: Any = start_cursor
+        while True:
+            resp: Any = self._client.xautoclaim(
+                self._stream,
+                self._group,
+                self._consumer,
+                _CLAIM_MIN_IDLE_MS,
+                start_id=cursor,
+                count=100,
+                justid=False,
+            )
+            # [next_cursor, claimed_entries, deleted_ids]
+            parts: list[Any] = list(resp or [])
+            if not parts:
+                break
+            cursor = parts[0]
+            if cursor in (b"0-0", "0-0") or cursor == start_cursor:
+                break
 
     def put_dlq(
         self, observations: Iterable[Observation], scores: Iterable[Score]
@@ -213,11 +438,25 @@ class RedisBuffer:
             return 0
 
 
-def make_buffer(redis_url: str | None, *, capacity: int = 100_000) -> IngestBuffer:
-    """Factory: prefer Redis when a URL is configured, else in-process memory."""
+def _unique_consumer_name() -> str:
+    """Per-process consumer name: no two workers/replicas share a PEL."""
+    return f"writer-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def make_buffer(
+    redis_url: str | None,
+    *,
+    capacity: int = 100_000,
+    dlq_dir: Path | None = None,
+) -> IngestBuffer:
+    """Factory: prefer Redis when a URL is configured, else in-process memory.
+
+    ``dlq_dir`` is the single-binary ``dead-letter/`` directory (§7.2); the
+    Redis buffer dead-letters to the ``hfao:dlq`` stream instead.
+    """
     if redis_url:
         return RedisBuffer(redis_url)
-    return MemoryBuffer(capacity=capacity)
+    return MemoryBuffer(capacity=capacity, dlq_dir=dlq_dir)
 
 
 __all__ = [

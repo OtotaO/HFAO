@@ -6,12 +6,11 @@ SPEC §4.2 (DDL), §6.1 (storage matrix), §6.2 (protocol), §6.7 (AC).
 from __future__ import annotations
 
 import json
-import re
 import threading
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import duckdb
 import msgspec
@@ -19,22 +18,64 @@ import msgspec
 from hfao.schema.causal import CausalEdge
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage import _sql_guard as guard
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
-_ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe", "pragma")
-_FORBIDDEN_READONLY = re.compile(
-    r"\b(insert|update|delete|drop|create|alter|attach|detach|copy|truncate|"
-    r"pragma\s+(?!table_info|database_list|show_tables))\b",
-    re.IGNORECASE,
+# Rows per column-wise bulk INSERT statement.
+_BULK_CHUNK_ROWS = 10_000
+
+# §6.2 read-only surface. PRAGMA is not offered: it cannot be scoped by the
+# CTE rewrite (and never executed successfully behind it).
+_ALLOWED_READONLY_PREFIXES = ("select", "with", "show", "describe", "desc")
+_FORBIDDEN_READONLY = frozenset(
+    {
+        "insert", "update", "delete", "drop", "create", "alter", "attach",
+        "detach", "copy", "truncate", "pragma", "install", "load", "set",
+        "reset", "export", "import", "call", "checkpoint", "vacuum", "use",
+    }
 )
+
+# Instance hardening (§13.5): user SQL reaches this connection through
+# execute_readonly_sql and the list_traces where_sql fragment, so the engine
+# must not be able to touch the filesystem or the network, nor fetch
+# extensions. TimeZone is pinned so aware datetimes are stored as UTC
+# wall-clock in the TIMESTAMP columns regardless of the host zone (§4.2).
+_CONNECTION_SETUP = (
+    "SET TimeZone='UTC'",
+    "SET autoinstall_known_extensions=false",
+    "SET autoload_known_extensions=false",
+    "SET enable_external_access=false",
+)
+
+
+class DuckDBFileLockedError(duckdb.IOException):
+    """Another process holds the DuckDB file's write lock (§6.1).
+
+    Embedded DuckDB admits one read-write process per file. Subclasses
+    ``duckdb.IOException`` so existing handlers keep working.
+    """
 
 
 class DuckDBBackend:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.RLock()
-        self._con = duckdb.connect(self._path)
+        self._pk_cache: dict[str, list[int]] = {}
+        self._type_cache: dict[str, list[str]] = {}
+        try:
+            self._con = duckdb.connect(self._path)
+        except duckdb.IOException as e:
+            if "lock" not in str(e).lower():
+                raise
+            raise DuckDBFileLockedError(
+                f"DuckDB file {self._path!r} is locked by another process. "
+                "In the single-binary shape only one HFAO process may open "
+                "it (e.g. stop `hfao up` / the ingest server before running "
+                f"this command). DuckDB said: {e}"
+            ) from e
+        for stmt in _CONNECTION_SETUP:
+            self._con.execute(stmt)
 
     def close(self) -> None:
         with self._lock:
@@ -45,31 +86,100 @@ class DuckDBBackend:
             self._con.execute(_DDL_PATH.read_text())
 
     def write_events(self, events: Iterable[Observation]) -> int:
-        rows = [_event_row(e) for e in events]
-        if not rows:
-            return 0
-        sql = f"INSERT OR REPLACE INTO events VALUES ({', '.join(['?'] * len(rows[0]))})"
-        with self._lock:
-            self._con.executemany(sql, rows)
-        return len(rows)
+        return self._upsert("events", [_event_row(e) for e in events])
 
     def write_scores(self, scores: Iterable[Score]) -> int:
-        rows = [_score_row(s) for s in scores]
-        if not rows:
-            return 0
-        sql = f"INSERT OR REPLACE INTO scores VALUES ({', '.join(['?'] * len(rows[0]))})"
-        with self._lock:
-            self._con.executemany(sql, rows)
-        return len(rows)
+        return self._upsert("scores", [_score_row(s) for s in scores])
 
     def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int:
-        rows = [_edge_row(e) for e in edges]
+        return self._upsert("causal_edges", [_edge_row(e) for e in edges])
+
+    def _upsert(self, table: str, rows: list[tuple[Any, ...]]) -> int:
+        """Bulk ``INSERT OR REPLACE`` (last row per primary key wins).
+
+        ``executemany`` issues one statement per row (~100 rows/s), far below
+        the §14.3 ingest budget. Rows are de-duplicated on the table's
+        primary key first (DuckDB refuses to touch one key twice in a single
+        statement), then written as multi-row VALUES chunks in one
+        transaction.
+        """
         if not rows:
             return 0
-        sql = f"INSERT OR REPLACE INTO causal_edges VALUES ({', '.join(['?'] * len(rows[0]))})"
         with self._lock:
-            self._con.executemany(sql, rows)
+            key_idx = self._pk_indices(table)
+            latest: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+            for r in rows:
+                latest[tuple(r[i] for i in key_idx)] = r
+            unique = list(latest.values())
+            per_chunk = _BULK_CHUNK_ROWS
+            stage = f"_hfao_stage_{table}"
+            self._con.execute("BEGIN TRANSACTION")
+            try:
+                # Stage into a constraint-free temp table, then upsert once:
+                # per-statement primary-key maintenance dominates otherwise.
+                self._con.execute(
+                    f"CREATE OR REPLACE TEMP TABLE {stage} AS "
+                    f"SELECT * FROM {table} LIMIT 0"
+                )
+                # Column-wise binding: one LIST parameter per column, expanded
+                # with unnest, then cast to the staged column types.
+                types = self._column_types(table)
+                cols_sql = ", ".join(f"unnest(CAST(? AS {t}[]))" for t in types)
+                for start in range(0, len(unique), per_chunk):
+                    chunk = unique[start : start + per_chunk]
+                    params: list[list[Any]] = []
+                    for i, t in enumerate(types):
+                        col = [r[i] for r in chunk]
+                        if t.startswith("MAP("):
+                            # Explicit key/value form: DuckDB mis-infers a
+                            # list mixing empty and non-empty dicts.
+                            col = [_as_duck_map(v) for v in col]
+                        params.append(col)
+                    self._con.execute(f"INSERT INTO {stage} SELECT {cols_sql}", params)
+                self._con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM {stage}")
+                self._con.execute(f"DROP TABLE {stage}")
+                self._con.execute("COMMIT")
+            except BaseException:
+                self._con.execute("ROLLBACK")
+                raise
         return len(rows)
+
+    def _column_types(self, table: str) -> list[str]:
+        cached = self._type_cache.get(table)
+        if cached is None:
+            cached = [
+                str(r[0])
+                for r in self._con.execute(
+                    "SELECT data_type FROM duckdb_columns() "
+                    "WHERE table_name = ? AND schema_name = 'main' ORDER BY column_index",
+                    [table],
+                ).fetchall()
+            ]
+            self._type_cache[table] = cached
+        return cached
+
+    def _pk_indices(self, table: str) -> list[int]:
+        cached = self._pk_cache.get(table)
+        if cached is not None:
+            return cached
+        cols = [
+            str(r[0])
+            for r in self._con.execute(
+                "SELECT column_name FROM duckdb_columns() "
+                "WHERE table_name = ? AND schema_name = 'main' ORDER BY column_index",
+                [table],
+            ).fetchall()
+        ]
+        pk_row = self._con.execute(
+            "SELECT constraint_column_names FROM duckdb_constraints() "
+            "WHERE table_name = ? AND schema_name = 'main' "
+            "AND constraint_type = 'PRIMARY KEY'",
+            [table],
+        ).fetchone()
+        pk = [str(c) for c in pk_row[0]] if pk_row is not None else cols
+        idx = [cols.index(c) for c in pk]
+        self._pk_cache[table] = idx
+        return idx
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         with self._lock:
@@ -91,7 +201,9 @@ class DuckDBBackend:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        _assert_where_fragment(where_sql)
+        self._assert_where_fragment(where_sql)
+        # The project filter lives in a derived table so the fragment can only
+        # narrow the already-scoped rows, never be OR-ed against the scope.
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -102,8 +214,8 @@ class DuckDBBackend:
                bool_or(status = 'error') AS has_error,
                any_value(session_id) AS session_id,
                any_value(user_id) AS user_id
-        FROM events_current
-        WHERE project_id = ? AND ({where_sql})
+        FROM (SELECT * FROM events_current WHERE project_id = ?) AS events_current
+        WHERE ({where_sql})
         GROUP BY trace_id
         ORDER BY first_start DESC
         LIMIT ? OFFSET ?
@@ -116,12 +228,16 @@ class DuckDBBackend:
     def search_traces_text(
         self, project_id: str, query: str, limit: int = 50
     ) -> list[dict[str, Any]]:
-        like = f"%{query}%"
+        # Keyword match on the literal query: escape the escape char first,
+        # then LIKE wildcards, so '%' / '_' match themselves (§9.2).
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         sql = """
         SELECT DISTINCT trace_id, name, start_time
         FROM events_current
         WHERE project_id = ?
-          AND (input ILIKE ? OR output ILIKE ? OR name ILIKE ?)
+          AND (input ILIKE ? ESCAPE '\\' OR output ILIKE ? ESCAPE '\\'
+               OR name ILIKE ? ESCAPE '\\')
         ORDER BY start_time DESC
         LIMIT ?
         """
@@ -198,24 +314,50 @@ class DuckDBBackend:
         Returns the row count written. Used by ``hfao parquet export`` per
         §16 Q-13. Keeps the COPY ... TO 'foo.parquet' inside the storage
         boundary (Appendix C rule 4).
+
+        The shard carries exactly the §4.2 ``events`` columns (the view's
+        ``rn`` helper is excluded). The main connection has external access
+        disabled, so rows are read there and written to Parquet from a
+        short-lived private in-memory connection built from the same DDL.
+        Rows cross between the two connections as an Arrow C stream (the
+        PyCapsule protocol, so no pyarrow and no per-row Python objects) and
+        are cast to the DDL column types on the way out, so the shard schema
+        is exactly §4.2.
         """
+        select = (
+            "SELECT * EXCLUDE (rn) FROM events_current "
+            "WHERE project_id = ? AND start_time >= ? AND start_time < ?"
+        )
+        params: list[object] = [project_id, start, end]
+        safe_path = out_path.replace("'", "''")
         with self._lock:
-            pre = self._con.execute(
-                "SELECT count() FROM events_current "
-                "WHERE project_id = ? AND start_time >= ? AND start_time < ?",
-                [project_id, start, end],
+            row = self._con.execute(
+                f"SELECT count(*) FROM ({select})", params
             ).fetchone()
-            count = int(pre[0]) if pre else 0
-            if count == 0:
+            if row is None or int(row[0]) == 0:
                 return 0
-            safe_path = out_path.replace("'", "''")
-            self._con.execute(
-                f"COPY (SELECT * FROM events_current "
-                f"WHERE project_id = ? AND start_time >= ? AND start_time < ?) "
-                f"TO '{safe_path}' (FORMAT PARQUET)",
-                [project_id, start, end],
-            )
-        return count
+            writer = duckdb.connect(":memory:")
+            try:
+                writer.execute("SET TimeZone='UTC'")
+                writer.execute(_DDL_PATH.read_text())
+                cols = writer.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_name = 'events' ORDER BY ordinal_position"
+                ).fetchall()
+                casts = ", ".join(
+                    f'CAST("{name}" AS {dtype}) AS "{name}"' for name, dtype in cols
+                )
+                writer.register(
+                    "_hfao_export_src",
+                    _ArrowStream(self._con.sql(select, params=params)),
+                )
+                res = writer.execute(
+                    f"COPY (SELECT {casts} FROM _hfao_export_src) "
+                    f"TO '{safe_path}' (FORMAT PARQUET)"
+                ).fetchone()
+            finally:
+                writer.close()
+        return int(res[0]) if res is not None else 0
 
     def purge_old(
         self, project_id: str, *, before: datetime
@@ -251,8 +393,10 @@ class DuckDBBackend:
         Idempotent: deletes and re-inserts the whole table; safe to call from
         a periodic worker (60s cadence per §8.3).
         """
-        sql = """
-        DELETE FROM cost_daily;
+        # GROUP BY the projected (COALESCEd) keys so NULL and '' fold into the
+        # single '' sentinel group; grouping on the raw columns produced two
+        # groups with the same projected key and a PK violation.
+        insert_sql = """
         INSERT INTO cost_daily
         SELECT project_id,
                CAST(start_time AS DATE) AS date,
@@ -264,10 +408,18 @@ class DuckDBBackend:
                SUM(total_tokens)         AS total_tokens,
                COUNT(*)                  AS call_count
         FROM events_current
-        GROUP BY project_id, date, user_id, agent_id, model, prompt_name;
+        GROUP BY 1, 2, 3, 4, 5, 6
         """
         with self._lock:
-            self._con.execute(sql)
+            # Atomic rebuild: a failed INSERT must not leave cost_daily empty.
+            self._con.execute("BEGIN TRANSACTION")
+            try:
+                self._con.execute("DELETE FROM cost_daily")
+                self._con.execute(insert_sql)
+            except BaseException:
+                self._con.execute("ROLLBACK")
+                raise
+            self._con.execute("COMMIT")
             cur = self._con.execute("SELECT count() FROM cost_daily")
             row = cur.fetchone()
         return int(row[0]) if row else 0
@@ -302,45 +454,223 @@ class DuckDBBackend:
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
-        _assert_read_only(sql)
-        scoped = _scope_project(sql, project_id)
+        """Run one read-only query scoped to ``project_id`` (§6.2, §13.5).
+
+        Scoping is the CTE rewrite §6.2 mandates. It is only sound because
+        the parsed statement is first checked to reference nothing but the
+        bare scoped table names (or the query's own CTEs): no schema- or
+        catalog-qualified names, no table functions, no file scans.
+        """
+        tokens = _assert_read_only(sql)
+        if guard.metadata_statement(tokens, _SCOPED_TABLES):
+            scoped = sql
+        else:
+            with self._lock:
+                self._assert_scoped_refs(sql)
+            scoped = _scope_project(sql, tokens, project_id)
         with self._lock:
             cur = self._con.execute(scoped)
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
+    def _assert_where_fragment(self, where_sql: str) -> None:
+        guard.assert_where_fragment(where_sql, dialect="duckdb")
+        self._assert_where_tree(where_sql)
 
-def _assert_where_fragment(where_sql: str) -> None:
-    if ";" in where_sql:
-        raise PermissionError("Semicolons are not allowed in where_sql")
-    if _FORBIDDEN_READONLY.search(where_sql):
-        raise PermissionError("Write/DDL keywords are not allowed in where_sql")
+    def _assert_where_tree(self, where_sql: str) -> None:
+        """Parse-tree check of a ``where_sql`` fragment, independent of the
+        lexical guard (§13.5 defence in depth).
+
+        The fragment, placed in a fixed probe query, must leave every clause
+        but WHERE identical to the probe with a trivial predicate, and its
+        WHERE subtree may contain neither a sub-query nor any table
+        reference. A future lexer gap therefore cannot reach other tables
+        or reshape the surrounding statement.
+        """
+        with self._lock:
+            probe = self._parse_one(
+                f"SELECT 1 FROM events_current WHERE ({where_sql})"
+            )
+            baseline = self._parse_one("SELECT 1 FROM events_current WHERE (1=1)")
+        node = probe.get("node")
+        base = baseline.get("node")
+        if not isinstance(node, dict) or not isinstance(base, dict):
+            raise PermissionError("where_sql could not be validated")
+        node_d = cast("dict[str, object]", node)
+        base_d = cast("dict[str, object]", base)
+        if node_d.get("type") != "SELECT_NODE" or _strip_locations(
+            {k: v for k, v in node_d.items() if k != "where_clause"}
+        ) != _strip_locations(
+            {k: v for k, v in base_d.items() if k != "where_clause"}
+        ):
+            raise PermissionError("where_sql must be a single boolean predicate")
+        where = node_d.get("where_clause")
+        if _has_subquery(where):
+            raise PermissionError("Sub-queries are not allowed in where_sql")
+        _walk_refs(where, set())
+
+    def _parse_one(self, sql: str) -> dict[str, object]:
+        """``json_serialize_sql`` of exactly one statement (caller holds lock)."""
+        doc = self._parse_doc(sql)
+        statements = cast("list[object]", doc["statements"])
+        stmt = statements[0]
+        if not isinstance(stmt, dict):
+            raise PermissionError("Query could not be validated")
+        return cast("dict[str, object]", stmt)
+
+    def _parse_doc(self, sql: str) -> dict[str, object]:
+        row = self._con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()
+        if row is None:
+            raise PermissionError("Query could not be validated")
+        tree: object = json.loads(str(row[0]))
+        if not isinstance(tree, dict):
+            raise PermissionError("Query could not be validated")
+        doc = cast("dict[str, object]", tree)
+        if doc.get("error"):
+            raise PermissionError(
+                f"Query could not be validated: {doc.get('error_message', '')}"
+            )
+        statements = doc.get("statements")
+        if not isinstance(statements, list) or len(cast("list[object]", statements)) != 1:
+            raise PermissionError("Exactly one SELECT statement is allowed")
+        return doc
+
+    def _assert_scoped_refs(self, sql: str) -> None:
+        """Parse ``sql`` with DuckDB and allow-list every table reference."""
+        doc = self._parse_doc(sql)
+        user_ctes = _collect_cte_names(doc)
+        if user_ctes & set(_SCOPED_TABLES):
+            raise PermissionError("CTE names may not reuse the scoped table names")
+        clash = user_ctes & self._catalog_relation_names()
+        if clash:
+            raise PermissionError(
+                f"CTE names may not shadow existing relations: {sorted(clash)}"
+            )
+        _walk_refs(doc, set(_SCOPED_TABLES) | user_ctes)
+
+    def _catalog_relation_names(self) -> set[str]:
+        cur = self._con.execute(
+            "SELECT lower(table_name) FROM duckdb_tables() "
+            "UNION SELECT lower(view_name) FROM duckdb_views()"
+        )
+        return {str(r[0]) for r in cur.fetchall()}
 
 
-def _assert_read_only(sql: str) -> None:
-    stripped = sql.strip().lower()
-    if not any(stripped.startswith(p) for p in _ALLOWED_READONLY_PREFIXES):
-        raise PermissionError("Only SELECT/WITH/SHOW/DESCRIBE/PRAGMA queries are allowed")
-    if _FORBIDDEN_READONLY.search(sql):
-        raise PermissionError("Write/DDL statements are not allowed here")
-    if ";" in sql.rstrip(";").rstrip():
-        raise PermissionError("Multiple statements are not allowed")
+def _as_duck_map(v: Any) -> Any:
+    if not isinstance(v, dict):
+        return v
+    d = cast("dict[Any, Any]", v)
+    return {"key": list(d.keys()), "value": list(d.values())}
+
+
+def _children(node: object) -> list[object]:
+    if isinstance(node, dict):
+        return list(cast("dict[str, object]", node).values())
+    if isinstance(node, list):
+        return list(cast("list[object]", node))
+    return []
+
+
+class _ArrowStream:
+    """Expose a DuckDB relation through the Arrow PyCapsule stream protocol
+    so another connection can scan it (the relation object itself is bound
+    to its own connection). Needs no pyarrow."""
+
+    def __init__(self, rel: duckdb.DuckDBPyRelation) -> None:
+        self._rel = rel
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        return self._rel.__arrow_c_stream__(requested_schema)
+
+
+def _collect_cte_names(node: object) -> set[str]:
+    names: set[str] = set()
+    if isinstance(node, dict):
+        cte_map = cast("dict[str, object]", node).get("cte_map")
+        for entry in _children(
+            cast("dict[str, object]", cte_map).get("map")
+            if isinstance(cte_map, dict)
+            else None
+        ):
+            if isinstance(entry, dict):
+                key = cast("dict[str, object]", entry).get("key")
+                if isinstance(key, str):
+                    names.add(key.lower())
+    for child in _children(cast("object", node)):
+        names |= _collect_cte_names(child)
+    return names
+
+
+def _strip_locations(node: object) -> object:
+    """Copy of a parse tree without ``query_location`` offsets."""
+    if isinstance(node, dict):
+        return {
+            k: _strip_locations(v)
+            for k, v in cast("dict[str, object]", node).items()
+            if k != "query_location"
+        }
+    if isinstance(node, list):
+        return [_strip_locations(v) for v in cast("list[object]", node)]
+    return node
+
+
+def _has_subquery(node: object) -> bool:
+    if isinstance(node, dict):
+        d = cast("dict[str, object]", node)
+        if d.get("class") == "SUBQUERY" or "subquery" in d or "node" in d:
+            return True
+    return any(_has_subquery(c) for c in _children(cast("object", node)))
+
+
+def _walk_refs(node: object, allowed: set[str]) -> None:
+    if isinstance(node, dict):
+        d = cast("dict[str, object]", node)
+        ref_type = d.get("type")
+        if ref_type == "BASE_TABLE":
+            if d.get("catalog_name") or d.get("schema_name"):
+                raise PermissionError("Qualified table names are not allowed")
+            name = d.get("table_name")
+            if not isinstance(name, str) or name.lower() not in allowed:
+                raise PermissionError(
+                    "Only the project-scoped tables "
+                    f"({', '.join(_SCOPED_TABLES)}) can be queried"
+                )
+        elif ref_type == "TABLE_FUNCTION":
+            raise PermissionError("Table functions are not allowed")
+        elif ref_type == "SHOW_REF":
+            raise PermissionError("SHOW/DESCRIBE is only allowed as a whole statement")
+    for child in _children(cast("object", node)):
+        _walk_refs(child, allowed)
+
+
+def _assert_read_only(sql: str) -> list[guard.Token]:
+    """Statement-level checks on the literal/comment-stripped token stream."""
+    tokens = guard.assert_single_statement(guard.tokenize(sql, dialect="duckdb"))
+    if guard.leading_keyword(tokens) not in _ALLOWED_READONLY_PREFIXES:
+        raise PermissionError("Only SELECT/WITH/SHOW/DESCRIBE queries are allowed")
+    guard.assert_no_forbidden_words(tokens, _FORBIDDEN_READONLY)
+    return tokens
 
 
 _SCOPED_TABLES = ("events", "events_current", "scores", "causal_edges", "cost_daily")
 
 
-def _scope_project(sql: str, project_id: str) -> str:
+def _scope_project(sql: str, tokens: list[guard.Token], project_id: str) -> str:
     """Wrap user SQL in CTEs that shadow base tables with project-filtered views.
 
     In DuckDB, a CTE named `events` hides the base `events` table within the
     query, so arbitrary user SELECTs against the canonical names stay scoped.
+    A user ``WITH`` list is merged after the scoped CTEs.
     """
     safe = project_id.replace("'", "''")
     ctes = ",\n".join(
         f"{t} AS (SELECT * FROM main.{t} WHERE project_id = '{safe}')"
         for t in _SCOPED_TABLES
     )
+    if guard.leading_keyword(tokens) == "with":
+        recursive, offset = guard.with_body_offset(tokens)
+        head = "WITH RECURSIVE" if recursive else "WITH"
+        return f"{head} {ctes},\n{sql[offset:]}"
     return f"WITH {ctes}\n{sql}"
 
 

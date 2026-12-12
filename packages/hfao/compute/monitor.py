@@ -6,7 +6,9 @@ Three pieces:
       - :class:`KeywordTemplateGenerator` — deterministic, keyword-driven
         templates over the canonical schema. Used by the cockpit's preview
         (PR #10) and as the test-friendly default.
-      - :class:`LLMSQLGenerator` — judge-model-driven, JSON-mode constrained.
+      - :class:`LLMSQLGenerator` — judge-model-driven, JSON-mode constrained;
+        needs a judge exposing plain-text completion (:class:`TextCompleter`)
+        and otherwise falls back to the keyword templates.
   * :class:`MonitorEngine` — evaluates a monitor's frozen SQL via the storage
     backend's ``execute_readonly_sql`` (per-project scoped), checks the
     threshold, records an :class:`Alert`, dispatches to configured webhook
@@ -28,12 +30,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -93,7 +97,7 @@ class KeywordTemplateGenerator:
         text = (description or "").lower()
         window_clause = _window_clause(window)
         for keywords, template, label in _TEMPLATES:
-            if all(k in text for k in keywords):
+            if all(_has_word(text, k) for k in keywords):
                 sql = template.replace("{WINDOW}", window_clause)
                 return GeneratedSQL(
                     sql=sql, backend=self.backend, matched_template=label
@@ -109,6 +113,23 @@ class KeywordTemplateGenerator:
         )
 
 
+def _has_word(text: str, keyword: str) -> bool:
+    """Whole-word match (plural tolerated): "rate" must not hit "accelerate".
+
+    Words are runs of letters/digits, so ``_`` and ``-`` separate them:
+    snake_case KPI names such as ``error_rate`` / ``total_cost_usd`` /
+    ``p95_latency`` match their templates (``\\b`` treats ``_`` as a word
+    character and would not).
+    """
+    return (
+        re.search(rf"(?<![a-z0-9]){re.escape(keyword)}s?(?![a-z0-9])", text)
+        is not None
+    )
+
+
+# Ordered most-specific first: multi-keyword templates are tried before the
+# single-keyword ``cost`` template so "p95 latency per cost center" is a
+# latency monitor, not a cost monitor.
 _TEMPLATES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
         ("error", "rate"),
@@ -118,14 +139,6 @@ _TEMPLATES: tuple[tuple[tuple[str, ...], str, str], ...] = (
             "FROM events_current WHERE start_time >= {WINDOW}"
         ),
         "error_rate",
-    ),
-    (
-        ("cost",),
-        (
-            "SELECT COALESCE(SUM(total_cost_usd), 0.0) AS value "
-            "FROM events_current WHERE start_time >= {WINDOW}"
-        ),
-        "total_cost_usd",
     ),
     (
         ("latency", "p95"),
@@ -143,6 +156,14 @@ _TEMPLATES: tuple[tuple[tuple[str, ...], str, str], ...] = (
             "FROM events_current WHERE start_time >= {WINDOW}"
         ),
         "total_tokens",
+    ),
+    (
+        ("cost",),
+        (
+            "SELECT COALESCE(SUM(total_cost_usd), 0.0) AS value "
+            "FROM events_current WHERE start_time >= {WINDOW}"
+        ),
+        "total_cost_usd",
     ),
 )
 
@@ -168,6 +189,15 @@ def _window_clause(window: str) -> str:
     return f"now() - INTERVAL '{qty} {sql_unit}'"
 
 
+def _validate_window(window: str) -> None:
+    """Reject a window the SQL templates cannot express faithfully."""
+    match = _WINDOW_RE.match(window or "")
+    if not match or int(match.group(1)) <= 0:
+        raise ValueError(
+            f"invalid monitor window: {window!r} (expected e.g. '5m', '1h', '24h')"
+        )
+
+
 def parse_window_seconds(window: str) -> int:
     """Return the window length in seconds (used by the runner cadence)."""
     match = _WINDOW_RE.match(window)
@@ -184,8 +214,55 @@ LLM_SQL_SYSTEM_PROMPT = (
     "Allowed tables: events_current, scores, causal_edges, cost_daily. "
     "Return ONLY JSON: {\"sql\": \"SELECT ... AS value FROM ...\"}. The query "
     "MUST return exactly one row with one numeric column named `value`. "
-    "Use the configured window for time ranges."
+    "Use the configured window for time ranges: filter with "
+    "`start_time >= now() - INTERVAL '<n> <UNIT>'` on events_current. "
+    "Do not filter on project_id; the query is scoped to the project. "
+    "events_current columns: trace_id, observation_id, parent_observation_id, "
+    "session_id, user_id, environment, release, name, type, start_time, "
+    "end_time, duration_ms, status ('ok'|'error'|'unset'), status_message, "
+    "model, prompt_tokens, completion_tokens, total_tokens, input_cost_usd, "
+    "output_cost_usd, total_cost_usd, tool_call_names, agent_id, agent_role, "
+    "prompt_name, prompt_version, prompt_label, tags. "
+    "cost_daily columns: date, user_id, agent_id, model, prompt_name, "
+    "total_cost_usd, total_tokens, call_count. "
+    "scores columns: trace_id, observation_id, name, value, string_value, "
+    "source, timestamp."
 )
+
+
+@runtime_checkable
+class TextCompleter(Protocol):
+    """A judge that can return a plain-text completion for a system + user
+    prompt. :class:`LLMSQLGenerator` needs this to send the NL description;
+    judges that only implement causal ``attribute`` cannot generate SQL."""
+
+    model: str
+
+    def complete(self, *, system: str, user: str) -> str: ...
+
+
+def _parse_llm_sql(reply: str) -> str | None:
+    """Extract and sanity-check ``{"sql": "..."}`` from an LLM reply.
+
+    Accepts only a single SELECT / WITH statement; anything else returns
+    ``None`` so the caller falls back to the keyword template.
+    """
+    try:
+        parsed: Any = json.loads(reply)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw: Any = cast("dict[str, Any]", parsed).get("sql")
+    if not isinstance(raw, str):
+        return None
+    sql = raw.strip().rstrip(";").strip()
+    if not sql or ";" in sql:
+        return None
+    head = sql.split(None, 1)[0].lower()
+    if head not in ("select", "with"):
+        return None
+    return sql
 
 
 @dataclass
@@ -193,9 +270,14 @@ class LLMSQLGenerator(SQLGenerator):
     """LLM-driven generator. The judge is asked for JSON-only output; the
     runner falls back to the keyword template generator on any failure so
     the monitor is never created with empty SQL.
+
+    The judge must implement :class:`TextCompleter`. A judge that does not
+    (e.g. :class:`hfao.compute.causal.judge.DeterministicJudge`) is never
+    called; the keyword template is used and labelled
+    ``llm_fallback:keyword_template``.
     """
 
-    judge: Judge | None = None
+    judge: Judge | TextCompleter | None = None
     backend: str = "llm"
     _fallback: KeywordTemplateGenerator = field(
         default_factory=KeywordTemplateGenerator, init=False, repr=False
@@ -207,23 +289,27 @@ class LLMSQLGenerator(SQLGenerator):
             from hfao.config import HFAOConfig
 
             self.judge = select_judge(HFAOConfig.from_env())
-        prompt = json.dumps(
-            {"description": description, "window": window},
-        )
-        try:
-            from hfao.compute.causal.judge import JudgeHypothesis
-
-            hypotheses: list[JudgeHypothesis] = self.judge.attribute([], [])
-            # We reuse the judge's `reason` field to carry the SQL text out.
-            for h in hypotheses:
-                if h.reason and "select" in h.reason.lower():
-                    return GeneratedSQL(
-                        sql=h.reason.strip(),
-                        backend=f"llm:{self.judge.model}",
-                    )
-        except Exception as exc:  # noqa: BLE001 — fall through to template
-            log.warning("LLMSQLGenerator failed; falling back to template: %s", exc)
-        del prompt
+        judge = self.judge
+        if isinstance(judge, TextCompleter):
+            prompt = json.dumps({"description": description, "window": window})
+            try:
+                reply = judge.complete(system=LLM_SQL_SYSTEM_PROMPT, user=prompt)
+                sql = _parse_llm_sql(reply)
+                if sql is not None:
+                    return GeneratedSQL(sql=sql, backend=f"llm:{judge.model}")
+                log.warning(
+                    "LLMSQLGenerator: judge reply was not a single SELECT; "
+                    "falling back to template"
+                )
+            except Exception as exc:  # noqa: BLE001 — fall through to template
+                log.warning(
+                    "LLMSQLGenerator failed; falling back to template: %s", exc
+                )
+        else:
+            log.info(
+                "LLMSQLGenerator: judge %s has no text completion; using template",
+                type(judge).__name__,
+            )
         fallback = self._fallback.generate(description=description, window=window)
         return GeneratedSQL(
             sql=fallback.sql,
@@ -242,7 +328,9 @@ class MonitorEvaluation:
     """The result of one ``MonitorEngine.evaluate`` call."""
 
     monitor_id: str
-    actual_value: float
+    # ``None`` when the query produced no numeric value (no rows, NULL,
+    # non-numeric or non-finite) — "no data" is never treated as a 0.
+    actual_value: float | None
     threshold_breached: bool
     message: str
     alert: Alert | None
@@ -252,13 +340,39 @@ WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 
 
 def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
-    """POST ``payload`` as JSON to ``url``. Returns ``(ok, error_message)``."""
+    """POST ``payload`` as JSON once. Returns ``(ok, error_message)``.
+
+    Only absolute ``http``/``https`` URLs are posted to, redirects are not
+    followed, and only a 2xx response is success. The error is one of
+    ``unsupported channel URL``, ``HTTP <status>``, or ``HTTP request failed``:
+    response bodies and exception text are not copied into
+    ``delivery_errors``. A malformed URL or an IDNA failure in the socket
+    resolver is reported the same way, so one bad channel cannot skip alert
+    recording.
+
+    Destination-address restrictions are SPEC §16 Q-33 (pending). Email
+    channels are SPEC §16 Q-34 (pending).
+    """
     try:
-        resp = httpx.post(url, json=payload, timeout=5.0)
-    except httpx.HTTPError as exc:
-        return False, str(exc)
-    if resp.status_code >= 400:
-        return False, f"HTTP {resp.status_code}: {resp.text[:120]}"
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        # ``hostname`` can raise UnicodeError while decoding the netloc.
+        hostname = parsed.hostname
+    except (ValueError, UnicodeError):
+        # ``urlsplit`` rejects some broken IPv6 literals (``http://[::1``)
+        # with ValueError. That must not escape: MonitorEngine records the
+        # alert only after every channel returns.
+        return False, "unsupported channel URL"
+    if scheme not in ("http", "https") or not hostname:
+        return False, "unsupported channel URL"
+    try:
+        resp = httpx.post(url, json=payload, timeout=5.0, follow_redirects=False)
+    except (httpx.HTTPError, UnicodeError):
+        # httpcore wraps OSError, not the UnicodeError the resolver raises
+        # for an over-long or empty DNS label.
+        return False, "HTTP request failed"
+    if not 200 <= resp.status_code < 300:
+        return False, f"HTTP {resp.status_code}"
     return True, None
 
 
@@ -297,6 +411,17 @@ class MonitorEngine:
         actual = self._run_query(project_id, str(row["sql_query"]))
         threshold = float(row["threshold"])
         operator = str(row["operator"])
+        if actual is None:
+            self._control.mark_monitor_evaluated(
+                project_id=project_id, monitor_id=monitor_id
+            )
+            return MonitorEvaluation(
+                monitor_id=monitor_id,
+                actual_value=None,
+                threshold_breached=False,
+                message="no data (query returned no numeric value) → ok",
+                alert=None,
+            )
         breached = _compare(actual, operator, threshold)
         self._control.mark_monitor_evaluated(
             project_id=project_id, monitor_id=monitor_id
@@ -331,7 +456,10 @@ class MonitorEngine:
             "nl_description": row["nl_description"],
         }
         for url in channels:
-            ok, err = self._webhook(url, payload)
+            try:
+                ok, err = self._webhook(url, payload)
+            except Exception as exc:  # noqa: BLE001 — a raising channel must not lose the alert
+                ok, err = False, f"{type(exc).__name__}: {exc}"
             if ok:
                 delivered.append(url)
             else:
@@ -385,16 +513,51 @@ class MonitorEngine:
     def evaluate_all_enabled(
         self, *, project_id: str
     ) -> list[MonitorEvaluation]:
-        """Evaluate every enabled monitor in a project once."""
+        """Evaluate every enabled monitor in a project once.
+
+        A monitor that raises (e.g. its frozen SQL references a missing
+        table) is logged and skipped; the rest are still evaluated. Only
+        monitors that evaluated appear in the result.
+        """
         monitors = self._control.list_monitors(
             project_id=project_id, only_enabled=True
         )
-        return [self.evaluate(m) for m in monitors]
+        return self._evaluate_each(monitors)
 
-    def _run_query(self, project_id: str, sql: str) -> float:
+    def evaluate_due(
+        self, *, project_id: str, now: datetime | None = None
+    ) -> list[MonitorEvaluation]:
+        """Evaluate the enabled monitors whose ``window`` has elapsed since
+        their ``last_evaluated_at`` (or that were never evaluated).
+
+        This is the :class:`MonitorWorker` cadence: the worker ticks every
+        ``interval_s`` but each monitor runs at most once per its window, so
+        a breached 24h monitor alerts once a day rather than every minute.
+        """
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        monitors = self._control.list_monitors(
+            project_id=project_id, only_enabled=True
+        )
+        due = [m for m in monitors if _is_due(m, now)]
+        return self._evaluate_each(due)
+
+    def _evaluate_each(
+        self, monitors: list[dict[str, Any]]
+    ) -> list[MonitorEvaluation]:
+        out: list[MonitorEvaluation] = []
+        for m in monitors:
+            try:
+                out.append(self.evaluate(m))
+            except Exception:  # noqa: BLE001 — one bad monitor must not block the rest
+                log.exception("monitor %s evaluation failed; continuing", m.get("id"))
+        return out
+
+    def _run_query(self, project_id: str, sql: str) -> float | None:
         rows = self._backend.execute_readonly_sql(project_id, sql)
         if not rows:
-            return 0.0
+            return None
         first = rows[0]
         if "value" in first:
             return _coerce_float(first["value"])
@@ -403,13 +566,29 @@ class MonitorEngine:
         return _coerce_float(first[first_key])
 
 
-def _coerce_float(value: Any) -> float:
+def _coerce_float(value: Any) -> float | None:
+    """Numeric value or ``None`` for NULL / non-numeric / non-finite."""
     if value is None:
-        return 0.0
+        return None
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
-        return 0.0
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _is_due(row: dict[str, Any], now: datetime) -> bool:
+    raw = row.get("last_evaluated_at")
+    if not raw:
+        return True
+    try:
+        last = _parse_iso(raw)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    window_s = parse_window_seconds(str(row.get("window") or ""))
+    return (now - last).total_seconds() >= window_s
 
 
 _OPS: dict[MonitorOperator, Callable[[float, float], bool]] = {
@@ -485,6 +664,21 @@ def _parse_iso(raw: Any) -> datetime:
 # --------------------------------------------------------------------------- #
 
 
+def default_sql_generator() -> KeywordTemplateGenerator | LLMSQLGenerator:
+    """§8.4: NL→SQL uses the configured judge model when one is usable.
+
+    With no usable judge (no SDK / credential for any rung of the Q-1
+    chain) the keyword template is used directly, as before.
+    """
+    from hfao.compute.causal.judge import select_usable_judge
+    from hfao.config import HFAOConfig
+
+    judge = select_usable_judge(HFAOConfig.from_env())
+    if judge is None:
+        return KeywordTemplateGenerator()
+    return LLMSQLGenerator(judge=judge)
+
+
 def create_monitor(
     control: ControlPlane,
     *,
@@ -502,8 +696,11 @@ def create_monitor(
 
     Per §8.4 the SQL is frozen at this point. Editing the SQL later is a
     deliberate update; the engine never regenerates it from the description.
+    Without an explicit ``generator`` the configured judge writes the SQL
+    (:func:`default_sql_generator`).
     """
-    gen = generator or KeywordTemplateGenerator()
+    _validate_window(window)
+    gen = generator or default_sql_generator()
     sql = gen.generate(description=nl_description, window=window).sql
     return control.create_monitor(
         project_id=project_id,
@@ -525,7 +722,11 @@ def create_monitor(
 
 class MonitorWorker:
     """Periodically evaluate enabled monitors for a project. Best-effort: any
-    individual monitor failure is logged and the loop continues."""
+    individual monitor failure is logged and the loop continues.
+
+    The worker wakes every ``interval_s`` (tick granularity) but evaluates
+    each monitor at most once per its ``window`` via
+    :meth:`MonitorEngine.evaluate_due`."""
 
     DEFAULT_INTERVAL_S = 60
 
@@ -560,7 +761,7 @@ class MonitorWorker:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                self._engine.evaluate_all_enabled(project_id=self._project_id)
+                self._engine.evaluate_due(project_id=self._project_id)
             except Exception:  # noqa: BLE001 — log + keep ticking
                 log.exception("monitor worker iteration failed; will retry")
             self._stop.wait(self._interval_s)
@@ -577,8 +778,10 @@ __all__ = [
     "MonitorEvaluation",
     "MonitorWorker",
     "SQLGenerator",
+    "TextCompleter",
     "WebhookFn",
     "create_monitor",
+    "default_sql_generator",
     "http_webhook",
     "parse_window_seconds",
 ]

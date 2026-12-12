@@ -11,8 +11,8 @@ semantic conventions applied at the boundary:
 - ``input.value`` / ``output.value`` capture JSON-serialised args and
   return value (opt-out via ``capture_input=False`` /
   ``capture_output=False``).
-- Exceptions are recorded and the span is marked ``ERROR`` before
-  re-raising.
+- Exceptions are recorded (once) and the span is marked ``ERROR`` before
+  re-raising. A consumer closing a generator early is not an error.
 
 The decorator is safe to use before :func:`hfao.init` is called — the
 OTel tracer returned in that case is a no-op, so the decorator adds no
@@ -25,11 +25,21 @@ import asyncio
 import functools
 import inspect
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterator,
+)
 from typing import Any, Literal, TypeVar, cast, overload
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
+
+from hfao.sdk.init import tracer_for
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -111,8 +121,12 @@ def _wrap_sync(
 ) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 — wrapper boundary
-        tracer = trace.get_tracer(_TRACER_NAME)
-        with tracer.start_as_current_span(span_name) as span:
+        tracer = tracer_for(_TRACER_NAME)
+        # HFAO records the exception itself (_apply_error); stop the SDK
+        # from recording it a second time on context-manager exit.
+        with tracer.start_as_current_span(
+            span_name, record_exception=False, set_status_on_exception=False
+        ) as span:
             _apply_entry_attrs(span, kind, capture_input, args, kwargs)
             try:
                 result = fn(*args, **kwargs)
@@ -134,8 +148,10 @@ def _wrap_async(
 ) -> Callable[..., Awaitable[Any]]:
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 — wrapper boundary
-        tracer = trace.get_tracer(_TRACER_NAME)
-        with tracer.start_as_current_span(span_name) as span:
+        tracer = tracer_for(_TRACER_NAME)
+        with tracer.start_as_current_span(
+            span_name, record_exception=False, set_status_on_exception=False
+        ) as span:
             _apply_entry_attrs(span, kind, capture_input, args, kwargs)
             try:
                 result = await fn(*args, **kwargs)
@@ -148,6 +164,14 @@ def _wrap_async(
     return wrapper
 
 
+# Generators: the span must NOT stay attached to the caller's context
+# between yields (it would become the parent of unrelated caller spans,
+# and interleaved generators would detach tokens out of order). The span
+# is made current only while the wrapped generator body runs, and a
+# consumer closing the generator early (``break`` / ``close()`` / GC) is
+# not an error.
+
+
 def _wrap_gen(
     fn: Callable[..., Iterator[Any]],
     span_name: str,
@@ -157,20 +181,55 @@ def _wrap_gen(
 ) -> Callable[..., Iterator[Any]]:
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Iterator[Any]:  # noqa: ANN401 — wrapper boundary
-        tracer = trace.get_tracer(_TRACER_NAME)
-        with tracer.start_as_current_span(span_name) as span:
+        tracer = tracer_for(_TRACER_NAME)
+        span = tracer.start_span(span_name)
+        span_ctx = trace.set_span_in_context(span)
+        collected: list[Any] = []
+        try:
             _apply_entry_attrs(span, kind, capture_input, args, kwargs)
-            collected: list[Any] = []
+            token = otel_context.attach(span_ctx)
             try:
-                for item in fn(*args, **kwargs):
-                    if capture_output:
-                        collected.append(item)
-                    yield item
+                it = iter(fn(*args, **kwargs))
             except BaseException as exc:
                 _apply_error(span, exc)
                 raise
+            finally:
+                otel_context.detach(token)
+
+            def _close_inner() -> None:
+                if isinstance(it, Generator):
+                    tok = otel_context.attach(span_ctx)
+                    try:
+                        cast("Generator[Any, Any, Any]", it).close()
+                    finally:
+                        otel_context.detach(tok)
+
+            while True:
+                token = otel_context.attach(span_ctx)
+                try:
+                    item = next(it)
+                except StopIteration:
+                    break
+                except BaseException as exc:
+                    _apply_error(span, exc)
+                    raise
+                finally:
+                    otel_context.detach(token)
+                if capture_output:
+                    collected.append(item)
+                try:
+                    yield item
+                except GeneratorExit:
+                    _close_inner()
+                    raise
+                except BaseException as exc:
+                    _apply_error(span, exc)
+                    _close_inner()
+                    raise
             if capture_output:
                 _apply_output(span, True, collected)
+        finally:
+            span.end()
 
     return wrapper
 
@@ -186,20 +245,55 @@ def _wrap_async_gen(
     async def wrapper(
         *args: Any, **kwargs: Any
     ) -> AsyncIterator[Any]:  # noqa: ANN401 — wrapper boundary
-        tracer = trace.get_tracer(_TRACER_NAME)
-        with tracer.start_as_current_span(span_name) as span:
+        tracer = tracer_for(_TRACER_NAME)
+        span = tracer.start_span(span_name)
+        span_ctx = trace.set_span_in_context(span)
+        collected: list[Any] = []
+        try:
             _apply_entry_attrs(span, kind, capture_input, args, kwargs)
-            collected: list[Any] = []
+            token = otel_context.attach(span_ctx)
             try:
-                async for item in fn(*args, **kwargs):
-                    if capture_output:
-                        collected.append(item)
-                    yield item
+                ait = fn(*args, **kwargs).__aiter__()
             except BaseException as exc:
                 _apply_error(span, exc)
                 raise
+            finally:
+                otel_context.detach(token)
+
+            async def _close_inner() -> None:
+                if isinstance(ait, AsyncGenerator):
+                    tok = otel_context.attach(span_ctx)
+                    try:
+                        await cast("AsyncGenerator[Any, Any]", ait).aclose()
+                    finally:
+                        otel_context.detach(tok)
+
+            while True:
+                token = otel_context.attach(span_ctx)
+                try:
+                    item = await ait.__anext__()
+                except StopAsyncIteration:
+                    break
+                except BaseException as exc:
+                    _apply_error(span, exc)
+                    raise
+                finally:
+                    otel_context.detach(token)
+                if capture_output:
+                    collected.append(item)
+                try:
+                    yield item
+                except GeneratorExit:
+                    await _close_inner()
+                    raise
+                except BaseException as exc:
+                    _apply_error(span, exc)
+                    await _close_inner()
+                    raise
             if capture_output:
                 _apply_output(span, True, collected)
+        finally:
+            span.end()
 
     return wrapper
 

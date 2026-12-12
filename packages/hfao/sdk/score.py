@@ -6,10 +6,11 @@ active span. The ingest normalizer (:func:`hfao.ingest.normalize.normalize_score
 extracts those events into canonical ``Score`` rows on arrival — keeping
 the SDK wire-compatible with OTel GenAI without a bespoke HFAO endpoint.
 
-For scoring a span after it has closed (e.g. asynchronous LLM-judge
-replies), callers can pass ``observation_id`` and ``trace_id`` to bind
-the score to a specific observation without needing the span to still
-be active.
+The event is carried by whichever span is *currently recording*. Passing
+``observation_id`` / ``trace_id`` re-targets the score: the normalizer
+binds it to that observation instead of the carrier span. A span must
+still be recording when ``score()`` is called — with no recording span
+(e.g. outside any instrumented block) the score is dropped.
 """
 
 from __future__ import annotations
@@ -35,10 +36,11 @@ def score(
     """Attach a :class:`Score` to the current (or addressed) observation.
 
     Emits a ``gen_ai.evaluation.result`` span event on the active span
-    with the OTel GenAI attribute names. If ``observation_id`` is given,
-    the event carries ``hfao.observation_id`` so a later post-mortem
-    normaliser can bind the score to that observation even when the
-    active span has already ended.
+    with the OTel GenAI attribute names. If ``observation_id`` (and
+    ``trace_id``) are given, the event carries ``hfao.observation_id`` /
+    ``hfao.trace_id`` and the normalizer binds the score to that
+    observation rather than to the carrier span. Some span must be
+    recording; otherwise the score is silently dropped.
 
     At least one of ``value`` / ``string_value`` must be provided; both
     are permitted (``value`` is the numeric ranking key, ``string_value``

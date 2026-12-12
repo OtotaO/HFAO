@@ -569,3 +569,198 @@ def test_msgspec_structs_round_trip() -> None:
         encoded = msgspec.json.encode(obj)
         decoded = msgspec.json.decode(encoded, type=type(obj))
         assert decoded == obj
+
+
+# --------------------------------------------------------------------------- #
+# Regressions: runner lifecycle, pairing linkage, re-run guard, missing scores
+# --------------------------------------------------------------------------- #
+
+
+def _two_variant_definition(
+    control: ControlPlane,
+    project: str,
+    dataset: str,
+    *,
+    evaluator_ids: list[str] | None = None,
+    planned_runs: int = 2,
+) -> dict[str, object]:
+    return control.create_experiment_definition(
+        project_id=project,
+        name="regression",
+        dataset_id=dataset,
+        evaluator_ids=evaluator_ids or ["exact_match"],
+        variants=[
+            {"id": "a", "name": "A", "axis": "prompt",
+             "config_hash": canonical_config_hash({"v": "a"}), "config": {"v": "a"}},
+            {"id": "b", "name": "B", "axis": "prompt",
+             "config_hash": canonical_config_hash({"v": "b"}), "config": {"v": "b"}},
+        ],
+        planned_runs_per_variant=planned_runs,
+        created_by="alice",
+    )
+
+
+def _ab_runtime(variant: Variant, ctx: EvalContext) -> str:
+    return str(ctx.expected_output) if variant.id == "a" else "wrong"
+
+
+def test_run_experiment_unknown_evaluator_leaves_pending(
+    backend: DuckDBBackend, control: ControlPlane, project: str, dataset: str
+) -> None:
+    defn = _two_variant_definition(control, project, dataset, evaluator_ids=["nope"])
+    exp = control.create_experiment(project_id=project, definition_id=str(defn["id"]))
+    with pytest.raises(KeyError):
+        run_experiment(
+            backend=backend, control=control, project_id=project,
+            experiment_id=exp["id"], runtime=_ab_runtime, bootstrap_iterations=10,
+        )
+    after = control.get_experiment(project_id=project, experiment_id=exp["id"])
+    assert after["status"] == "pending"
+    assert after["started_at"] is None
+    assert after["finished_at"] is None
+    assert control.list_experiment_runs(project_id=project, experiment_id=exp["id"]) == []
+
+
+def test_run_experiment_marks_aborted_on_evaluator_failure(
+    backend: DuckDBBackend, control: ControlPlane, project: str, dataset: str
+) -> None:
+    from hfao.compute.eval import register
+    from hfao.compute.eval.engine import (
+        _BUILTIN_REGISTRY,  # pyright: ignore[reportPrivateUsage]  # test cleanup
+    )
+    from hfao.schema.scores import Score
+
+    calls = {"n": 0}
+
+    class FlakyEval:
+        name = "flaky_regression"
+        version = "v1"
+
+        def __call__(self, ctx: EvalContext) -> Score:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise ValueError("kaboom")
+            return Score(project_id="", trace_id="", name=self.name, value=1.0,
+                         source="HEURISTIC", timestamp=_NOW)
+
+    register("flaky_regression", FlakyEval)
+    try:
+        defn = _two_variant_definition(
+            control, project, dataset, evaluator_ids=["flaky_regression"]
+        )
+        exp = control.create_experiment(
+            project_id=project, definition_id=str(defn["id"])
+        )
+        with pytest.raises(ValueError, match="kaboom"):
+            run_experiment(
+                backend=backend, control=control, project_id=project,
+                experiment_id=exp["id"], runtime=_ab_runtime,
+                bootstrap_iterations=10,
+            )
+    finally:
+        _BUILTIN_REGISTRY.pop("flaky_regression", None)
+    after = control.get_experiment(project_id=project, experiment_id=exp["id"])
+    assert after["status"] == "aborted"
+    assert after["finished_at"] is not None
+    assert control.list_verdicts(experiment_id=exp["id"]) == []
+
+
+def test_experiment_run_carries_pairing_id(
+    backend: DuckDBBackend, control: ControlPlane, project: str, dataset: str
+) -> None:
+    defn = _two_variant_definition(control, project, dataset, planned_runs=2)
+    exp = control.create_experiment(project_id=project, definition_id=str(defn["id"]))
+    result = run_experiment(
+        backend=backend, control=control, project_id=project,
+        experiment_id=exp["id"], runtime=_ab_runtime, bootstrap_iterations=10,
+    )
+    runs = control.list_experiment_runs(project_id=project, experiment_id=exp["id"])
+    pairings = control.list_pairings(experiment_id=exp["id"])
+    # 3 items x 2 variants x 2 runs, no duplicates from the pairing upsert.
+    assert len(runs) == 12 == result.run_count
+    assert all(r["pairing_id"] is not None for r in runs)
+    assert {r["pairing_id"] for r in runs} == {p["id"] for p in pairings}
+    by_id = {p["id"]: json.loads(p["run_ids_by_variant"]) for p in pairings}
+    for r in runs:
+        assert by_id[r["pairing_id"]][r["variant_id"]] == r["trace_id"]
+
+
+def test_runner_refuses_rerun_of_non_pending_experiment(
+    backend: DuckDBBackend, control: ControlPlane, project: str, dataset: str
+) -> None:
+    defn = _two_variant_definition(control, project, dataset)
+    exp = control.create_experiment(project_id=project, definition_id=str(defn["id"]))
+    run_experiment(
+        backend=backend, control=control, project_id=project,
+        experiment_id=exp["id"], runtime=_ab_runtime, bootstrap_iterations=10,
+    )
+    n_pairings = len(control.list_pairings(experiment_id=exp["id"]))
+    n_runs = len(control.list_experiment_runs(project_id=project, experiment_id=exp["id"]))
+    n_verdicts = len(control.list_verdicts(experiment_id=exp["id"]))
+
+    def must_not_run(_v: Variant, _ctx: EvalContext) -> str:
+        raise AssertionError("runtime invoked on a re-run")
+
+    with pytest.raises(ValueError, match="pending"):
+        run_experiment(
+            backend=backend, control=control, project_id=project,
+            experiment_id=exp["id"], runtime=must_not_run, bootstrap_iterations=10,
+        )
+    pairings = control.list_pairings(experiment_id=exp["id"])
+    assert len(pairings) == n_pairings
+    assert len(control.list_experiment_runs(
+        project_id=project, experiment_id=exp["id"])) == n_runs
+    assert len(control.list_verdicts(experiment_id=exp["id"])) == n_verdicts
+    assert len({(p["dataset_item_id"], p["seed"]) for p in pairings}) == len(pairings)
+    status = control.get_experiment(project_id=project, experiment_id=exp["id"])["status"]
+    assert status == "complete"
+    # A fresh Experiment on the same definition runs cleanly.
+    exp2 = control.create_experiment(project_id=project, definition_id=str(defn["id"]))
+    result2 = run_experiment(
+        backend=backend, control=control, project_id=project,
+        experiment_id=exp2["id"], runtime=_ab_runtime, bootstrap_iterations=10,
+    )
+    assert result2.pairing_count == n_pairings
+
+
+def test_missing_scores_are_not_fed_as_zero_into_verdicts(
+    backend: DuckDBBackend, control: ControlPlane, project: str, dataset: str
+) -> None:
+    """A None-valued score (no data) must not count as a 0.0 sample."""
+    from hfao.compute.eval import register
+    from hfao.compute.eval.engine import (
+        _BUILTIN_REGISTRY,  # pyright: ignore[reportPrivateUsage]  # test cleanup
+    )
+    from hfao.schema.scores import Score
+
+    class NoDataEval:
+        name = "nodata_regression"
+        version = "v1"
+
+        def __call__(self, ctx: EvalContext) -> Score:
+            # Variant "a" answers correctly and gets a grade; "b" has no data.
+            value = 1.0 if ctx.output == ctx.expected_output else None
+            return Score(project_id="", trace_id="", name=self.name, value=value,
+                         source="HEURISTIC", timestamp=_NOW)
+
+    register("nodata_regression", NoDataEval)
+    try:
+        defn = _two_variant_definition(
+            control, project, dataset,
+            evaluator_ids=["exact_match", "nodata_regression"],
+        )
+        exp = control.create_experiment(
+            project_id=project, definition_id=str(defn["id"])
+        )
+        result = run_experiment(
+            backend=backend, control=control, project_id=project,
+            experiment_id=exp["id"], runtime=_ab_runtime, bootstrap_iterations=10,
+        )
+    finally:
+        _BUILTIN_REGISTRY.pop("nodata_regression", None)
+    by_eval = {v.evaluator: v for v in result.verdicts}
+    assert by_eval["exact_match"].n_pairings == 6
+    # Variant b never has a value, so no pairing is complete for this metric:
+    # previously b's None was coerced to 0.0 and "a beats b" looked significant.
+    assert by_eval["nodata_regression"].n_pairings == 0
+    assert by_eval["nodata_regression"].p_value is None
