@@ -1016,17 +1016,17 @@ def cockpit_ask_hfao(project: str, question: str) -> str:
                 return f"No traces yet in **{project}**."
             return _format_trace_rows(f"Most recent traces in **{project}**:", rows)
     except Exception as exc:  # noqa: BLE001 - return a chat-friendly error
-        return f"Sorry, that lookup failed: `{exc!s}`"
+        return f"Sorry, that lookup failed: {trace_chat.inline_code(str(exc))}"
 
 
 def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
     observations = backend.get_trace(project, trace_id)
     if not observations:
-        return f"No trace `{trace_id}` in **{project}**."
+        return f"No trace {trace_chat.inline_code(trace_id)} in **{project}**."
     edges = backend.get_causal_edges(project, trace_id)
     has_err = any(o.status == "error" for o in observations)
     lines = [
-        f"Trace `{trace_id}` in **{project}**: "
+        f"Trace {trace_chat.inline_code(trace_id)} in **{project}**: "
         f"{len(observations)} spans, "
         f"status={'error' if has_err else 'ok'}.",
     ]
@@ -1036,7 +1036,7 @@ def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
             lines.append(
                 f"- {e.edge_type} (conf={e.confidence:.2f}, "
                 f"method={e.method}, replay={'yes' if e.replay_supported else 'no'}): "
-                f"{e.evidence}"
+                f"{trace_chat.literal(' '.join(e.evidence.split()))}"
             )
     return "\n".join(lines)
 
@@ -1076,7 +1076,8 @@ def _ask_cost(project: str) -> str:
     lines = ["Cost by model (last 7d):"]
     for row in pivot:
         model, cost, tokens, calls = row[0], row[1], row[2], row[3]
-        lines.append(f"- `{model or '∅'}`: ${cost:.4f} · {tokens} tok · {calls} calls")
+        name = trace_chat.inline_code(str(model or "∅"))
+        lines.append(f"- {name}: ${cost:.4f} · {tokens} tok · {calls} calls")
     return "\n".join(lines)
 
 
@@ -1099,7 +1100,8 @@ def _format_trace_rows(header: str, rows: list[dict[str, Any]]) -> str:
         spans = int(r.get("span_count") or 0)
         cost = float(r.get("total_cost_usd") or 0.0)
         status = "error" if r.get("has_error") else "ok"
-        lines.append(f"- `{tid}` · {spans} spans · {status} · ${cost:.4f}")
+        ref = trace_chat.inline_code(str(tid))
+        lines.append(f"- {ref} · {spans} spans · {status} · ${cost:.4f}")
     return "\n".join(lines)
 
 
@@ -2054,7 +2056,7 @@ def _build_settings_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> list[_L
             for k in payload["api_keys"]
         ]
         if not rows:
-            lines.append("_No API keys issued yet. Use `hfao keys issue` (Week 6 §13)._")
+            lines.append("_No API keys issued yet. Issue one from Python: see `docs/mcp.md`._")
         return "\n".join(lines), rows
 
     def _subs(p: str) -> list[list[Any]]:
