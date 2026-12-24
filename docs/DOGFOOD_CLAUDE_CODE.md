@@ -55,12 +55,12 @@ HFAO exposes a Granian OTLP/HTTP server (`packages/hfao/ingest/server.py`):
   `parse_traces` in `packages/hfao/ingest/otlp_http.py`, normalized by
   `normalize` in `packages/hfao/ingest/normalize.py`.
 - `POST /v1/logs` — OTLP logs. Parsed by `parse_logs`, but **only log records whose name
-  starts with `gen_ai.` are kept** (`otlp_http.py` line 54); everything else is dropped.
+  starts with `gen_ai.` are kept** (`parse_logs` in `otlp_http.py`); everything else is dropped.
   In practice the only log records HFAO turns into data are `gen_ai.evaluation.result`
   events, which become eval `Score` rows (`normalize.normalize_scores`).
 - `GET /health` — liveness.
 
-The normalizer branches on attribute namespace (`normalize.py` line 78–82):
+The normalizer branches on attribute namespace (`normalize` in `normalize.py`):
 
 - any `openinference.*` attribute → OpenInference mapping (§5.3),
 - else any `gen_ai.*` attribute → **OTel GenAI** mapping (§5.2),
@@ -101,7 +101,7 @@ Claude Code emits **three** OTel signals (per its monitoring docs):
 | ----------- | ----------------------- | ----------------------------------- | --------------------------------------------------- |
 | **Traces**  | `OTEL_TRACES_EXPORTER`  | `POST /v1/traces`                   | **Yes** — spans normalize into Observations         |
 | Metrics     | `OTEL_METRICS_EXPORTER` | _none_ (HFAO has no `/v1/metrics`)  | No — HFAO does not expose a metrics endpoint        |
-| Logs/events | `OTEL_LOGS_EXPORTER`    | `POST /v1/logs`                     | No — Claude Code's events are named `claude_code.*`, not `gen_ai.*`, so `parse_logs` drops them all (`otlp_http.py` line 54) |
+| Logs/events | `OTEL_LOGS_EXPORTER`    | `POST /v1/logs`                     | No — Claude Code's events are named `claude_code.*`, not `gen_ai.*`, so `parse_logs` drops them all |
 
 So the dogfood path is **Traces (beta)**. Claude Code's trace spans
 (`claude_code.interaction`, `claude_code.llm_request`, `claude_code.tool`, …) carry the OTel
@@ -255,15 +255,15 @@ The point of dogfooding is to let Claude itself query the observatory over MCP. 
 server (`packages/hfao/mcp_server/`) is at `http://localhost:4319/mcp` and exposes the §9.2
 read tools — the ones relevant here:
 
-- `list_traces(project, where, limit)` — `tools.py` line 85
-- `get_trace(project, trace_id)` — observations + scores + causal edges, line 94
-- `search_traces(project, query, limit)` — keyword search over bodies + span names, line 107
-- `get_cost_by(project, group_by, window)` — cost rollup by date/user/agent/model, line 249
-- `get_causal_attribution(project, trace_id)` — ranked decisive-error **hypotheses**, line 115
+- `list_traces(project, where, limit)`
+- `get_trace(project, trace_id)` — observations + scores + causal edges
+- `search_traces(project, query, limit)` — keyword search over bodies + span names
+- `get_cost_by(project, group_by, window)` — cost rollup by date/user/agent/model
+- `get_causal_attribution(project, trace_id)` — ranked decisive-error **hypotheses**
 
 **Auth:** MCP calls require an API key (`Authorization: Bearer hfao_pat_...`) bound to a
 workspace, and every tool enforces workspace→project isolation
-(`packages/hfao/mcp_server/auth.py`, `tools.authorize_project`). There is no CLI command to
+(`packages/hfao/mcp_server/auth.py`, `authorize_project`). There is no CLI command to
 mint a PAT in v1.0.0, and the cockpit's Settings tab only lists keys — issue one from Python
 as in [MCP server](mcp.md#starting-it), start the MCP server the same way, then register
 HFAO as an MCP server in your client. Example for a

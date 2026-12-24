@@ -27,10 +27,8 @@ that says this.
 is set. If nothing is listening the example still runs; the OpenTelemetry
 exporter logs export errors.
 
-In this checkout, `python -m hfao.ingest.server` started but answered every
-request, `/health` and `POST /v1/traces` included, with HTTP 500
-(`TypeError: granian_app() takes 0 positional arguments but 3 were given`), so
-it could not be used as the receiver for the checks below.
+To receive the spans, start `python -m hfao.ingest.server` in another terminal
+(set `HFAO_DUCKDB_PATH` to a file you can write to).
 
 ## Verified
 
@@ -46,5 +44,10 @@ it could not be used as the receiver for the checks below.
 
 **The agent was never run.** No HF token was available and huggingface.co was
 not reachable from the build environment, so no model call was made and no
-smolagents span was ingested. The spans `openinference-instrumentation-smolagents`
-emits, and how HFAO normalizes them, are untested here.
+smolagents span from a real model was ingested.
+
+With the pinned smolagents 1.18.0 and a stub model, the current
+`openinference-instrumentation-smolagents` (0.1.57) fails to load, and
+`hfao.init()` logs that it was skipped. The run is still traced, but only as
+session and step spans: no model or tool calls. Moving past the pin is SPEC §16
+Q-38 (pending).

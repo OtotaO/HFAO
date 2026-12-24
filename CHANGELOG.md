@@ -53,6 +53,11 @@ its SPEC section in the commit body. By area:
   the batch, and malformed JSON strings no longer fail the request with a 500;
   OpenInference messages keep their tool calls and text parts; cheaper
   redaction, smaller write chunks and a frozen start-up heap cut p99 latency.
+- **Isolation and redaction, second audit (§6.5, §13.5)** — DuckDB's `stats()`
+  let project-scoped SQL read the smallest and largest values of other
+  projects' columns; it is refused. Secrets after an escaped newline in a JSON
+  body are now redacted, and the body stays valid JSON. Ask HFAO shows model
+  names and evidence literally instead of rendering their markdown.
 - **Dependencies, second audit** — locked packages with published
   vulnerabilities moved to fixed releases, and the Python images to 3.13. Left
   over: one Pillow advisory with no fix, plus Pillow, filelock and dnspython
@@ -62,6 +67,10 @@ its SPEC section in the commit body. By area:
   returns one summary per trace instead of one row per matching span; every
   subscription glob (`*_per_hour`, not only a trailing `*`) is delivered;
   bodies of project ids such as `org/app` are pruned by retention.
+- **Smaller fixes, second audit** — every member of a gzip body is read;
+  malformed indices, metadata or score sources no longer cost the span; `duckdb`
+  is limited to 1.2 up to 2, the versions that work; many doc pages and example
+  READMEs corrected.
 - **Storage (§6)** — user SQL is scoped to the project and cannot reach host
   files, including `list_traces` `where` fragments and ClickHouse CTEs; UTC
   timestamps; atomic DuckDB cost rollup; ClickHouse DSN, row versions and
@@ -127,15 +136,16 @@ its SPEC section in the commit body. By area:
   auth (Q-39) and MCP `_meta` propagation (Q-40). They are listed in
   [SPEC §16](SPEC.md) with proposed defaults and are not implemented.
 
-- **Q-41 … Q-46** — six more from a second audit: `list_traces` totals under a
+- **Q-41 … Q-48** — eight more from a second audit: `list_traces` totals under a
   filter (Q-41), replay metadata (Q-42), cost of ingested spans (Q-43),
   dead-letter replay (Q-44), the reranker flag (Q-45), redaction profile and
-  scope (Q-46).
+  scope (Q-46), Parquet partition encoding (Q-47), agent id of OpenAI Agents
+  spans (Q-48).
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).
 
-**Test gate:** 1070 passed / 8 skipped / 3 xfailed (88% coverage) on the
+**Test gate:** 1101 passed / 8 skipped / 3 xfailed (88% coverage) on the
 §14.1 hard gate (`uv run pytest tests/acceptance --strict-markers
 --cov=packages/hfao --cov-fail-under=80`). Skips include the cases that need
 `HFAO_TEST_CLICKHOUSE_DSN` and the one that defers to the `tests/perf` runner;

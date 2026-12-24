@@ -39,10 +39,12 @@ You are an HFAO causal-attribution judge. You are given a structured summary of 
 | Key | Content |
 | :-- | :-- |
 | `candidates` | sorted list of the observation ids the judge is asked to choose among (at most five) |
-| `observations` | every observation in the trace as `{observation_id, parent, agent, agent_role, type, name, status, status_message, model, tool_calls, duration_ms}`; `tool_calls` is a list of tool names |
+| `trajectories` | one entry per candidate: `{candidate, elided, trajectory}`, where `trajectory` is the chain of observations from the root down to the candidate and `elided` counts the ancestors left out |
 
-Input and output bodies are not included. A model that needs them to do well
-will not get them from the stock pipeline.
+Each step carries excerpts of its status message, `input`, `output` and
+tool-call arguments. When the message would grow too long, the ancestors
+farthest from the candidate are left out first, then the excerpts shrink.
+Bodies [offloaded](../storage.md) to files are not read back.
 
 **Expected reply** — `{"hypotheses": [{"observation_id", "confidence",
 "reason"}, …]}`. The parser tolerates a Markdown code fence around the JSON.
@@ -99,7 +101,7 @@ print(_parse_judge_json(example["messages"][2]["content"]))
 ```
 
 ```text
-['candidates', 'observations']
+['candidates', 'trajectories']
 [JudgeHypothesis(observation_id='act', confidence=0.9, reason='tool called a missing route')]
 ```
 

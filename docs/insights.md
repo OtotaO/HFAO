@@ -59,8 +59,9 @@ produce false alarms. An insight is a prompt to look, not a diagnosis.
 1. runs each `SignalProbe` — a named SQL query returning a `value` column —
    through `execute_readonly_sql`;
 2. hands the resulting series to every detector;
-3. persists each detection at or above `min_persist_severity`, at most once
-   per `(project, signal_name, kind)` per UTC day;
+3. persists each detection at or above `min_persist_severity`, once per
+   `(project, signal_name, kind)` per UTC day, and again that day only if its
+   severity rises;
 4. passes each newly persisted insight to the router, when one is configured.
 
 A probe or detector that raises is logged and skipped.
@@ -147,11 +148,10 @@ logs the "agent dispatcher is not configured" warning to stderr.
 ### Default probes
 
 `hfao.compute.anomaly.DEFAULT_PROBES` defines two hourly series over the last
-14 days: `error_rate_per_hour` and `cost_per_hour`. Both use `toStartOfHour`,
-a ClickHouse function. On DuckDB they fail with a catalog error, which the
-engine logs and skips — so **with the default probes on DuckDB the engine
-finds nothing**. They were not run on ClickHouse. On DuckDB, pass your own
-`SignalProbe`s (for example using `date_trunc('hour', start_time)`).
+14 days: `error_rate_per_hour` and `cost_per_hour`. They group by
+`date_trunc('hour', start_time)` and leave out the current hour, which is still
+filling. They run on DuckDB; they were not run on a live ClickHouse. The cost
+series stays at zero for spans ingested over OTLP ([Cost](cost.md)).
 
 ### Scheduling
 
@@ -206,7 +206,7 @@ Both engines call the router only if you construct them with one
 | Surface | Insights | Subscriptions |
 | :-- | :-- | :-- |
 | MCP | `list_insights`, `get_insight` | `list_subscriptions`, `create_subscription` (blocked in read-only mode) |
-| Cockpit | Insights tab (list, filter by age and severity, open one) | none — the Settings sub-section that Q-19 lists is not in `cockpit.py` |
+| Cockpit | Insights tab (list, filter by age and severity, open one) | Settings tab (read-only table) |
 | Python | `control.list_insights(...)` | `control.upsert_subscription(...)`, `control.list_subscriptions(...)` |
 
 Tool arguments are in the [MCP tool reference](reference/mcp-tools.md).

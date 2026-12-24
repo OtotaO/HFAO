@@ -44,11 +44,12 @@ see `.github/workflows/test.yml`.
 
 ```text
 hfao up: the cockpit package (apps.cockpit) is not importable from this
-environment. Run `hfao up` from a source checkout of the HFAO repository root.
+environment. From a source checkout of the HFAO repository root, run
+`PYTHONPATH=. uv run hfao up` (the console script does not put the current
+directory on the import path).
 ```
 
-even though it was run from the repository root. `PYTHONPATH=. uv run hfao up`
-works.
+The command in the message works.
 
 ### Background workers are never started
 
@@ -90,13 +91,12 @@ file, ingest holds its connection for as long as it runs, and the cockpit's
 per-call connect then fails on the lock. Which process owns the file is
 SPEC §16 Q-25 (pending). *(read)*
 
-### `hfao eval run` ignores the CLI's DuckDB fallback
+### Parquet export of a project id with a slash
 
-With `HFAO_DUCKDB_PATH` unset, the other `hfao` commands and the cockpit use
-`./hfao.duckdb`, but `hfao eval run` goes through the eval runner, which opens
-the Appendix A default `/data/hfao.duckdb`. *(read)* Set `HFAO_DUCKDB_PATH`
-explicitly. See
-[Configuration](reference/configuration.md#path-defaults-and-fallbacks).
+`hfao parquet export` for a project such as `org/app` writes to
+`project_id=org/app/…`, so a reader that uses `hive_partitioning = true` sees
+the project as `org`. The `project_id` column inside the files is correct:
+read them with `hive_partitioning = false`. SPEC §16 Q-47 (pending).
 
 ### Body store is local filesystem only
 
@@ -160,6 +160,8 @@ back. SPEC §16 Q-44 (pending).
 - `HFAO_REDACTION_PROFILE` has no effect; the `ip` pattern is off by default
   (`server at 10.0.0.12` passed through unredacted). `user_id`, `tags`, `name`
   and `session_id` are never redacted. SPEC §16 Q-46 (pending).
+- CI does not post the acceptance report as a PR comment (SPEC §14.2); the
+  result is in the workflow log.
 - A `RERANKER` span is stored as a plain `RETRIEVAL`, without the metadata flag
   SPEC §5.3 mentions. SPEC §16 Q-45 (pending).
 - There is no Prometheus counter for backpressure (SPEC §7.3). *(read)* SPEC
@@ -259,7 +261,13 @@ exist, and `adk_extra.py` and `strands_extra.py` are empty files. *(read)*
 Replay drivers are not registered by `hfao.init()`. *(read)*
 
 SPEC §12.3's `HfApiModel` no longer exists in current smolagents; the
-smolagents example pins an older release (§16 Q-38, pending).
+smolagents example pins an older release (§16 Q-38, pending), for which the
+current OpenInference instrumentor does not load: its traces hold no model or
+tool spans.
+
+A handoff in the OpenAI Agents SDK is stored with its target but yields no
+`HANDOFF` edge: the SDK names its agents and gives them no id, and the matcher
+compares ids. §16 Q-48 (pending).
 
 No framework integration was run for these docs.
 
@@ -313,3 +321,5 @@ what the code already does, and each waits on a ruling in
 | Q-43 | Cost of ingested spans | [Cost is never derived](#cost-is-never-derived) |
 | Q-44 | Dead-letter granularity and replay | [Dead-lettered batches](#dead-lettered-batches-are-not-read-back) |
 | Q-45, Q-46 | Reranker flag, redaction profile and scope | [Other gaps](#other-gaps) |
+| Q-47 | Parquet partition of a project id with a slash | [Parquet export](#parquet-export-of-a-project-id-with-a-slash) |
+| Q-48 | Agent id of OpenAI Agents SDK spans | [Framework coverage](#framework-coverage) |

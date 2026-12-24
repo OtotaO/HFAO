@@ -34,9 +34,9 @@ looks for keywords in the description and fills in the window.
 | Description contains | Template | Value |
 | :-- | :-- | :-- |
 | "error" and "rate" | `error_rate` | errored observations ÷ all observations |
-| "cost" | `total_cost_usd` | sum of `total_cost_usd` |
 | "latency" and "p95" | `latency_p95_ms` | 95th percentile of `duration_ms` |
 | "token" and "usage" | `total_tokens` | sum of `total_tokens` |
+| "cost" | `total_cost_usd` | sum of `total_cost_usd` |
 | none of the above | `default_count` | number of observations |
 
 The first matching row wins, in that order. Numbers in the description ("5%")
@@ -126,11 +126,12 @@ https://hooks.example.com/hfao 0.3
 The webhook payload has the keys `monitor_id`, `monitor_name`, `project_id`,
 `actual_value`, `threshold`, `operator`, `window`, `message` and
 `nl_description`. The built-in sender `http_webhook` POSTs it with a 5-second
-timeout and treats any status of 400 or above as a failure. A failed delivery
+timeout and treats any status other than 2xx, redirects included, as a failure. A failed delivery
 is recorded on the alert; it is not retried.
 
 Channels are URLs. SPEC §8.4 mentions e-mail as a channel; there is no e-mail
-sender: every entry in `channels` is treated as a URL to POST to.
+sender: a channel that is not an `http://` or `https://` URL is recorded as a
+failed delivery.
 
 `evaluate()` itself has no de-duplication: every call that finds a breach
 sends the webhooks and records an alert. The worker limits this by running

@@ -28,10 +28,12 @@ from hfao.instrumentations import openai_agents_extra
 hfao.init(project="my-agent")
 set_trace_processors([openai_agents_extra.HFAOTracingProcessor()])
 
+billing = Agent(name="Billing", instructions="Resolve billing questions.")
+support = Agent(name="Support", instructions="Resolve technical questions.")
 triage = Agent(
     name="Triage",
     instructions="Route the user to billing or support.",
-    handoffs=["billing", "support"],
+    handoffs=[billing, support],
 )
 
 with hfao.session(user_id="alice"):
@@ -47,10 +49,10 @@ openai_agents_extra.install()  # no-op if `agents` is not importable
 
 ## What lands in the observatory
 
-- `HandoffSpan` → canonical `HANDOFF` observation with
-  `handoff_target_agent_id` populated.
-- `GuardrailSpan` → `GUARDRAIL` observation with `guardrail.name` +
-  `guardrail.triggered`.
+- `HandoffSpan` → `AGENT` observation with `handoff_target_agent_id`
+  populated.
+- `GuardrailSpan` → `GUARDRAIL` observation. The span's `guardrail.triggered`
+  attribute is not stored.
 - `MCPListToolsSpan` → `TOOL` observation with `tool.name="mcp.list_tools"`
   and `mcp.tools.count`.
 - `FunctionSpan` / `GenerationSpan` → canonical `TOOL` / `GENERATION` per §5.3.

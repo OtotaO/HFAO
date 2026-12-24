@@ -159,8 +159,8 @@ Notes on specific tools:
   the project-scoped, read-only query path.
 - `get_cost_by` reads the daily rollup, which on DuckDB is empty until
   something [refreshes it](cost.md#the-daily-rollup).
-- There is no free-form SQL tool. From a shell, `hfao query` runs read-only
-  SQL against the hot tier.
+- There is no free-form SQL tool. From Python, use
+  [`execute_readonly_sql`](storage.md#read-only-sql).
 - `create_subscription` requires `channels` (pass `[]` for none).
 
 ## Authentication and authorization

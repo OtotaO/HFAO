@@ -83,7 +83,7 @@ backend.write_events(
 ```
 
 ```python
-print(cost.refresh(backend).row_count, "rollup rows")
+cost.refresh(backend)
 for row in backend.cost_rollup(
     "demo", date_from=now - timedelta(days=1), date_to=now + timedelta(days=1), group_by=["model"]
 ):
@@ -92,7 +92,6 @@ for row in backend.cost_rollup(
 ```
 
 ```text
-2 rollup rows
 {'model': 'model-a', 'total_cost_usd': 0.3, 'total_tokens': 0, 'call_count': 5}
 {'model': 'model-b', 'total_cost_usd': 0.25, 'total_tokens': 0, 'call_count': 5}
 ```
@@ -109,7 +108,7 @@ The same query is available as:
 - the MCP tool [`get_cost_by`](reference/mcp-tools.md)
   (`project`, `group_by`, `window` such as `7d`);
 - the cockpit's **Costs** tab (a group-by selector and a window box);
-- SQL over `cost_daily` through `hfao query` or `execute_readonly_sql`.
+- SQL over `cost_daily` through `execute_readonly_sql`.
 
 `prompt_name` is only populated on observations that carry it: set by
 `hfao.prompt()` in the SDK (the normalizer reads the `hfao.prompt.*`

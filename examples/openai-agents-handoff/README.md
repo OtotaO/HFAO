@@ -21,10 +21,8 @@ function) as OTel spans with OpenInference kinds.
 is set. If nothing is listening the example still runs; the OpenTelemetry
 exporter logs export errors.
 
-In this checkout, `python -m hfao.ingest.server` started but answered every
-request, `/health` and `POST /v1/traces` included, with HTTP 500
-(`TypeError: granian_app() takes 0 positional arguments but 3 were given`), so
-it could not be used as the receiver for the checks below.
+To receive the spans, start `python -m hfao.ingest.server` in another terminal
+(set `HFAO_DUCKDB_PATH` to a file you can write to).
 
 ## Verified
 
@@ -35,16 +33,13 @@ it could not be used as the receiver for the checks below.
   second a canned message) and a local OTLP receiver built from
   `hfao.ingest.server.create_app`: the run finished with
   `answered by: Billing`, and HFAO stored one trace of 9 observations —
-  `hfao.session`, the workflow span, `AGENT` Triage, `AGENT` HandoffSpanData,
+  `hfao.session`, the workflow span, `AGENT` Triage, `AGENT` handoff (target `Billing`),
   `AGENT` Billing, two turn spans and two `GENERATION` spans.
 
 ## Not verified
 
 - **No real OpenAI call was made** (no API key). The stub check exercises the
   tracing and ingest wiring only.
-- In the stub run the handoff observation's `handoff_target_agent_id` was
-  empty, and every observation had status `unset`. Whether a real run
-  populates them was not checked.
 - Counterfactual replay for this framework needs an
   `OpenAIAgentsReplayDriver` wired to your own resume function; this example
   does not register one.

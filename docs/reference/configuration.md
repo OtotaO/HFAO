@@ -61,7 +61,7 @@ differently when a default is left unchanged:
 
 | Setting left at its default | `hfao` CLI | Cockpit | Ingest app, your own scripts |
 | :-- | :-- | :-- | :-- |
-| `HFAO_DUCKDB_PATH=/data/hfao.duckdb` | uses `./hfao.duckdb`, except `hfao eval run`, which goes through the eval runner and uses `/data/hfao.duckdb` *(read)* | uses `./hfao.duckdb` | uses `/data/hfao.duckdb` |
+| `HFAO_DUCKDB_PATH=/data/hfao.duckdb` | uses `./hfao.duckdb` | uses `./hfao.duckdb` | uses `/data/hfao.duckdb` |
 | `HFAO_CONTROL_PLANE_DSN=sqlite:///data/control.db` | uses the DSN as given (all commands, including `hfao migrate`) | uses the DSN as given | uses the DSN as given |
 
 In an empty directory with both variables unset, `hfao migrate` printed

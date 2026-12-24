@@ -56,8 +56,8 @@ print(result)
 ## Optional: hfao.session() wrapping
 
 If your service already opens an HFAO session per user turn, nest LangGraph
-inside it. The innermost session id wins; LangGraph's thread id takes
-precedence only when no HFAO session is active.
+inside it. The HFAO session id wins; LangGraph's thread id is used only when
+no HFAO session is active.
 
 ```python
 with hfao.session(session_id=thread_id, user_id=current_user):

@@ -36,17 +36,19 @@ MCP tools, the eval engine, the causal pipeline and the cockpit take a
 
 ### Read-only SQL
 
-`execute_readonly_sql` is what the MCP tool of the same name, `hfao query` and
-the monitor engine call. On DuckDB:
+`execute_readonly_sql` is what monitors, anomaly probes and the MCP insight
+tools run through. On DuckDB:
 
-- the statement must start with `SELECT`, `WITH`, `SHOW`, `DESCRIBE` or
-  `PRAGMA`; anything else raises `PermissionError`;
+- the statement must start with `SELECT`, `WITH`, `SHOW` or `DESCRIBE`;
+  anything else raises `PermissionError`;
 - `events`, `events_current`, `scores`, `causal_edges` and `cost_daily` are
   shadowed by CTEs filtered to the given project, so a query cannot read
-  another project's rows.
+  another project's rows;
+- functions that reach past those rows are refused, among them `stats()`,
+  which prints the smallest and largest value of the whole column.
 
-Both properties were checked: `DELETE FROM events` was rejected with
-`Only SELECT/WITH/SHOW/DESCRIBE/PRAGMA queries are allowed`, and a query run
+The first two properties were checked: `DELETE FROM events` was rejected with
+`Only SELECT/WITH/SHOW/DESCRIBE queries are allowed`, and a query run
 for a second project returned no rows from the first.
 
 ## Hot tier: DuckDB
@@ -109,7 +111,7 @@ At ingest, an `input` or `output` whose UTF-8 encoding is larger than
 
 1. zstd-compressed and written to
    `{HFAO_BODIES_PATH}/{project_id}/{trace_id}/{observation_id}.{input|output}.json.zst`;
-2. replaced in the row by `None`, with `input_ref` / `output_ref` set to the
+2. replaced in the row by an empty string, with `input_ref` / `output_ref` set to the
    `file://` URI of that file.
 
 `LocalBodyStore.get(uri)` reads a body back. Only local paths are implemented:
