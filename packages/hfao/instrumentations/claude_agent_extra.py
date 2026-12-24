@@ -3,10 +3,10 @@
 SPEC §12.2. The Claude Agent SDK exposes a hook system
 (``PreToolUse``, ``PostToolUse``, ``UserPromptSubmit``, ``Stop``,
 ``Notification``, ``SessionStart``, ``SessionEnd``, …). This module
-supplies a ready-made hook bundle that stamps HFAO-canonical attributes
-onto the currently-active OTel span whenever Claude Agent SDK invokes
-a tool, so the ``openinference-instrumentation-claude-agent-sdk`` traces
-line up with the §4.1 ``tool_call_names`` / ``tool_calls`` fields.
+supplies a ready-made hook bundle that adds a span event to the
+currently-active OTel span before and after each tool call. The
+normalizer does not read those events yet: ``tool_calls`` comes from the
+spans of ``openinference-instrumentation-claude-agent-sdk``.
 
 Usage (per §12.2):
 
@@ -24,9 +24,9 @@ Merging with user-owned hooks::
         hooks=claude_agent_extra.build_hooks(extra_hooks=user_hooks),
     )
 
-``resume_from=True`` in :func:`hfao.ingest.normalize` already marks
-Claude Agent traces as ``replay_supported`` (§12.2 note). This module
-only adds per-tool-call attributes; nothing here affects replay.
+The hooks do not affect replay. :class:`ClaudeAgentReplayDriver` below needs
+``framework`` and ``claude_agent_sdk.session_id`` in an observation's
+metadata, which nothing emits automatically (SPEC §16 Q-42, pending).
 """
 
 from __future__ import annotations
