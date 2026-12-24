@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hfao.ingest.body_offload import safe_component
+
 if TYPE_CHECKING:
     from hfao.storage import StorageBackend
     from hfao.storage.control_plane import ControlPlane
@@ -70,6 +72,7 @@ def run_once(
     """
     started = now or datetime.now(timezone.utc)
     policies = control.list_retention_policies()
+    all_policies, only_project = policies, project_id
     if project_id is not None:
         policies = [p for p in policies if str(p["project_id"]) == project_id]
     per_project: dict[str, dict[str, int]] = {}
@@ -93,7 +96,7 @@ def run_once(
     bodies_pruned = 0
     if bodies_root is not None:
         bodies_pruned = _prune_bodies(
-            Path(bodies_root), started, policies
+            Path(bodies_root), started, _body_dir_days(control, all_policies, only_project)
         )
 
     return RetentionResult(
@@ -105,23 +108,52 @@ def run_once(
     )
 
 
-def _prune_bodies(
-    root: Path, now: datetime, policies: list[dict[str, Any]]
-) -> int:
-    """Walk ``{root}/{project_id}/...`` and delete trees older than
-    ``bodies_days`` per project."""
+def _body_dir_days(
+    control: ControlPlane, policies: list[dict[str, Any]], only_project: str | None
+) -> dict[str, int]:
+    """Body directory name → ``bodies_days``.
+
+    Directories carry the path-safe form of the project id, so ``org/app``
+    lives in ``org_app``. When several projects share one directory the
+    longest retention wins, and "keep" (0, disabled, or a project ``org_app``
+    with no policy) beats any number of days: pruning must never delete what
+    another project keeps.
+    """
+    by_dir: dict[str, int] = {}
+    selected: set[str] = set()
+    for p in policies:
+        pid = str(p["project_id"])
+        name = safe_component(pid)
+        if only_project is None or pid == only_project:
+            selected.add(name)
+        days = int(p.get("bodies_days") or 0) if p.get("enabled") else 0
+        previous = by_dir.get(name, days)
+        by_dir[name] = max(previous, days) if previous > 0 and days > 0 else 0
+    policy_ids = {str(p["project_id"]) for p in policies}
+    return {
+        name: days
+        for name, days in by_dir.items()
+        if name in selected and (name in policy_ids or not _project_exists(control, name))
+    }
+
+
+def _project_exists(control: ControlPlane, project_id: str) -> bool:
+    try:
+        control.get_project(project_id)
+    except KeyError:
+        return False
+    return True
+
+
+def _prune_bodies(root: Path, now: datetime, days_by_dir: dict[str, int]) -> int:
+    """Delete files older than their directory's ``bodies_days``."""
     if not root.exists():
         return 0
-    by_project: dict[str, int] = {
-        str(p["project_id"]): int(p.get("bodies_days") or 0)
-        for p in policies
-        if p.get("enabled")
-    }
     pruned = 0
     for project_dir in root.iterdir():
         if not project_dir.is_dir():
             continue
-        days = by_project.get(project_dir.name)
+        days = days_by_dir.get(project_dir.name)
         if days is None or days <= 0:
             continue
         cutoff = (now - timedelta(days=days)).timestamp()

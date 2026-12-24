@@ -60,9 +60,9 @@ class LocalBodyStore:
         field: str,
         body: str,
     ) -> str:
-        safe_project = _sanitize(project_id)
-        safe_trace = _sanitize(trace_id)
-        safe_obs = _sanitize(observation_id)
+        safe_project = safe_component(project_id)
+        safe_trace = safe_component(trace_id)
+        safe_obs = safe_component(observation_id)
         path = (
             self._root
             / safe_project
@@ -80,7 +80,7 @@ class LocalBodyStore:
         return self._dctx.decompress(path.read_bytes()).decode("utf-8")
 
 
-def _sanitize(component: str) -> str:
+def safe_component(component: str) -> str:
     """Collapse any path-traversal characters to safe tokens."""
     if not component:
         return "_"
@@ -138,4 +138,4 @@ _ = Any  # retained for plugin-store subclasses that may widen types
 _ = _KEY_SEP  # reserved for S3-style stores
 
 
-__all__ = ["BodyStore", "LocalBodyStore", "BodyOffloader"]
+__all__ = ["BodyStore", "LocalBodyStore", "BodyOffloader", "safe_component"]
