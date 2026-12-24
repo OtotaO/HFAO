@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import gc
 import logging
 import threading
 import time
@@ -49,6 +50,7 @@ log = logging.getLogger(__name__)
 _BATCH_MAX_AGE_S = 2.0
 _RETRY_DELAYS_S = (0.1, 0.5, 2.0)
 _STOP_DRAIN_DEADLINE_S = 10.0
+_GC_THRESHOLD = (50_000, 20, 20)
 
 
 class IngestWriter:
@@ -423,6 +425,12 @@ def granian_app() -> Starlette:
     # Drain and stop the writer when the worker shuts down: the ASGI
     # lifespan shutdown is the normal path, atexit the fallback.
     atexit.register(writer.stop)
+    # Collector pauses land on requests (§14.3 p99). Everything built so far
+    # lives as long as the worker, so keep it out of later collections; spans
+    # are acyclic and freed by reference count, so collect far less often.
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(*_GC_THRESHOLD)
     return create_app(
         backend=backend,
         buffer=buffer,

@@ -68,6 +68,20 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# A literal every match of the pattern must contain. A substring test costs far
+# less than a regex scan, and most bodies hold none of these (§14.3 ingest
+# budget). Kinds without such a literal are always scanned.
+_REQUIRED_LITERAL: dict[str, str] = {
+    "anthropic_key": "sk-ant-api03-",
+    "openai_key": "sk-",
+    "aws_key": "AKIA",
+    "email": "@",
+    "ssn": "-",
+    "phone": "+",
+    "ip": ".",
+}
+
+
 _presidio_warned = False
 
 
@@ -102,6 +116,8 @@ class Redactor:
         out = text
         for kind, pat in _PATTERNS:
             if kind not in self.config.builtin_kinds:
+                continue
+            if _REQUIRED_LITERAL.get(kind, "") not in out:
                 continue
             handler = self._sub_cc if kind == "cc" else self._replacement
             out = pat.sub(_Repl(handler, kind), out)

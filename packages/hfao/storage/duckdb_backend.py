@@ -22,8 +22,11 @@ from hfao.storage import _sql_guard as guard
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
-# Rows per column-wise bulk INSERT statement.
-_BULK_CHUNK_ROWS = 10_000
+# Rows per column-wise bulk INSERT statement. DuckDB converts the bound lists
+# while holding the GIL: a 10,000-row statement stalled every other thread
+# (the ingest request handler included) for ~0.5 s. Small chunks bound each
+# stall to ~15 ms at the same throughput (§14.3).
+_BULK_CHUNK_ROWS = 200
 
 # §6.2 read-only surface. PRAGMA is not offered: it cannot be scoped by the
 # CTE rewrite (and never executed successfully behind it).
@@ -100,8 +103,8 @@ class DuckDBBackend:
         ``executemany`` issues one statement per row (~100 rows/s), far below
         the §14.3 ingest budget. Rows are de-duplicated on the table's
         primary key first (DuckDB refuses to touch one key twice in a single
-        statement), then written as multi-row VALUES chunks in one
-        transaction.
+        statement), then staged in column-wise chunks and upserted once, all
+        in one transaction.
         """
         if not rows:
             return 0
