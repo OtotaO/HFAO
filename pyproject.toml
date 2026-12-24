@@ -7,7 +7,8 @@ requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = [
     "msgspec>=0.18.0",
-    "duckdb>=1.1.0",
+    # Below 1.2 list_traces fails; on 2.x the Parquet export does.
+    "duckdb>=1.2.0,<2",
     "clickhouse-connect>=0.7.0",
     "opentelemetry-api>=1.25.0",
     "opentelemetry-sdk>=1.25.0",
@@ -18,8 +19,8 @@ dependencies = [
     "httpx>=0.27.0",
     "redis>=5.0.0",
     # fastmcp 4 requires mcp 2, with which Gradio starts the cockpit without its
-    # MCP server (SPEC §10.4).
-    "fastmcp>=0.1.0,<4",
+    # MCP server (SPEC §10.4). Older than 2.12 fails to import.
+    "fastmcp>=2.12.0,<4",
     "uvicorn>=0.30.0",
     "pydantic>=2.0.0",
     # Imported directly by packages/hfao; previously only present as
