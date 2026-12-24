@@ -77,6 +77,8 @@ _OI_KIND_TO_TYPE: dict[str, ObservationType] = {
 
 _OTEL_MODEL_PARAM_KEYS = {
     "gen_ai.system": "system",
+    # Renamed upstream; when both are present the newer name wins (last write).
+    "gen_ai.provider.name": "system",
     "gen_ai.request.temperature": "temperature",
     "gen_ai.request.top_p": "top_p",
     "gen_ai.request.top_k": "top_k",
@@ -346,11 +348,67 @@ def _empty_cost() -> CostBreakdown:
 
 
 # ---- OTel GenAI mapping (§5.2) ----
+#
+# The GenAI conventions were renamed more than once and frameworks still emit
+# older generations. Newest name first; the first one present wins. Without the
+# older names those spans ingest "successfully" with zero tokens and no content.
+
+_INPUT_TOKEN_KEYS = (
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.prompt_tokens",
+    "llm.usage.prompt_tokens",
+)
+_OUTPUT_TOKEN_KEYS = (
+    "gen_ai.usage.output_tokens",
+    "gen_ai.usage.completion_tokens",
+    "llm.usage.completion_tokens",
+)
+_TOTAL_TOKEN_KEYS = ("gen_ai.usage.total_tokens", "llm.usage.total_tokens")
+# OpenLLMetry names the operation here instead of in gen_ai.operation.name.
+_OPERATION_KEYS = ("gen_ai.operation.name", "llm.request.type")
+_OPERATION_ALIASES = {"completion": "text_completion", "embedding": "embeddings"}
+
+
+def _first(attrs: dict[str, Any], keys: tuple[str, ...]) -> Any:  # noqa: ANN401
+    return next((attrs[k] for k in keys if attrs.get(k) is not None), None)
+
+
+def _indexed_messages(attrs: dict[str, Any], prefix: str) -> str | None:
+    """Rebuild messages from OpenLLMetry's ``<prefix>.<i>.role/.content`` keys."""
+    found: dict[int, dict[str, Any]] = {}
+    for key, value in attrs.items():
+        if not key.startswith(prefix + "."):
+            continue
+        index, _, name = key[len(prefix) + 1 :].partition(".")
+        if index.isdigit() and name in ("role", "content"):
+            found.setdefault(int(index), {})[name] = value
+    if not found:
+        return None
+    return json.dumps([found[i] for i in sorted(found)], default=str)
+
+
+def _legacy_content(span: Span, kind: str) -> str | None:
+    """Prompt/completion text from the pre-``*.messages`` generations.
+
+    ``kind`` is ``"prompt"`` or ``"completion"``: a flat ``gen_ai.<kind>``
+    attribute, indexed attributes, or a ``gen_ai.content.<kind>`` span event.
+    """
+    key = f"gen_ai.{kind}"
+    if span.attributes.get(key) is not None:
+        return _to_str_or_none(span.attributes[key])
+    indexed = _indexed_messages(span.attributes, key)
+    if indexed is not None:
+        return indexed
+    for ev in span.events:
+        if ev.name == f"gen_ai.content.{kind}" and ev.attributes.get(key) is not None:
+            return _to_str_or_none(ev.attributes[key])
+    return None
 
 
 def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
     attrs = span.attributes
-    op_name = _to_str_or_none(attrs.get("gen_ai.operation.name")) or span.name
+    op_name = _to_str_or_none(_first(attrs, _OPERATION_KEYS)) or span.name
+    op_name = _OPERATION_ALIASES.get(op_name, op_name)
     obs_type: ObservationType = _OTEL_OP_TO_TYPE.get(op_name, "SPAN")
     model = _to_str_or_none(
         attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model")
@@ -362,11 +420,11 @@ def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
             model_params[canonical_key] = _to_str_or_none(attrs[otel_key]) or ""
 
     usage = TokenUsage(
-        prompt_tokens=_to_int(attrs.get("gen_ai.usage.input_tokens")),
-        completion_tokens=_to_int(attrs.get("gen_ai.usage.output_tokens")),
+        prompt_tokens=_to_int(_first(attrs, _INPUT_TOKEN_KEYS)),
+        completion_tokens=_to_int(_first(attrs, _OUTPUT_TOKEN_KEYS)),
         cache_read_tokens=_to_int(attrs.get("gen_ai.usage.cache_read.input_tokens")),
         cache_creation_tokens=_to_int(attrs.get("gen_ai.usage.cache_creation.input_tokens")),
-        total_tokens=_to_int(attrs.get("gen_ai.usage.total_tokens")),
+        total_tokens=_to_int(_first(attrs, _TOTAL_TOKEN_KEYS)),
     )
     if usage.total_tokens == 0 and (usage.prompt_tokens or usage.completion_tokens):
         usage = TokenUsage(
@@ -377,8 +435,12 @@ def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
             total_tokens=usage.prompt_tokens + usage.completion_tokens,
         )
 
-    input_json = _to_str_or_none(attrs.get("gen_ai.input.messages"))
-    output_json = _to_str_or_none(attrs.get("gen_ai.output.messages"))
+    input_json = _to_str_or_none(attrs.get("gen_ai.input.messages")) or _legacy_content(
+        span, "prompt"
+    )
+    output_json = _to_str_or_none(attrs.get("gen_ai.output.messages")) or _legacy_content(
+        span, "completion"
+    )
 
     tool_calls = _collect_otel_tool_calls(attrs)
     tool_call_names = [tc.name for tc in tool_calls]
