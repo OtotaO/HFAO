@@ -95,8 +95,9 @@ def run_once(
 
     bodies_pruned = 0
     if bodies_root is not None:
+        known = control.project_ids() | backend.project_ids()
         bodies_pruned = _prune_bodies(
-            Path(bodies_root), started, _body_dir_days(control, all_policies, only_project)
+            Path(bodies_root), started, _body_dir_days(all_policies, known, only_project)
         )
 
     return RetentionResult(
@@ -109,15 +110,15 @@ def run_once(
 
 
 def _body_dir_days(
-    control: ControlPlane, policies: list[dict[str, Any]], only_project: str | None
+    policies: list[dict[str, Any]], known_projects: set[str], only_project: str | None
 ) -> dict[str, int]:
     """Body directory name → ``bodies_days``.
 
     Directories carry the path-safe form of the project id, so ``org/app``
     lives in ``org_app``. When several projects share one directory the
-    longest retention wins, and "keep" (0, disabled, or a project ``org_app``
-    with no policy) beats any number of days: pruning must never delete what
-    another project keeps.
+    longest retention wins, and "keep" (0, disabled, or a project without a
+    policy, registered or only ingested) beats any number of days: pruning
+    must never delete what another project keeps.
     """
     by_dir: dict[str, int] = {}
     selected: set[str] = set()
@@ -130,19 +131,8 @@ def _body_dir_days(
         previous = by_dir.get(name, days)
         by_dir[name] = max(previous, days) if previous > 0 and days > 0 else 0
     policy_ids = {str(p["project_id"]) for p in policies}
-    return {
-        name: days
-        for name, days in by_dir.items()
-        if name in selected and (name in policy_ids or not _project_exists(control, name))
-    }
-
-
-def _project_exists(control: ControlPlane, project_id: str) -> bool:
-    try:
-        control.get_project(project_id)
-    except KeyError:
-        return False
-    return True
+    kept = {safe_component(pid) for pid in known_projects - policy_ids}
+    return {n: days for n, days in by_dir.items() if n in selected and n not in kept}
 
 
 def _prune_bodies(root: Path, now: datetime, days_by_dir: dict[str, int]) -> int:

@@ -233,3 +233,24 @@ def test_bodies_of_a_slashed_project_id_are_pruned(
     assert body.exists()
     control.upsert_retention_policy(project_id="org_app", bodies_days=7)
     assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 1
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_shared_body_directory_of_a_project_without_policy_is_kept(
+    backend: DuckDBBackend, control: ControlPlane, tmp_path: Path, registered: bool
+) -> None:
+    """``a/b_c`` and ``a_b/c`` both store bodies under ``a_b_c``."""
+    root = tmp_path / "bodies"
+    old = root / "a_b_c" / "t" / "o-input.txt"
+    old.parent.mkdir(parents=True)
+    old.write_text("x")
+    long_ago = _ANCHOR.timestamp() - 30 * 86_400
+    os.utime(old, (long_ago, long_ago))
+    _project(control, "a/b_c")
+    control.upsert_retention_policy(project_id="a/b_c", bodies_days=5)
+    if registered:
+        _project(control, "a_b/c")
+    else:
+        backend.write_events([_obs("a_b/c", "o", age_days=30)])
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 0
+    assert old.exists()
