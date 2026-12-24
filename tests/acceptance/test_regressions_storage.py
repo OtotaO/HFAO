@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import msgspec
@@ -680,3 +681,41 @@ def test_bulk_write_mixed_maps_and_duplicate_keys() -> None:
     assert trace0["o0"].name == "replaced"
     assert trace0["o50"].metadata == {}
     assert {o.observation_id: o for o in b.get_trace("p1", "t1")}["o1"].metadata == {"k": "1"}
+
+
+def test_search_returns_one_whole_trace_row_per_trace() -> None:
+    """§9.2 ``search_traces -> list[TraceSummary]``: a chatty trace used to
+    fill the limit with one row per matching span."""
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+
+    def _span(trace: str, i: int, name: str, status: Any = "ok") -> Observation:
+        return Observation(
+            project_id="p",
+            trace_id=trace,
+            observation_id=f"{trace}-{i}",
+            name=name,
+            type="SPAN",
+            status=status,
+            start_time=now + timedelta(seconds=i),
+            ingested_at=now,
+        )
+
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    try:
+        backend.write_events(
+            [
+                *(_span("chatty", i, "needle") for i in range(10, 20)),
+                _span("chatty", 20, "other", "error"),
+                _span("quiet", 1, "needle"),
+                _span("miss", 2, "other"),
+            ]
+        )
+        rows = backend.search_traces_text("p", "NEEDLE", limit=2)
+        listed = {r["trace_id"]: r for r in backend.list_traces("p")}
+    finally:
+        backend.close()
+    assert [r["trace_id"] for r in rows] == ["chatty", "quiet"]
+    assert rows[0]["span_count"] == 11
+    assert rows[0]["has_error"] is True
+    assert rows == [listed["chatty"], listed["quiet"]]

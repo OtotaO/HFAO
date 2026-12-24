@@ -251,14 +251,27 @@ class ClickHouseBackend:
     def search_traces_text(
         self, project_id: str, query: str, limit: int = 50
     ) -> list[dict[str, Any]]:
+        """One row per matching trace; see the DuckDB backend (§9.2)."""
         sql = """
-        SELECT DISTINCT trace_id, name, start_time
-        FROM events FINAL
-        WHERE project_id = %(p)s
-          AND (positionCaseInsensitive(input, %(q)s) > 0
-               OR positionCaseInsensitive(output, %(q)s) > 0
-               OR positionCaseInsensitive(name, %(q)s) > 0)
-        ORDER BY start_time DESC
+        SELECT trace_id,
+               min(start_time) AS first_start,
+               max(coalesce(end_time, start_time)) AS last_end,
+               count() AS span_count,
+               sum(total_tokens) AS total_tokens,
+               sum(total_cost_usd) AS total_cost_usd,
+               max(status = 'error') AS has_error,
+               any(session_id) AS session_id,
+               any(user_id) AS user_id
+        FROM (
+            SELECT *, (positionCaseInsensitive(input, %(q)s) > 0
+                       OR positionCaseInsensitive(output, %(q)s) > 0
+                       OR positionCaseInsensitive(name, %(q)s) > 0) AS is_hit
+            FROM events FINAL
+            WHERE project_id = %(p)s
+        ) AS events
+        GROUP BY trace_id
+        HAVING max(is_hit) = 1
+        ORDER BY maxIf(start_time, is_hit) DESC, trace_id
         LIMIT %(limit)s
         """
         with self._lock:
@@ -266,7 +279,10 @@ class ClickHouseBackend:
                 sql, parameters={"p": project_id, "q": query, "limit": limit}
             )
         cols = list(res.column_names)
-        return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
+        rows = [dict(zip(cols, r, strict=True)) for r in res.result_rows]
+        for d in rows:
+            d["has_error"] = bool(d.get("has_error", 0))
+        return rows
 
     def get_causal_edges(self, project_id: str, trace_id: str) -> list[CausalEdge]:
         sql = (

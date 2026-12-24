@@ -231,21 +231,39 @@ class DuckDBBackend:
     def search_traces_text(
         self, project_id: str, query: str, limit: int = 50
     ) -> list[dict[str, Any]]:
+        """Traces with a matching span, most recent match first (§9.2).
+
+        One row per trace, with the same columns as :meth:`list_traces`
+        computed over the whole trace.
+        """
         # Keyword match on the literal query: escape the escape char first,
         # then LIKE wildcards, so '%' / '_' match themselves (§9.2).
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{escaped}%"
         sql = """
-        SELECT DISTINCT trace_id, name, start_time
-        FROM events_current
-        WHERE project_id = ?
-          AND (input ILIKE ? ESCAPE '\\' OR output ILIKE ? ESCAPE '\\'
-               OR name ILIKE ? ESCAPE '\\')
-        ORDER BY start_time DESC
+        SELECT trace_id,
+               min(start_time) AS first_start,
+               max(coalesce(end_time, start_time)) AS last_end,
+               count() AS span_count,
+               sum(total_tokens) AS total_tokens,
+               sum(total_cost_usd) AS total_cost_usd,
+               bool_or(status = 'error') AS has_error,
+               any_value(session_id) AS session_id,
+               any_value(user_id) AS user_id
+        FROM (
+            SELECT *, coalesce(input ILIKE ? ESCAPE '\\', false)
+                      OR coalesce(output ILIKE ? ESCAPE '\\', false)
+                      OR name ILIKE ? ESCAPE '\\' AS is_hit
+            FROM events_current
+            WHERE project_id = ?
+        )
+        GROUP BY trace_id
+        HAVING bool_or(is_hit)
+        ORDER BY max(start_time) FILTER (WHERE is_hit) DESC, trace_id
         LIMIT ?
         """
         with self._lock:
-            cur = self._con.execute(sql, [project_id, like, like, like, limit])
+            cur = self._con.execute(sql, [like, like, like, project_id, limit])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
