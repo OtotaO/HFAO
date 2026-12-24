@@ -53,6 +53,11 @@ its SPEC section in the commit body. By area:
   the batch, and malformed JSON strings no longer fail the request with a 500;
   OpenInference messages keep their tool calls and text parts; cheaper
   redaction, smaller write chunks and a frozen start-up heap cut p99 latency.
+- **Dependencies, second audit** — locked packages with published
+  vulnerabilities moved to fixed releases, and the Python images to 3.13. Left
+  over: one Pillow advisory with no fix, plus Pillow, filelock and dnspython
+  on Python 3.10, which their fixed releases no longer support. `fastmcp` is
+  capped below 4: with it, the cockpit started without its MCP server.
 - **Storage and routing, second audit (§6.4, §9.2, Q-19)** — `search_traces`
   returns one summary per trace instead of one row per matching span; every
   subscription glob (`*_per_hour`, not only a trailing `*`) is delivered;
