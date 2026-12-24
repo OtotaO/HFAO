@@ -173,12 +173,28 @@ def _has_prefix(attrs: dict[str, Any], prefix: str) -> bool:
     return any(k.startswith(prefix) for k in attrs)
 
 
+# Largest value every backend can store: DuckDB ``INTEGER`` and ClickHouse
+# ``UInt32`` (§4.2, §4.3) both hold 0..2^31-1. One value outside the range
+# fails the whole write batch, so it must not leave the normalizer.
+_INT_MAX = 2**31 - 1
+
+
+def _storable_int(v: int) -> int | None:
+    return v if 0 <= v <= _INT_MAX else None
+
+
+def _clean_text(s: str) -> str:
+    """Replace lone surrogates (``json.loads`` can produce them; UTF-8 can't
+    encode them, so the buffer would reject the whole request)."""
+    return s if s.isascii() else s.encode("utf-8", "replace").decode("utf-8")
+
+
 def _to_int(v: Any) -> int:
     """Coerce an OTLP token-count attribute to a non-negative int.
 
     Malformed values ('lots', NaN, a list, ...) become 0 instead of
     failing the whole export batch. Accepted inputs keep their previous
-    value (floats truncate: 12.5 → 12).
+    value (floats truncate: 12.5 → 12). Values no backend can store become 0.
     """
     out: int
     if isinstance(v, bool | int):
@@ -197,13 +213,13 @@ def _to_int(v: Any) -> int:
             out = int(f) if math.isfinite(f) else 0
     else:
         return 0
-    return out if out > 0 else 0
+    return _storable_int(out) or 0
 
 
 def _to_str_or_none(v: Any) -> str | None:
     if v is None:
         return None
-    return v if isinstance(v, str) else json.dumps(v)
+    return _clean_text(v) if isinstance(v, str) else json.dumps(v)
 
 
 def _ids(span: Span, *, default_project_id: str) -> tuple[str, str, str]:
@@ -234,7 +250,11 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
     )
     start = span.start_time
     end = span.end_time
-    duration = int((end - start).total_seconds() * 1000) if end is not None else None
+    # Unknown rather than wrong when the clock values make no storable duration
+    # (end before start, or an unset start of 1970); both timestamps are kept.
+    duration = (
+        _storable_int(int((end - start).total_seconds() * 1000)) if end is not None else None
+    )
     status: str = span.status
     status_message = span.status_message
     session_id = _resolve_session_id(span.attributes, span.resource_attributes)
@@ -288,8 +308,8 @@ def _prompt_fields(span: Span) -> tuple[str | None, int | None, str | None]:
     raw_version = _get("hfao.prompt.version")
     version: int | None
     try:
-        version = int(raw_version) if raw_version is not None else None
-    except (TypeError, ValueError):
+        version = _storable_int(int(raw_version)) if raw_version is not None else None
+    except (TypeError, ValueError, OverflowError):
         version = None
     return (
         _to_str_or_none(_get("hfao.prompt.name")),
@@ -325,12 +345,12 @@ def _extract_metadata(attrs: dict[str, Any]) -> dict[str, str]:
             parsed: Any = json.loads(raw)
             if isinstance(parsed, dict):
                 for k, v in cast("dict[Any, Any]", parsed).items():
-                    md[str(k)] = _to_str_or_none(v) or ""
+                    md[_clean_text(str(k))] = _to_str_or_none(v) or ""
         except json.JSONDecodeError:
             md["metadata"] = raw
     elif isinstance(raw, dict):
         for k, v in cast("dict[Any, Any]", raw).items():
-            md[str(k)] = _to_str_or_none(v) or ""
+            md[_clean_text(str(k))] = _to_str_or_none(v) or ""
     for k in ("a2a.task_id", "a2a.agent_card_url"):
         if k in attrs:
             md[k] = _to_str_or_none(attrs[k]) or ""
@@ -374,7 +394,7 @@ def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
             completion_tokens=usage.completion_tokens,
             cache_read_tokens=usage.cache_read_tokens,
             cache_creation_tokens=usage.cache_creation_tokens,
-            total_tokens=usage.prompt_tokens + usage.completion_tokens,
+            total_tokens=_to_int(usage.prompt_tokens + usage.completion_tokens),
         )
 
     input_json = _to_str_or_none(attrs.get("gen_ai.input.messages"))
@@ -439,14 +459,14 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
             parsed_inv: Any = json.loads(invocation)
             if isinstance(parsed_inv, dict):
                 model_params = {
-                    str(k): _to_str_or_none(v) or ""
+                    _clean_text(str(k)): _to_str_or_none(v) or ""
                     for k, v in cast("dict[Any, Any]", parsed_inv).items()
                 }
         except json.JSONDecodeError:
             model_params = {"raw": invocation}
     elif isinstance(invocation, dict):
         model_params = {
-            str(k): _to_str_or_none(v) or ""
+            _clean_text(str(k)): _to_str_or_none(v) or ""
             for k, v in cast("dict[Any, Any]", invocation).items()
         }
 
@@ -463,7 +483,7 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
             completion_tokens=usage.completion_tokens,
             cache_read_tokens=usage.cache_read_tokens,
             cache_creation_tokens=usage.cache_creation_tokens,
-            total_tokens=usage.prompt_tokens + usage.completion_tokens,
+            total_tokens=_to_int(usage.prompt_tokens + usage.completion_tokens),
         )
 
     input_val = _to_str_or_none(attrs.get("input.value"))
@@ -516,11 +536,62 @@ def _reconstruct_oi_messages(attrs: dict[str, Any], *, prefix: str) -> str | Non
     for i in sorted(indices):
         msg_prefix = f"{prefix}.{i}.message"
         role = attrs.get(f"{msg_prefix}.role")
-        content = attrs.get(f"{msg_prefix}.content")
-        messages.append(
-            {"role": _to_str_or_none(role) or "", "content": _to_str_or_none(content) or ""}
-        )
+        content = _to_str_or_none(attrs.get(f"{msg_prefix}.content"))
+        if content is None:
+            content = _oi_text_parts(attrs, msg_prefix)
+        message: dict[str, Any] = {
+            "role": _to_str_or_none(role) or "",
+            "content": content,
+        }
+        tool_calls = _oi_message_tool_calls(attrs, msg_prefix)
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        messages.append(message)
     return json.dumps(messages) if messages else None
+
+
+def _oi_indices(attrs: dict[str, Any], prefix: str) -> list[int]:
+    """Sorted ``i`` of the flattened ``{prefix}.{i}.…`` attributes."""
+    found: set[int] = set()
+    for k in attrs:
+        if k.startswith(prefix + "."):
+            idx = k[len(prefix) + 1 :].partition(".")[0]
+            if idx.isdigit():
+                found.add(int(idx))
+    return sorted(found)
+
+
+def _oi_text_parts(attrs: dict[str, Any], msg_prefix: str) -> str:
+    """Text of a multi-part message (OpenInference ``message.contents``)."""
+    base = f"{msg_prefix}.contents"
+    parts = (
+        _to_str_or_none(attrs.get(f"{base}.{i}.message_content.text"))
+        for i in _oi_indices(attrs, base)
+    )
+    return "\n".join(p for p in parts if p)
+
+
+def _oi_message_tool_calls(
+    attrs: dict[str, Any], msg_prefix: str
+) -> list[dict[str, Any]]:
+    """``message.tool_calls`` (§5.3), nested as OpenInference flattens them."""
+    out: list[dict[str, Any]] = []
+    base = f"{msg_prefix}.tool_calls"
+    for i in _oi_indices(attrs, base):
+        p = f"{base}.{i}.tool_call"
+        name = _to_str_or_none(attrs.get(f"{p}.function.name"))
+        if not name:
+            continue
+        out.append(
+            {
+                "id": _to_str_or_none(attrs.get(f"{p}.id")) or "",
+                "function": {
+                    "name": name,
+                    "arguments": _to_str_or_none(attrs.get(f"{p}.function.arguments")) or "",
+                },
+            }
+        )
+    return out
 
 
 def _collect_openinference_tool_calls(attrs: dict[str, Any]) -> list[ToolCall]:

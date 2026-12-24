@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -1325,3 +1325,104 @@ def test_writer_loop_commits_after_successful_flush(redis_url: str) -> None:
     assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
     pending: Any = buf._client.xpending(buf._stream, buf._group)  # pyright: ignore[reportPrivateUsage]
     assert int(pending["pending"]) == 0
+
+
+# ---- values no backend column can hold (§4.2, §7.2) -------------------------
+
+
+@pytest.mark.parametrize(
+    ("attributes", "start_offset_s"),
+    [
+        ({"gen_ai.usage.input_tokens": 2**31}, 0),
+        ({"gen_ai.usage.input_tokens": "1" + "0" * 30}, 0),
+        ({"gen_ai.usage.input_tokens": 2**31 - 1, "gen_ai.usage.output_tokens": 9}, 0),
+        ({"hfao.prompt.version": 2**40}, 0),
+        ({"hfao.prompt.version": "9" * 30}, 0),
+        ({}, 40 * 86_400),
+        ({}, -5),
+        ({"metadata": '{"k\\ud800": "\\ud800"}'}, 0),
+        ({"openinference.span.kind": "LLM", "llm.invocation_parameters": '{"a": "\\ud800"}'}, 0),
+    ],
+)
+def test_unstorable_values_do_not_sink_the_batch(
+    attributes: dict[str, object], start_offset_s: int
+) -> None:
+    """One odd span used to 500 the request, or dead-letter every span with it."""
+    end = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    odd = Span(
+        trace_id="t",
+        span_id="odd",
+        name="chat",
+        start_time=end - timedelta(seconds=start_offset_s),
+        end_time=end,
+        attributes={"gen_ai.operation.name": "chat", **attributes},
+    )
+    good = Span(trace_id="t", span_id="good", name="x", start_time=end, end_time=end)
+    buffer = MemoryBuffer()
+    buffer.put([*normalize_mod.normalize(odd), *normalize_mod.normalize(good)], [])
+    observations, _ = buffer.drain(timeout=0.1)
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    try:
+        backend.write_events(observations)
+        stored = {o.observation_id: o for o in backend.get_trace("default", "t")}
+    finally:
+        backend.close()
+    assert set(stored) == {"odd", "good"}
+    if start_offset_s:
+        assert stored["odd"].duration_ms is None
+
+
+def test_openinference_messages_keep_tool_calls_and_text_parts() -> None:
+    """§5.3: ``message.{role,content,tool_calls}`` is reconstructed."""
+    call = "message.tool_calls.0.tool_call"
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    attributes: dict[str, Any] = {
+        "openinference.span.kind": "LLM",
+        "llm.input_messages.0.message.role": "assistant",
+        f"llm.input_messages.0.{call}.id": "c1",
+        f"llm.input_messages.0.{call}.function.name": "weather",
+        f"llm.input_messages.0.{call}.function.arguments": '{"to": "bob@example.com"}',
+        "llm.input_messages.1.message.role": "user",
+        "llm.input_messages.1.message.contents.0.message_content.text": "look",
+        "llm.input_messages.1.message.contents.1.message_content.type": "image",
+        "llm.input_messages.1.message.contents.2.message_content.text": "here",
+        "llm.output_messages.0.message.role": "assistant",
+        f"llm.output_messages.0.{call}.function.name": "search",
+    }
+    span = Span(trace_id="t", span_id="s", name="llm", start_time=now, attributes=attributes)
+    obs = Redactor().redact_observation(normalize(span)[0])
+    assert json.loads(obs.input or "") == [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {"name": "weather", "arguments": '{"to": "[REDACTED:email]"}'},
+                }
+            ],
+        },
+        {"role": "user", "content": "look\nhere"},
+    ]
+    assert json.loads(obs.output or "")[0]["tool_calls"][0]["function"]["name"] == "search"
+    assert obs.tool_call_names == ["search"]  # calls made by this span only
+
+
+def test_redaction_prefilter_never_changes_the_result() -> None:
+    """The literal precheck is an optimisation: same output as scanning always."""
+    import hfao.ingest.redact as redact_mod
+
+    pieces = [
+        "sk-ant-api03-" + "a" * 95, "sk-proj-" + "b" * 24, "AKIA" + "A1" * 8,
+        "bob@example.com", "123-45-6789", "4111 1111 1111 1111", "4111111111111111",
+        "+14155551212", "10.0.0.12", "plain text", "a-b", "x@y", "1.2", "+", "",
+    ]  # fmt: skip
+    texts = [*pieces, *(f"{a} {b}" for a in pieces for b in pieces)]
+    kinds = {k for k, _ in redact_mod._PATTERNS}  # pyright: ignore[reportPrivateUsage]
+    for hash_only in (False, True):
+        redactor = Redactor(RedactionConfig(builtin_kinds=kinds, hash_only=hash_only))
+        fast = [redactor.redact_text(t) for t in texts]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(redact_mod, "_REQUIRED_LITERAL", {})
+            assert [redactor.redact_text(t) for t in texts] == fast
