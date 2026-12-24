@@ -222,6 +222,42 @@ def test_get_causal_attribution_returns_replay_flag(
     assert "confidence" in top
 
 
+def test_failure_and_comparison_surfaces(server_url: str, env: Env) -> None:
+    """§9.2 ``list_decisive_errors``, ``compare_runs`` and ``explain_failure``."""
+
+    async def go() -> tuple[Any, Any, Any, Any]:
+        async with _client(server_url, env.key_a) as client:
+            window = {"project": env.project_a, "since": "3650d"}
+            found = await client.call_tool("list_decisive_errors", window)
+            none = await client.call_tool(
+                "list_decisive_errors", {**window, "min_confidence": 0.9}
+            )
+            compared = await client.call_tool(
+                "compare_runs",
+                {"project": env.project_a, "trace_id_a": "t1", "trace_id_b": "SECRET_B"},
+            )
+            prompt = await client.get_prompt(
+                "explain_failure", {"project": env.project_a, "trace_id": "t1"}
+            )
+            return (
+                found.structured_content,
+                none.structured_content,
+                compared.structured_content,
+                prompt,
+            )
+
+    found, none, compared, prompt = _run(go())
+    [error] = found["result"]
+    assert (error["trace_id"], error["confidence"]) == ("t1", 0.82)
+    assert none["result"] == []
+    assert compared["a"]["span_count"] == 1
+    assert compared["a"]["total_tokens"] == 42
+    assert compared["a"]["has_error"] is True
+    assert compared["b"]["span_count"] == 0  # another project's trace stays hidden
+    text = str(prompt.messages[0].content)
+    assert "t1" in text and "hypotheses" in text.lower()
+
+
 def test_score_observation_blocked_in_readonly(env: Env) -> None:
     read_only = HFAOConfig(mcp_read_only=True)
     app = build_asgi_app(read_only, env.backend, env.control)
