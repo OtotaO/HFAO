@@ -144,7 +144,13 @@ client-supplied project id. *(read)* SPEC §16 Q-22 (pending).
 ### Cost is never derived
 
 OTLP-ingested observations always have zero cost; there is no price table.
-See [Cost](cost.md).
+See [Cost](cost.md). SPEC §16 Q-43 (pending).
+
+### Dead-lettered batches are not read back
+
+When a batch still fails after its retries, all of it (up to 10,000
+observations) goes to `dead-letter/` or `hfao:dlq`, and no command writes it
+back. SPEC §16 Q-44 (pending).
 
 ### Other gaps
 
@@ -152,7 +158,10 @@ See [Cost](cost.md).
 - The MCP `_meta` trace-context fallback patch is a stub. *(read)* SPEC §16
   Q-40 (pending).
 - `HFAO_REDACTION_PROFILE` has no effect; the `ip` pattern is off by default
-  (`server at 10.0.0.12` passed through unredacted).
+  (`server at 10.0.0.12` passed through unredacted). `user_id`, `tags`, `name`
+  and `session_id` are never redacted. SPEC §16 Q-46 (pending).
+- A `RERANKER` span is stored as a plain `RETRIEVAL`, without the metadata flag
+  SPEC §5.3 mentions. SPEC §16 Q-45 (pending).
 - There is no Prometheus counter for backpressure (SPEC §7.3). *(read)* SPEC
   §16 Q-24 (pending).
 - `/v1/logs` acknowledges `gen_ai.*.message` log events and discards them.
@@ -176,6 +185,22 @@ edges between the same pair of observations collapse to one on write. Six
 edges were returned by the pipeline and five were read back. See
 [Causal attribution](causal/index.md#reading-edges). SPEC §16 Q-30 (pending);
 re-run semantics are Q-31 (pending).
+
+### Counterfactual replay does not run on ingested traces
+
+The drivers and `replay_supported` read `metadata["framework"]` and a resume
+key (`langgraph.thread_id`, `openai_agents.run_state`,
+`claude_agent_sdk.session_id`). No HFAO extra and no part of ingest writes
+them: spans exported under `langgraph_extra.using_thread` arrived with empty
+metadata. Stage 2 runs only on observations that carry those keys because your
+own code set them, and with a driver you registered. SPEC §16 Q-42 (pending).
+
+### Filtered trace lists summarise the matching spans only
+
+`list_traces` with a `where` filter counts spans, tokens, cost and errors over
+the spans that match, not over the whole trace: `status = 'ok'` lists a failing
+trace as error-free. This affects the MCP tool and the cockpit's Traces tab.
+SPEC §16 Q-41 (pending).
 
 ### Eval runs are not stored
 
@@ -247,11 +272,11 @@ are not part of `uv run pytest tests/acceptance` or CI.
 The ingest sender parses the protobuf `ExportTraceServiceResponse` that
 `/v1/traces` returns (SPEC §5.1). An earlier revision of this page said the
 gate failed because `tests/perf/test_perf_ingest.py` still read a JSON
-`{"accepted": N}` body; that reader is gone. A 10-second run
-(`HFAO_PERF_DURATION_S=10 uv run pytest tests/perf -m perf`) passed all three
-gates: ingest p99 48.9 ms with 50,000/50,000 spans persisted, Causal Stage 1
-worst 0.072 s, Trace detail worst 100 ms. The spec's ingest duration is 60 s;
-that full duration was not run here.
+`{"accepted": N}` body; that reader is gone. At the spec's full 60 seconds on a 4-CPU container, the
+ingest gate passed four runs out of four with p99 between 54.6 and 57.8 ms and
+300,000/300,000 spans persisted each time; Causal Stage 1 took 0.079 s at worst
+and Trace detail 68 ms. The load generator shares the machine with the server,
+so the numbers move with the hardware.
 
 ## Not published
 
@@ -283,3 +308,8 @@ what the code already does, and each waits on a ruling in
 | Q-38 | Example drift | [Framework coverage](#framework-coverage) |
 | Q-39 | Cockpit authentication | [The cockpit has no authentication](#the-cockpit-has-no-authentication) |
 | Q-40 | MCP `_meta` propagation | [Other gaps](#other-gaps) |
+| Q-41 | `list_traces` totals under a filter | [Filtered trace lists](#filtered-trace-lists-summarise-the-matching-spans-only) |
+| Q-42 | Who writes the replay metadata | [Counterfactual replay](#counterfactual-replay-does-not-run-on-ingested-traces) |
+| Q-43 | Cost of ingested spans | [Cost is never derived](#cost-is-never-derived) |
+| Q-44 | Dead-letter granularity and replay | [Dead-lettered batches](#dead-lettered-batches-are-not-read-back) |
+| Q-45, Q-46 | Reranker flag, redaction profile and scope | [Other gaps](#other-gaps) |

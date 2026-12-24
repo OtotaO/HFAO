@@ -205,8 +205,8 @@ read anywhere in the code; the attribute names above are accepted regardless.
 | span name | `name` |
 | `input.value` | `input` |
 | `output.value` | `output` |
-| `llm.input_messages.{i}.message.{role,content}` | `input`, rebuilt as a JSON list, when `input.value` is absent |
-| `llm.output_messages.{i}.message.{role,content}` | `output`, same rule |
+| `llm.input_messages.{i}.message.{role,content,tool_calls}` | `input`, rebuilt as a JSON list, when `input.value` is absent |
+| `llm.output_messages.{i}.message.{role,content,tool_calls}` | `output`, same rule |
 | `llm.model_name` | `model` |
 | `llm.invocation_parameters` (JSON string or map) | `model_parameters` |
 | `llm.token_count.prompt` / `.completion` / `.total` | `usage.prompt_tokens` / `completion_tokens` / `total_tokens` |
@@ -230,16 +230,22 @@ read anywhere in the code; the attribute names above are accepted regardless.
 | `GUARDRAIL` | `GUARDRAIL` |
 | anything else | `SPAN` |
 
-Not mapped: `input.mime_type` / `output.mime_type` are ignored, tool calls
-inside *input* messages are not reconstructed, and a `RERANKER` span is not
-distinguished from a `RETRIEVER` once stored.
+A message with `message.contents` parts instead of `message.content` keeps the
+text parts, joined by newlines; image parts are dropped.
+
+Not mapped: `input.mime_type` / `output.mime_type` are ignored, and a
+`RERANKER` span is not distinguished from a `RETRIEVER` once stored (SPEC §16
+Q-45, pending).
 
 ## Prompt fields
 
 `hfao.prompt.name`, `hfao.prompt.version` and `hfao.prompt.label` (written by
 `hfao.prompt()`) are read from the span's attributes, falling back to the
 resource attributes, into `prompt_name`, `prompt_version` and `prompt_label`.
-A version that is not an integer is stored as `None`.
+A version that is not an integer, or does not fit the column, is stored as
+`None`. Token counts outside 0 to 2,147,483,647 are stored as 0, and
+`duration_ms` is `None` when the two timestamps give a negative or longer
+duration than that column holds; the timestamps themselves are kept.
 
 ## Fields the normalizer never sets
 
@@ -274,8 +280,10 @@ a `Score` on that span:
 
 ## Redaction
 
-`Redactor` runs on every observation's `input`, `output` and `status_message`
-before it reaches the buffer.
+`Redactor` runs on every observation before it reaches the buffer: `input`,
+`output`, `status_message`, tool-call arguments, results and errors, and the
+values of `metadata`, `model_parameters` and `tool_definitions`. Score comments
+and string values are scanned too.
 
 | Kind | Matches | On by default |
 | :-- | :-- | :-- |
@@ -309,8 +317,8 @@ imported there.)
 
 Things to know:
 
-- Only those three fields are scanned. Attributes that land in `metadata`,
-  `model_parameters`, `tool_calls`, `user_id` or `tags` are stored as sent.
+- Everything else (`user_id`, `tags`, `name`, `session_id`, ids) is stored as
+  sent (SPEC §16 Q-46, pending).
 - The ingest app always uses the default `RedactionConfig`. There is no
   per-project redaction setting, and `HFAO_REDACTION_PROFILE` is parsed but has
   no effect. To change the kinds, pass your own `Redactor` to `create_app`.
@@ -330,9 +338,10 @@ unset and a `RedisBuffer` (Redis Streams, stream `hfao:ingest`, consumer group
   **10,000 observations** per flush;
 - writes events and scores to the backend, retrying after **0.1 s, 0.5 s and
   2 s** on failure;
-- after the last retry, hands the batch to the buffer's dead-letter queue: an
-  in-process list for `MemoryBuffer` (lost on exit), or the Redis stream
-  `hfao:dlq` for `RedisBuffer`.
+- after the last retry, dead-letters the whole batch: msgpack files under
+  `dead-letter/` next to the DuckDB file for `MemoryBuffer`, or the Redis stream
+  `hfao:dlq` for `RedisBuffer`. Nothing reads them back yet (SPEC §16 Q-44,
+  pending).
 
 `/v1/traces` and `/v1/logs` return **HTTP 429 with `Retry-After: 1`** when the
 buffer is at least 80% full. There is no Prometheus counter for backpressure;

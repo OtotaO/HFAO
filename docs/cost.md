@@ -9,7 +9,7 @@ HFAO stores a cost per observation and rolls costs up by day (SPEC §8.3).
     of zero**. Costs appear only on observations whose `cost` was set by the
     code that wrote them. The `hfao seed` and `hfao ingest send` demo commands
     attach a made-up cost for exactly that reason; those figures are random
-    numbers, not prices.
+    numbers, not prices. How cost should be derived is SPEC §16 Q-43 (pending).
 
 !!! note "What was run"
     The example below was executed on DuckDB. The ClickHouse materialized view

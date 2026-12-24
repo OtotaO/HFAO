@@ -207,6 +207,10 @@ to resume (for LangGraph, a factory that returns your compiled graph). With no
 driver registered — the default — Stage 2 evaluates nothing, as in the example
 above (`replay_flipped=0`).
 
+Nothing in HFAO writes `metadata["framework"]` or the resume keys the drivers
+need, so Stage 2 does not run on ordinary ingested traces unless your own code
+sets them (SPEC §16 Q-42, pending).
+
 No real driver was executed for these docs; the acceptance tests exercise
 Stage 2 with `DeterministicReplayDriver`, an in-process stub.
 

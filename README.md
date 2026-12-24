@@ -54,7 +54,7 @@ Traces → dataset items → evaluator inputs → scores → monitor triggers �
 |---|---|---|
 | **Causal attribution** ([§8.1](SPEC.md)) | Ranked decisive-error hypotheses per failing trace with confidence + evidence + per-edge `replay_supported` flag. *Hypotheses, not verdicts.* | `hfao.compute.causal` |
 | **Eval engine** ([§8.2](SPEC.md)) | 8 built-in evaluators (`exact_match`, `regex_match`, `json_schema_match`, `levenshtein_ratio`, `llm_judge`, `latency_p95`, `cost_per_call`, `tool_use_correct`) + CI gates + judge calibration | `hfao.compute.eval` |
-| **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot (the 60s refresh worker is not started by any entrypoint yet, §16 Q-28) | `hfao.compute.cost` |
+| **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot (the 60s refresh worker is not started by any entrypoint yet, §16 Q-28; spans ingested over OTLP have zero cost, §16 Q-43) | `hfao.compute.cost` |
 | **NL→SQL monitors** ([§8.4](SPEC.md)) | "Alert when error rate > 5% over 1h" → frozen SQL → threshold breach → webhook | `hfao.compute.monitor` |
 | **Cockpit** ([§10](SPEC.md)) | Single-file Gradio UI: Home, Traces, Trace detail, Live tail, Datasets, Prompts, Evals, Annotations, Monitors, Costs, Insights, Settings, Ask HFAO | `apps/cockpit/cockpit.py` |
 | **MCP server** ([§9](SPEC.md)) | FastMCP Streamable HTTP at `:4319/mcp` — read tools plus role-gated write tools; started separately ([docs/mcp.md](docs/mcp.md)) | `hfao.mcp_server` |
@@ -143,7 +143,7 @@ hfao retention run                  # one-shot pass (no daemon entrypoint yet, �
 
 ## Framework support
 
-**Tier 1 — full acceptance coverage** (replay-supported per §12.2):
+**Tier 1 — full acceptance coverage** (§12.2 plans counterfactual replay for the first three; ingested traces do not carry the metadata it needs yet, §16 Q-42):
 LangGraph · OpenAI Agents SDK · Claude Agent SDK · smolagents · raw LLM SDKs (openai · anthropic · mistral · groq · bedrock · vertex · google-genai)
 
 **Tier 2 — generic harness path** (counterfactual replay unsupported per §12.2):
@@ -188,7 +188,7 @@ This repository is built against [SPEC.md](SPEC.md) v1.0.0:
 |---|---|---|
 | **M1 — Walking skeleton** | `v0.1.0` | ✅ OTLP ingest, DuckDB hot tier, cockpit, MCP `list_traces`/`get_trace`, single-binary deploy |
 | **M2 — Phase 1 feature parity + Experiment primitive** | `v0.5.0` | ✅ Causal attribution · eval engine · cost rollups · monitors · retention · Parquet export · experiment runner with paired statistics. The closed eval-trace loop is operational end-to-end. |
-| **M3 — Phase 2 differentiation** | `v1.0.0` | ✅ Counterfactual replay (Stage 2), Helm chart, Compose shapes, examples · ⏳ deployment shapes not yet runnable end to end (§16 Q-25, Q-26, Q-28) |
+| **M3 — Phase 2 differentiation** | `v1.0.0` | ✅ Counterfactual replay (Stage 2), Helm chart, Compose shapes, examples · ⏳ replay on ingested traces (§16 Q-42), deployment shapes not yet runnable end to end (§16 Q-25, Q-26, Q-28) |
 
 ✅ = implemented on `main`. No version has been tagged, released or published yet. Known gaps between the code and SPEC.md are listed in [docs/known-limitations.md](docs/known-limitations.md).
 

@@ -27,7 +27,7 @@ MCP tools, the eval engine, the causal pipeline and the cockpit take a
 | `write_events(events)` / `write_scores(scores)` / `write_causal_edges(edges)` | Append rows; return the count written. |
 | `get_trace(project_id, trace_id)` | Current version of every observation in a trace. |
 | `list_traces(project_id, *, where_sql, limit, offset)` | One summary row per trace. |
-| `search_traces_text(project_id, query, *, limit)` | Substring search over names and bodies. |
+| `search_traces_text(project_id, query, *, limit)` | Substring search over names and bodies; one `list_traces`-shaped row per matching trace. |
 | `get_scores(project_id, trace_id)` / `get_causal_edges(project_id, trace_id)` | Rows attached to a trace. |
 | `refresh_cost_rollup()` / `cost_rollup(project_id, *, date_from, date_to, group_by)` | See [Cost](cost.md). |
 | `purge_old(project_id, *, before)` | Delete hot rows older than a cutoff. See [Retention](retention.md). |

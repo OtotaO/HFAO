@@ -168,7 +168,7 @@ A **subscription** says who wants which insights:
 | `subscriber_kind` | `role`, `user` or `agent` |
 | `subscriber_id` | free-form, e.g. `role:owner`, `user:alice@example.com`, `agent:on-call-bot`, or `auto:prompt_owner:<prompt name>` |
 | `match_kind` | `*` or one insight kind |
-| `match_signal_name` | `*`, an exact name, or a prefix glob with a trailing `*` (`error_rate_*`) |
+| `match_signal_name` | `*`, an exact name, or a case-sensitive glob with `*`, `?` and `[…]` (`error_rate_*`, `*_per_hour`) |
 | `match_min_severity` | lowest severity to deliver; default `info` |
 | `channels` | webhook URLs |
 | `enabled` | default true |
