@@ -810,3 +810,33 @@ def test_severity_rank_ordering_invariant() -> None:
         < SEVERITY_RANK["warning"]
         < SEVERITY_RANK["critical"]
     )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "delivered"),
+    [
+        ("*", True),
+        ("cost_per_hour", True),
+        ("cost_*", True),
+        ("*_per_hour", True),
+        ("cost_*_hour", True),
+        ("cost_per_hou?", True),
+        ("cost_[a-p]er_hour", True),
+        ("COST_*", False),
+        ("cost-per-hour", False),
+        ("cost_per", False),
+    ],
+)
+def test_any_signal_glob_reaches_the_router(
+    workspace_project: tuple[str, str], control: ControlPlane, pattern: str, delivered: bool
+) -> None:
+    """Q-19 (a): ``match_signal_name`` is a glob, not only a trailing ``*``."""
+    _, project = workspace_project
+    control.upsert_subscription(
+        project_id=project,
+        subscriber_kind="user",
+        subscriber_id="user:alice@example.com",
+        match_signal_name=pattern,
+    )
+    rows = control.list_subscriptions(project_id=project, match_signal_name="cost_per_hour")
+    assert bool(rows) is delivered

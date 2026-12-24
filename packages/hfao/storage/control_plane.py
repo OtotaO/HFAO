@@ -11,6 +11,7 @@ this module raises a clear error in that case until Docker/K8s shape lands.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import secrets
@@ -1445,16 +1446,23 @@ class ControlPlane:
             params.append(match_kind)
         if match_signal_name is not None:
             sql += (
-                " AND (match_signal_name = '*'"
-                " OR match_signal_name = ?"
-                " OR (match_signal_name LIKE '%*'"
-                "     AND ? LIKE replace(match_signal_name, '*', '%')))"
+                " AND (match_signal_name = ?"
+                " OR match_signal_name GLOB '*[[*?]*')"  # holds a glob character
             )
-            params.extend([match_signal_name, match_signal_name])
+            params.append(match_signal_name)
         sql += " ORDER BY created_at"
         with self._lock:
-            rows = self._con.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+            rows = [dict(r) for r in self._con.execute(sql, params).fetchall()]
+        if match_signal_name is not None:
+            # Same matcher as the router (§16 Q-19 (a)), so this filter can
+            # never drop a subscription the router would deliver to.
+            rows = [
+                r
+                for r in rows
+                if r["match_signal_name"] == match_signal_name
+                or fnmatch.fnmatchcase(match_signal_name, str(r["match_signal_name"]))
+            ]
+        return rows
 
     def delete_subscription(
         self, *, project_id: str, subscription_id: str
