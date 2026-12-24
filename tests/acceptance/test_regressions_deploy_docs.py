@@ -102,7 +102,9 @@ def test_every_module_level_import_is_a_declared_dependency() -> None:
         for mod in sorted(_module_level_imports(path)):
             owner = _owning_dist(mod)
             assert owner is not None, f"{path}: cannot resolve installed module {mod!r}"
-            if owner not in declared:
+            # fastmcp ships its code in fastmcp-slim, which it pins: declaring the
+            # distribution named like the package is enough.
+            if owner not in declared and mod.split(".")[0] not in declared:
                 undeclared.append(f"{path.relative_to(REPO)}: {mod} (from {owner})")
     assert not undeclared, (
         "imported at module level but not in [project.dependencies]:\n  "
