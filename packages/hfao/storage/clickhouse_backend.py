@@ -342,6 +342,12 @@ class ClickHouseBackend:
             )
         return out
 
+    def project_ids(self) -> set[str]:
+        """Every project with stored events (retention's directory check, §6.4)."""
+        with self._lock:
+            res = self._client.query("SELECT DISTINCT project_id FROM events")
+        return {str(r[0]) for r in res.result_rows}
+
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:

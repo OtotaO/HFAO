@@ -380,6 +380,12 @@ class DuckDBBackend:
                 writer.close()
         return int(res[0]) if res is not None else 0
 
+    def project_ids(self) -> set[str]:
+        """Every project with stored events (retention's directory check, §6.4)."""
+        with self._lock:
+            rows = self._con.execute("SELECT DISTINCT project_id FROM events").fetchall()
+        return {str(r[0]) for r in rows}
+
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:
@@ -660,6 +666,11 @@ def _walk_refs(node: object, allowed: set[str]) -> None:
             raise PermissionError("Table functions are not allowed")
         elif ref_type == "SHOW_REF":
             raise PermissionError("SHOW/DESCRIBE is only allowed as a whole statement")
+        # The parse tree names the function however it was spelled: quoted,
+        # schema-qualified or as a method (``col.stats()``).
+        function = d.get("function_name")
+        if isinstance(function, str) and function.lower() in guard.FORBIDDEN_FUNCTIONS:
+            raise PermissionError(f"Function {function.lower()!r} is not allowed")
     for child in _children(cast("object", node)):
         _walk_refs(child, allowed)
 

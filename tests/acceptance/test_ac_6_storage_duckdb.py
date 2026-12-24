@@ -263,6 +263,7 @@ def test_control_plane_workspace_project_api_key(tmp_path: Path) -> None:
     raw, meta = cp.issue_api_key(workspace_id=ws["id"], role="owner", name="cli")
     assert raw.startswith("hfao_pat_")
     verified = cp.verify_api_key(raw)
+    assert all(k["last_used_at"] for k in cp.list_api_keys(ws["id"]))  # §13.4
     assert verified is not None and verified["role"] == "owner"
     assert cp.verify_api_key("hfao_pat_nope") is None
     cp.revoke_api_key(meta["id"])

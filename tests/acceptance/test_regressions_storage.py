@@ -719,3 +719,39 @@ def test_search_returns_one_whole_trace_row_per_trace() -> None:
     assert rows[0]["span_count"] == 11
     assert rows[0]["has_error"] is True
     assert rows == [listed["chatty"], listed["quiet"]]
+
+
+@pytest.mark.parametrize(
+    "call", ["stats(input)", "input.stats()", '"STATS"(input)', "system.main.stats(input)"]
+)
+def test_column_statistics_do_not_cross_projects(call: str) -> None:
+    """§13.5: DuckDB's stats() prints the min/max of the unfiltered table."""
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    try:
+        backend.write_events(
+            Observation(
+                project_id=p,
+                trace_id=p,
+                observation_id=p,
+                name="n",
+                type="SPAN",
+                start_time=now,
+                ingested_at=now,
+                input=f"secret of {p}",
+            )
+            for p in ("mine", "victim")
+        )
+        for sql in (
+            f"SELECT {call} FROM events",
+            f"SELECT 1 FROM events ORDER BY {call}",
+            f"WITH x AS (SELECT {call} AS s FROM scores s2, events) SELECT * FROM x",
+        ):
+            with pytest.raises(PermissionError):
+                backend.execute_readonly_sql("mine", sql)
+        with pytest.raises(PermissionError):
+            backend.list_traces("mine", where_sql=f"error({call}) IS NULL")
+        assert backend.project_ids() == {"mine", "victim"}
+    finally:
+        backend.close()

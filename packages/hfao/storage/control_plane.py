@@ -411,6 +411,11 @@ class ControlPlane:
             raise KeyError(project_id)
         return dict(row)
 
+    def project_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._con.execute("SELECT id FROM projects").fetchall()
+        return {str(r[0]) for r in rows}
+
     def list_projects(self, workspace_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._con.execute(
