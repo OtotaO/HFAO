@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
-
 from hfao.ingest.normalize import normalize
 from hfao.schema.otlp import Span, SpanEvent
 
