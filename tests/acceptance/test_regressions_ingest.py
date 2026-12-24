@@ -1426,3 +1426,126 @@ def test_redaction_prefilter_never_changes_the_result() -> None:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(redact_mod, "_REQUIRED_LITERAL", {})
             assert [redactor.redact_text(t) for t in texts] == fast
+
+
+@pytest.mark.parametrize(
+    "secret", ["123-45-6789", "4111 1111 1111 1111", "AKIA" + "A1" * 8, "bob@example.com"]
+)
+def test_redaction_reads_json_bodies_through_their_escapes(secret: str) -> None:
+    """§6.5 is always on: a newline before a secret became ``\\n`` in the JSON
+    body, which hid the word boundary, or cost an e-mail half of the escape."""
+    msg = "llm.output_messages.0.message"
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    client_json = json.dumps({"q": f"é\n{secret}", "args": json.dumps({"to": f"\t{secret}"})})
+    attributes: dict[str, Any] = {
+        "openinference.span.kind": "LLM",
+        "input.value": client_json,
+        f"{msg}.contents.0.message_content.text": "see:",
+        f"{msg}.contents.1.message_content.text": secret,
+        f"{msg}.tool_calls.0.tool_call.function.name": "note",
+        f"{msg}.tool_calls.0.tool_call.function.arguments": f"note:\n{secret}",
+    }
+    span = Span(trace_id="t", span_id="s", name="llm", start_time=now, attributes=attributes)
+    obs = Redactor().redact_observation(normalize(span)[0])
+    for body in (obs.input, obs.output):
+        assert body is not None and secret not in body
+        assert "[REDACTED:" in body
+    assert json.loads(obs.output or "")[0]["content"].startswith("see:\n[REDACTED:")
+    given = json.loads(obs.input or "")
+    assert given["q"].startswith("é\n[REDACTED:")
+    assert json.loads(given["args"])["to"].startswith("\t[REDACTED:")
+
+
+def test_json_redaction_edge_cases() -> None:
+    r = Redactor()
+    untouched = '{ "a": 1.0,  "b": "line\\nbreak", "c": NaN }'
+    assert r.redact_text(untouched) == untouched  # formatting survives
+    assert json.loads(r.redact_text('{"card": 4111111111111111}')) == {"card": "[REDACTED:cc]"}
+    # A repeated key hides its first value from the parsed document.
+    assert "bob@" not in r.redact_text('{"a": "\\nbob@example.com", "a": "\\nx"}')
+    # Not JSON after all, too deep, or an over-long integer: raw sweep.
+    for text in (
+        '{"a": bob@example.com',
+        "[" * 100_000 + "bob@example.com",
+        '["bob@example.com", ' + "9" * 5000 + "]",
+    ):
+        assert "bob@" not in r.redact_text(text)
+    # An escaped lone surrogate must stay encodable.
+    r.redact_text('["\\ud800", "\\nbob@example.com"]').encode()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"llm.input_messages.².message.role": "user"},
+        {"llm.input_messages.0.message.contents.².message_content.text": "x"},
+        {"llm.output_messages.².message.tool_calls.².tool_call.function.name": "x"},
+        {"llm.input_messages." + "9" * 5000 + ".message.role": "user"},
+        {"metadata": '{"a": ' + "9" * 5000 + "}"},
+        {"llm.invocation_parameters": '{"a": ' + "9" * 5000 + "}"},
+        {"metadata": "[" * 100_000},
+    ],
+)
+def test_malformed_openinference_attribute_does_not_cost_the_span(extra: dict[str, Any]) -> None:
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    attrs = {"openinference.span.kind": "LLM", "input.value": "hi", **extra}
+    span = Span(trace_id="t", span_id="s", name="llm", start_time=now, attributes=attrs)
+    assert normalize(span)[0].input == "hi"
+
+
+def test_malformed_score_source_falls_back() -> None:
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    event = SpanEvent(
+        name="gen_ai.evaluation.result",
+        timestamp=now,
+        attributes={
+            "gen_ai.evaluation.name": "q",
+            "gen_ai.evaluation.score.value": 1.0,
+            "hfao.score.source": ["HUMAN"],
+        },
+    )
+    span = Span(trace_id="t", span_id="s", name="e", start_time=now, events=[event])
+    assert [s.source for s in normalize_scores(span)] == ["LLM_JUDGE"]
+
+
+def test_every_member_of_a_gzip_body_is_read() -> None:
+    """RFC 1952: a gzip body is a series of members. Later ones were dropped
+    and acknowledged with 200."""
+
+    from hfao.ingest.server import _read_body  # pyright: ignore[reportPrivateUsage]
+    from starlette.requests import Request
+
+    def _read(body: bytes, limit: int = 100) -> Any:
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        scope = {"type": "http", "headers": [(b"content-encoding", b"gzip")]}
+        return asyncio.run(_read_body(Request(scope, receive), limit))
+
+    two = gzip.compress(b"one") + gzip.compress(b"two")
+    assert _read(two) == b"onetwo"
+    assert _read(two, limit=5).status_code == 413  # the limit spans members
+    assert _read(gzip.compress(b"one") + b"junk").status_code == 400
+    assert _read(two[:-3]).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("LLM", "GENERATION"),
+        ("CHAIN", "SPAN"),
+        ("RETRIEVER", "RETRIEVAL"),
+        ("RERANKER", "RETRIEVAL"),
+        ("EMBEDDING", "EMBEDDING"),
+        ("AGENT", "AGENT"),
+        ("TOOL", "TOOL"),
+        ("GUARDRAIL", "GUARDRAIL"),
+        ("EVALUATOR", "EVAL"),
+    ],
+)
+def test_openinference_span_kinds(kind: str, expected: str) -> None:
+    """The whole §5.3 span-kind table."""
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    attrs = {"openinference.span.kind": kind}
+    span = Span(trace_id="t", span_id="s", name="x", start_time=now, attributes=attrs)
+    assert normalize(span)[0].type == expected

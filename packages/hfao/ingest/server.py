@@ -207,7 +207,8 @@ async def _read_body(request: Request, limit: int) -> bytes | Response:
         return JSONResponse(
             {"error": f"unsupported Content-Encoding: {encoding!r}"}, status_code=415
         )
-    inflater = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16) if encoding == "gzip" else None
+    gzip_wbits = zlib.MAX_WBITS | 16
+    inflater = zlib.decompressobj(wbits=gzip_wbits) if encoding == "gzip" else None
     received = 0
     chunks: list[bytes] = []
     produced = 0
@@ -221,11 +222,16 @@ async def _read_body(request: Request, limit: int) -> bytes | Response:
             if inflater is None:
                 chunks.append(chunk)
                 continue
-            out = inflater.decompress(chunk, limit + 1 - produced)
-            produced += len(out)
-            if produced > limit or inflater.unconsumed_tail:
-                return JSONResponse({"error": "body too large"}, status_code=413)
-            chunks.append(out)
+            data = chunk
+            while data:
+                if inflater.eof:  # a gzip body may hold several members (RFC 1952)
+                    inflater = zlib.decompressobj(wbits=gzip_wbits)
+                out = inflater.decompress(data, limit + 1 - produced)
+                produced += len(out)
+                if produced > limit or inflater.unconsumed_tail:
+                    return JSONResponse({"error": "body too large"}, status_code=413)
+                chunks.append(out)
+                data = inflater.unused_data
         if inflater is not None:
             out = inflater.flush()
             produced += len(out)

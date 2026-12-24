@@ -15,6 +15,7 @@ SPEC §6.5. Two layers:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from typing import Any, cast
@@ -113,6 +114,64 @@ class Redactor:
     def redact_text(self, text: str) -> str:
         if not self.config.enabled or not text:
             return text
+        out = self._sweep(text)
+        # Inside JSON, ``\\n4111 …`` hides the word boundary the patterns need
+        # and ``\\nbob@…`` would lose half of its escape: sweep decoded strings.
+        if ("\\" in text or out != text) and text.lstrip()[:1] in ("{", "[", '"'):
+            out = self._sweep_json(text, fallback=out)
+        if self._presidio is not None:
+            out = self._presidio_redact(out)
+        return out
+
+    def _sweep_json(self, text: str, *, fallback: str) -> str:
+        """Redact the strings and numbers of a JSON document, keeping it valid.
+
+        Returns ``text`` itself when nothing matched, and ``fallback`` (the
+        sweep over the raw text) when it is not parseable JSON.
+        """
+        duplicate_keys = False
+
+        def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            nonlocal duplicate_keys
+            d = dict(pairs)
+            duplicate_keys = duplicate_keys or len(d) != len(pairs)
+            return d
+
+        try:
+            doc: Any = json.loads(text, object_pairs_hook=_object)
+            clean = self._sweep_value(doc)
+            # A repeated key hides its earlier values from the sweep; writing
+            # the document back drops them.
+            if clean == doc and not duplicate_keys:
+                return text
+            out = json.dumps(clean, ensure_ascii=False)
+            try:
+                out.encode("utf-8")
+            except UnicodeEncodeError:  # an escaped lone surrogate
+                out = json.dumps(clean)
+            return out
+        except (ValueError, RecursionError):
+            return fallback
+
+    def _sweep_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            # Without presidio, which runs once over the whole body.
+            out = self._sweep(value)
+            if ("\\" in value or out != value) and value.lstrip()[:1] in ("{", "[", '"'):
+                return self._sweep_json(value, fallback=out)  # e.g. tool arguments
+            return out
+        if isinstance(value, dict):
+            items = cast("dict[str, Any]", value).items()
+            return {self._sweep(k): self._sweep_value(v) for k, v in items}
+        if isinstance(value, list):
+            return [self._sweep_value(v) for v in cast("list[Any]", value)]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            raw = str(value)
+            out = self._sweep(raw)
+            return value if out == raw else out
+        return value
+
+    def _sweep(self, text: str) -> str:
         out = text
         for kind, pat in _PATTERNS:
             if kind not in self.config.builtin_kinds:
@@ -121,8 +180,6 @@ class Redactor:
                 continue
             handler = self._sub_cc if kind == "cc" else self._replacement
             out = pat.sub(_Repl(handler, kind), out)
-        if self._presidio is not None:
-            out = self._presidio_redact(out)
         return out
 
     def redact_observation(self, obs: Observation) -> Observation:
@@ -229,9 +286,6 @@ def _load_presidio() -> Any | None:
         "analyzer": presidio_analyzer.AnalyzerEngine(),
         "anonymizer": presidio_anonymizer.AnonymizerEngine(),
     }
-
-
-_ = cast  # silence unused-import when redactor skips the cast path
 
 
 __all__ = ["RedactionConfig", "Redactor"]

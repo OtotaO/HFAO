@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import re
 import threading
 import time
 import uuid
@@ -135,7 +136,7 @@ def normalize_scores(span: Span, *, default_project_id: str = "default") -> list
         source_raw = ev_attrs.get("hfao.score.source")
         source: _ScoreSource = (
             cast("_ScoreSource", source_raw)
-            if source_raw in _SCORE_SOURCES
+            if isinstance(source_raw, str) and source_raw in _SCORE_SOURCES
             else "LLM_JUDGE"
         )
         judge_model = (
@@ -346,8 +347,8 @@ def _extract_metadata(attrs: dict[str, Any]) -> dict[str, str]:
             if isinstance(parsed, dict):
                 for k, v in cast("dict[Any, Any]", parsed).items():
                     md[_clean_text(str(k))] = _to_str_or_none(v) or ""
-        except json.JSONDecodeError:
-            md["metadata"] = raw
+        except (ValueError, RecursionError):  # also over-long integers
+            md = {"metadata": raw}
     elif isinstance(raw, dict):
         for k, v in cast("dict[Any, Any]", raw).items():
             md[_clean_text(str(k))] = _to_str_or_none(v) or ""
@@ -462,7 +463,7 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
                     _clean_text(str(k)): _to_str_or_none(v) or ""
                     for k, v in cast("dict[Any, Any]", parsed_inv).items()
                 }
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             model_params = {"raw": invocation}
     elif isinstance(invocation, dict):
         model_params = {
@@ -524,16 +525,7 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
 def _reconstruct_oi_messages(attrs: dict[str, Any], *, prefix: str) -> str | None:
     messages: list[dict[str, Any]] = []
     # Collect indexed message attrs like llm.input_messages.0.message.role
-    indices: set[int] = set()
-    for k in attrs:
-        if k.startswith(prefix + "."):
-            rest = k[len(prefix) + 1 :]
-            idx_str, _, _ = rest.partition(".")
-            if idx_str.isdigit():
-                indices.add(int(idx_str))
-    if not indices:
-        return None
-    for i in sorted(indices):
+    for i in _oi_indices(attrs, prefix):
         msg_prefix = f"{prefix}.{i}.message"
         role = attrs.get(f"{msg_prefix}.role")
         content = _to_str_or_none(attrs.get(f"{msg_prefix}.content"))
@@ -550,13 +542,16 @@ def _reconstruct_oi_messages(attrs: dict[str, Any], *, prefix: str) -> str | Non
     return json.dumps(messages) if messages else None
 
 
+_INDEX_RE = re.compile(r"0|[1-9][0-9]{0,8}")
+
+
 def _oi_indices(attrs: dict[str, Any], prefix: str) -> list[int]:
     """Sorted ``i`` of the flattened ``{prefix}.{i}.…`` attributes."""
     found: set[int] = set()
     for k in attrs:
         if k.startswith(prefix + "."):
             idx = k[len(prefix) + 1 :].partition(".")[0]
-            if idx.isdigit():
+            if _INDEX_RE.fullmatch(idx):
                 found.add(int(idx))
     return sorted(found)
 
@@ -611,11 +606,13 @@ def _collect_openinference_tool_calls(attrs: dict[str, Any]) -> list[ToolCall]:
     for k in attrs:
         if k.startswith("llm.output_messages."):
             parts = k.split(".")
-            if len(parts) >= 6 and parts[3] == "message" and parts[4] == "tool_calls":
-                msg_i = int(parts[2]) if parts[2].isdigit() else -1
-                tc_i = int(parts[5]) if parts[5].isdigit() else -1
-                if msg_i >= 0 and tc_i >= 0:
-                    indices.add((msg_i, tc_i))
+            if (
+                len(parts) >= 6
+                and parts[3:5] == ["message", "tool_calls"]
+                and _INDEX_RE.fullmatch(parts[2])
+                and _INDEX_RE.fullmatch(parts[5])
+            ):
+                indices.add((int(parts[2]), int(parts[5])))
     for msg_i, tc_i in sorted(indices):
         p = f"llm.output_messages.{msg_i}.message.tool_calls.{tc_i}.tool_call"
         name = attrs.get(f"{p}.function.name")
