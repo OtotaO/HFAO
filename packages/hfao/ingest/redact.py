@@ -79,7 +79,8 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     ),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
-    ("cc", re.compile(r"\b\d(?:[ -]?\d){12,18}\b")),
+    # A whole run of digit groups: a card number may be only part of it.
+    ("cc", re.compile(r"\b\d(?:[ -]?\d){12,}\b")),
     ("phone", re.compile(r"\+[1-9]\d{6,14}\b")),
     ("ip", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
 ]
@@ -272,10 +273,13 @@ class Redactor:
         return f"[REDACTED:{kind}]"
 
     def _sub_cc(self, candidate: str, kind: str) -> str:
-        digits = re.sub(r"[ -]", "", candidate)
-        if not _luhn_ok(digits):
-            return candidate  # not a valid card number; keep as-is
-        return self._replacement(candidate, kind)
+        out: list[str] = []
+        pos = 0
+        for start, end in _card_spans(candidate):
+            out.append(candidate[pos:start])
+            out.append(self._replacement(candidate[start:end], kind))
+            pos = end
+        return "".join(out) + candidate[pos:]
 
     def _presidio_redact(self, text: str) -> str:
         presidio: Any = self._presidio
@@ -290,6 +294,35 @@ class Redactor:
         except Exception as e:  # noqa: BLE001
             log.warning("presidio redaction failed; returning pre-presidio text: %s", e)
             return text
+
+
+_MIN_CARD_GROUP = 3
+
+
+def _card_spans(run: str) -> list[tuple[int, int]]:
+    """Where a run of digit groups holds card numbers; overlaps are joined.
+
+    The run can go on past the card, as in ``4111 1111 1111 1111 12/27``, so
+    its parts are tried too, from group to group. Only groups as long as cards
+    are printed in count there: any 13 digits pass the checksum one time in ten.
+    """
+    if _luhn_ok(re.sub(r"[ -]", "", run)):
+        return [(0, len(run))]
+    groups = [m.span() for m in re.finditer(r"\d+", run)]
+    spans: list[tuple[int, int]] = []
+    for i, (start, _) in enumerate(groups):
+        digits = ""
+        for a, b in groups[i : i + 19 // _MIN_CARD_GROUP + 1]:
+            digits += run[a:b]
+            if b - a < _MIN_CARD_GROUP or len(digits) > 19:
+                break
+            if not _luhn_ok(digits):
+                continue
+            if spans and start < spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(b, spans[-1][1]))
+            else:
+                spans.append((start, b))
+    return spans
 
 
 def _luhn_ok(digits: str) -> bool:

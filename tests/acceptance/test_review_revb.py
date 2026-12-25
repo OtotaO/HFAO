@@ -7,7 +7,9 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
 from hfao.ingest.body_offload import LocalBodyStore
+from hfao.ingest.redact import Redactor
 
 _TWO_THREADS = """
 import random, string, sys, threading
@@ -75,3 +77,31 @@ def test_a_body_can_be_read_while_another_worker_rewrites_it(tmp_path: Path) -> 
         stop.set()
         thread.join()
     assert [p.name for p in (tmp_path / "p" / "t").iterdir()] == ["o.input.json.zst"]
+
+
+# --------------------------------------------------------------------------
+# §6.5, Q-46 — card numbers beside other digits
+# --------------------------------------------------------------------------
+
+_CC = "[REDACTED:cc]"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("card 4111 1111 1111 1111 12/27 123", f"card {_CC} 12/27 123"),
+        ("4111111111111111 1", f"{_CC} 1"),
+        ("2 4111 1111 1111 1111", f"2 {_CC}"),
+        ("4111-1111-1111-1111-12", f"{_CC}-12"),
+        ("12 34 56 4111 1111 1111 1111", f"12 34 56 {_CC}"),
+        ('{"content":"4111 1111 1111 1111 12/27"}', f'{{"content": "{_CC} 12/27"}}'),
+        ("4111 1111 1111 1111 5500 0000 0000 0004", f"{_CC} {_CC}"),
+        ("3782 822463 10005 10.1.2.3", f"{_CC} 10.1.2.3"),
+        # Still not cards: a bad checksum, and small numbers in a row.
+        ("order 4111 1111 1111 1112 12", "order 4111 1111 1111 1112 12"),
+        ("41 11 11 11 11 11 11 11 12", "41 11 11 11 11 11 11 11 12"),
+        ("4" * 40, "4" * 40),
+    ],
+)
+def test_card_numbers_beside_other_digits_are_redacted(text: str, expected: str) -> None:
+    assert Redactor().redact_text(text) == expected
