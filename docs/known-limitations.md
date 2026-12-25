@@ -284,9 +284,9 @@ are not part of `uv run pytest tests/acceptance` or CI.
 
 The ingest sender parses the protobuf `ExportTraceServiceResponse` that
 `/v1/traces` returns (SPEC §5.1). At the spec's full 60 seconds on a 4-CPU container, the
-ingest gate last measured a p99 of 56.2 ms with
-300,000/300,000 spans persisted; Causal Stage 1 took 0.052 s at worst
-and Trace detail 55 ms. The load generator shares the machine with the server,
+ingest gate last measured a p99 of 52.6 ms with
+300,000/300,000 spans persisted; Causal Stage 1 took 0.047 s at worst
+and Trace detail 65 ms. The load generator shares the machine with the server,
 so the numbers move with the hardware and with other load on it: run
 `make perf` on your own machine.
 

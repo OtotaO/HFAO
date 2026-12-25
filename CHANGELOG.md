@@ -151,9 +151,9 @@ section covers the work on this branch since `main`.
   outside the acceptance suite and CI. Workload choices follow the proposed
   default of §16 Q-37. The ingest sender parses the protobuf
   `ExportTraceServiceResponse` that `/v1/traces` returns. On a 4-CPU
-  container: Causal Stage 1 on a 200-span trace took 0.052 s worst of 3
-  (budget 2 s); Trace detail took 55 ms worst of 5 (budget 500 ms); ingest at
-  the spec's full 60 s stored 300,000/300,000 spans at p99 56.2 ms
+  container: Causal Stage 1 on a 200-span trace took 0.047 s worst of 3
+  (budget 2 s); Trace detail took 65 ms worst of 5 (budget 500 ms); ingest at
+  the spec's full 60 s stored 300,000/300,000 spans at p99 52.6 ms
   in the last run (budget 100 ms).
 - **Docs site** — mkdocs-material site under `docs/` (§15.2 week 11, Q-7),
   built with `uv run --extra docs mkdocs build --strict`. Reference pages for
