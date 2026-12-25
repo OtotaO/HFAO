@@ -153,3 +153,18 @@ def test_purge_keeps_costs_written_since_the_previous_purge(
     backend.purge_old("p1", before=_hours(48))
     assert backend.get_trace("p1", "t1") == []
     assert _cost(backend) == want
+
+
+# --------------------------------------------------------------------------- #
+# Q-41: the summary covers the whole trace
+# --------------------------------------------------------------------------- #
+
+
+def test_trace_summary_finds_ids_set_on_a_later_span(backend: StorageBackend) -> None:
+    backend.write_events(
+        [_obs("root", input="hello"), _obs("child", _hours(13), session_id="s1", user_id="u1")]
+    )
+    [listed] = backend.list_traces("p1", where_sql="session_id = 's1'")
+    [found] = backend.search_traces_text("p1", "hello")
+    for row in (listed, found):
+        assert (row["session_id"], row["user_id"], row["span_count"]) == ("s1", "u1", 2)

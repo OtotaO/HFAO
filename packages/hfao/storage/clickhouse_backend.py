@@ -271,8 +271,8 @@ class ClickHouseBackend:
                sum(total_tokens) AS total_tokens,
                sum(total_cost_usd) AS total_cost_usd,
                max(status = 'error') AS has_error,
-               any(session_id) AS session_id,
-               any(user_id) AS user_id
+               anyIf(session_id, session_id != '') AS session_id,
+               anyIf(user_id, user_id != '') AS user_id
         FROM (
             SELECT *, if(({where_sql}), 1, 0) AS is_hit
             FROM (SELECT * FROM events FINAL WHERE project_id = {safe}) AS events
@@ -304,8 +304,8 @@ class ClickHouseBackend:
                sum(total_tokens) AS total_tokens,
                sum(total_cost_usd) AS total_cost_usd,
                max(status = 'error') AS has_error,
-               any(session_id) AS session_id,
-               any(user_id) AS user_id
+               anyIf(session_id, session_id != '') AS session_id,
+               anyIf(user_id, user_id != '') AS user_id
         FROM (
             SELECT *, (positionCaseInsensitive(input, %(q)s) > 0
                        OR positionCaseInsensitive(output, %(q)s) > 0
