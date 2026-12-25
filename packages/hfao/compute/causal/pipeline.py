@@ -90,6 +90,7 @@ def attribute_failure(
     judge: Judge | None = None,
     persist: bool = True,
     force: bool = False,
+    skip_judge: bool = False,
 ) -> AttributionResult:
     """Run the pipeline against an existing trace.
 
@@ -112,6 +113,8 @@ def attribute_failure(
     force
         When ``True``, run the pipeline even if :func:`should_attribute`
         returns ``False``. Manual triggers from the cockpit and MCP use this.
+    skip_judge
+        When ``True``, leave out Stage 3 (the worker's daily limit, §16 Q-52).
     """
     observations = backend.get_trace(project_id, trace_id)
     if not observations:
@@ -157,13 +160,14 @@ def attribute_failure(
             )
             stage2 = Stage2Result()
 
-    judge_obj = judge if judge is not None else select_usable_judge(config)
+    judge_obj = None if skip_judge else judge or select_usable_judge(config)
     judge_edges: list[CausalEdge] = []
     skipped_judge = judge_obj is None
     if judge_obj is None:
-        log.warning(
-            "stage3 skipped for trace %s: no judge provider is available", trace_id
-        )
+        if not skip_judge:
+            log.warning(
+                "stage3 skipped for trace %s: no judge provider is available", trace_id
+            )
     else:
         try:
             judge_edges = stage3_judge(

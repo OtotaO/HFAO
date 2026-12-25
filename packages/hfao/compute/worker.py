@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from itertools import chain, zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,7 +33,7 @@ from hfao.compute.anomaly import (
     ReplayVerifiedScanner,
     default_detectors,
 )
-from hfao.compute.causal.judge import select_usable_judge
+from hfao.compute.causal.judge import Judge, count_requests, select_usable_judge
 from hfao.compute.causal.pipeline import attribute_failure
 from hfao.compute.cost import CostRollupWorker
 from hfao.compute.monitor import MonitorEngine, MonitorWorker
@@ -56,13 +56,49 @@ CAUSAL_QUIET = timedelta(seconds=60)
 # How long to wait for a parent span that has not arrived: spans are exported
 # when they end, so a trace whose root is missing is usually still running.
 CAUSAL_STALLED = timedelta(minutes=10)
-# Traces per tick, over all projects. Each may cost one judge call, so this is
-# also the ceiling on what automatic attribution can spend: 14,400 calls a day.
+# Traces per tick, over all projects. HFAO_AUTO_JUDGE_DAILY_LIMIT bounds what
+# they may spend (Q-52).
 CAUSAL_BATCH = 10
 # More than a day of full batches, so that no trace is forgotten (and billed
 # again) while it still counts as recent.
 _TRIED_MAX = 20_000
 _MAX_ATTEMPTS = 3
+
+
+class JudgeLimitError(RuntimeError):
+    """The day's judge calls are used up."""
+
+
+class JudgeBudget:
+    """The requests automatic attribution may still send this UTC day (Q-52)."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._day: date | None = None
+        self._used = 0
+        self._announced = False
+
+    def spent(self) -> bool:
+        today = datetime.now(timezone.utc).date()
+        if today != self._day:
+            self._day, self._used, self._announced = today, 0, False
+        if self._used < self._limit:
+            return False
+        if not self._announced:
+            self._announced = True
+            log.warning(
+                "automatic attribution has used its %d judge calls of %s (UTC); the "
+                "judge stage is skipped until tomorrow (HFAO_AUTO_JUDGE_DAILY_LIMIT)",
+                self._limit,
+                today,
+            )
+        return True
+
+    def spend(self) -> None:
+        """Count one request that is about to be sent, or refuse it."""
+        if self.spent():
+            raise JudgeLimitError("the daily limit of automatic judge calls is reached")
+        self._used += 1
 
 
 class CausalAttributionWorker(PeriodicWorker):
@@ -73,6 +109,9 @@ class CausalAttributionWorker(PeriodicWorker):
     more of its spans have arrived, or after a restart while it is still
     recent. Storage errors are retried, up to
     three attempts; a failed judge call is not, use the cockpit's button.
+
+    Past the day's judge limit (Q-52) a trace gets the other stages only. It
+    then counts as tried like any other, so it is not judged the next day.
     """
 
     def __init__(
@@ -87,6 +126,7 @@ class CausalAttributionWorker(PeriodicWorker):
         self._backend = backend
         self._control = control
         self._config = config
+        self._budget = JudgeBudget(config.auto_judge_daily_limit)
         # Trace -> (attempts, spans it had then).
         self._attempts: OrderedDict[tuple[str, str], tuple[int, int]] = OrderedDict()
         self._turn = 0
@@ -141,14 +181,30 @@ class CausalAttributionWorker(PeriodicWorker):
         if len(self._attempts) > _TRIED_MAX:
             self._attempts.popitem(last=False)
         try:
+            judge = self._judge()
             result = attribute_failure(
-                self._backend, project_id=project_id, trace_id=trace_id, config=self._config
+                self._backend,
+                project_id=project_id,
+                trace_id=trace_id,
+                config=self._config,
+                judge=judge,
+                skip_judge=judge is None,
             )
         except Exception:  # noqa: BLE001 — the other traces still run
             log.exception("attribution of trace %s (%s) failed", trace_id, project_id)
             return
         self._attempts[key] = (_MAX_ATTEMPTS, spans)
         log.info("attributed trace %s (%s): %d edge(s)", trace_id, project_id, len(result.edges))
+
+
+    def _judge(self) -> Judge | None:
+        """A judge whose requests are counted, while there are any left."""
+        if self._config.auto_judge_daily_limit <= 0:
+            return None
+        judge = select_usable_judge(self._config)
+        if judge is None or self._budget.spent():
+            return None
+        return count_requests(judge, self._budget.spend)
 
 
 class WorkerSet:
@@ -189,14 +245,17 @@ class WorkerSet:
 
     def start(self) -> None:
         self._control.ensure_project(self._config.project)
-        judge = select_usable_judge(self._config)
+        limit = self._config.auto_judge_daily_limit
+        judge = select_usable_judge(self._config) if limit > 0 else None
         for worker in self._workers:
             worker.start()
         log.info(
             "background workers ready: cost rollup, monitors, anomaly, retention, "
             "causal attribution (judge: %s)",
-            f"{judge.model}, at most {CAUSAL_BATCH} traces a minute"
+            f"{judge.model}, at most {limit} calls a day"
             if judge is not None
+            else "off, static edges only"
+            if limit <= 0
             else "none usable, static edges only",
         )
 

@@ -49,6 +49,7 @@ environment: production
 judge:
   provider: anthropic
   model: claude-haiku-4-5
+  autoDailyLimit: 200  # calls per day by the worker, 0 is off
 
 # Hot tier — clickhouse for the K8s shape per §6.1. Override the DSN to
 # point at ClickHouse Cloud / Operator-managed ClickHouse.

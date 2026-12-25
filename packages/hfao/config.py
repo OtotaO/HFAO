@@ -38,6 +38,8 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
 
     judge_provider: JudgeProvider = "anthropic"
     judge_model: str = "claude-haiku-4-5"
+    # Q-52: judge calls per UTC day by the background worker; 0 turns them off.
+    auto_judge_daily_limit: int = 200
 
     redaction_profile: RedactionProfile = "standard"
 
@@ -66,7 +68,17 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
 
         def _int(key: str, default: int) -> int:
             raw = os.environ.get(key)
-            return int(raw) if raw else default
+            try:
+                return int(raw) if raw else default
+            except ValueError:
+                raise ValueError(f"{key} must be a whole number, got: {raw!r}") from None
+
+        auto_judge_daily_limit = _int("HFAO_AUTO_JUDGE_DAILY_LIMIT", 200)
+        if auto_judge_daily_limit < 0:
+            raise ValueError(
+                "HFAO_AUTO_JUDGE_DAILY_LIMIT must be 0 (off) or more, "
+                f"got: {auto_judge_daily_limit}"
+            )
 
         backend_raw = os.environ.get("HFAO_BACKEND", "duckdb").lower()
         if backend_raw not in ("duckdb", "clickhouse"):
@@ -104,6 +116,7 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
             mcp_read_only=_bool("HFAO_MCP_READ_ONLY", False),
             judge_provider=judge_provider_raw,
             judge_model=os.environ.get("HFAO_JUDGE_MODEL", "claude-haiku-4-5"),
+            auto_judge_daily_limit=auto_judge_daily_limit,
             redaction_profile=redaction_raw,
             webhook_allow_private=_bool("HFAO_WEBHOOK_ALLOW_PRIVATE", False),
             prices_path=os.environ.get("HFAO_PRICES_PATH") or None,

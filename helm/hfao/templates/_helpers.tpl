@@ -92,6 +92,8 @@ Reads HFAO Appendix A env vars from `.Values`.
   value: {{ .Values.judge.provider | quote }}
 - name: HFAO_JUDGE_MODEL
   value: {{ .Values.judge.model | quote }}
+- name: HFAO_AUTO_JUDGE_DAILY_LIMIT
+  value: {{ .Values.judge.autoDailyLimit | int64 | quote }}
 {{- if .Values.oidc.issuerUrl }}
 - name: HFAO_OIDC_ISSUER_URL
   value: {{ .Values.oidc.issuerUrl | quote }}

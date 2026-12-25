@@ -28,7 +28,7 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -219,9 +219,54 @@ def _build_provider(provider: str, config: HFAOConfig) -> Judge:
     return _construct(provider, _model_for(provider, config))
 
 
+def _counted_transport(sdk: Any, on_request: Callable[[], None] | None) -> dict[str, Any]:
+    """Client arguments that make ``sdk`` announce each HTTP request it sends.
+
+    Both SDKs retry on their own, so one judge call can be several requests.
+    An exception from ``on_request`` keeps that request from being sent.
+    """
+    if on_request is None:
+        return {}
+
+    def hook(_request: object) -> None:
+        on_request()
+
+    return {"http_client": sdk.DefaultHttpxClient(event_hooks={"request": [hook]})}
+
+
+class _CountedJudge:
+    """Any other judge, taken to send one request per call."""
+
+    def __init__(self, judge: Judge, on_request: Callable[[], None]) -> None:
+        self.model = judge.model
+        self._judge = judge
+        self._on_request = on_request
+
+    def attribute(
+        self,
+        observations: Sequence[Observation],
+        candidates: Sequence[Observation],
+    ) -> list[JudgeHypothesis]:
+        self._on_request()
+        return self._judge.attribute(observations, candidates)
+
+
+def count_requests(judge: Judge, on_request: Callable[[], None]) -> Judge:
+    """``judge``, calling ``on_request`` before each request to its provider.
+
+    Retries count as well. What ``on_request`` raises fails the call before
+    the provider is reached (§16 Q-52). The judge must not have been used yet.
+    """
+    if isinstance(judge, (AnthropicJudge, OpenAIJudge, HFJudge)):
+        judge.on_request = on_request
+        return judge
+    return _CountedJudge(judge, on_request)
+
+
 @dataclass
 class AnthropicJudge:
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
@@ -229,7 +274,9 @@ class AnthropicJudge:
         if self._client is None:
             import anthropic  # type: ignore[import-not-found]  # optional dep
 
-            self._client = anthropic.Anthropic()  # pyright: ignore[reportUnknownMemberType]
+            self._client = anthropic.Anthropic(  # pyright: ignore[reportUnknownMemberType]
+                **_counted_transport(anthropic, self.on_request)
+            )
         return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
 
     def attribute(
@@ -255,6 +302,7 @@ class AnthropicJudge:
 @dataclass
 class OpenAIJudge:
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
@@ -262,7 +310,9 @@ class OpenAIJudge:
         if self._client is None:
             import openai  # type: ignore[import-not-found]  # optional dep
 
-            self._client = openai.OpenAI()  # pyright: ignore[reportUnknownMemberType]
+            self._client = openai.OpenAI(  # pyright: ignore[reportUnknownMemberType]
+                **_counted_transport(openai, self.on_request)
+            )
         return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
 
     def attribute(
@@ -292,6 +342,7 @@ class HFJudge:
     """HF Inference Provider chat completion."""
 
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
@@ -313,6 +364,8 @@ class HFJudge:
     def complete(self, *, system: str, user: str) -> str:
         """Chat completion (§8.4 monitor NL→SQL uses this)."""
         client = self._ensure_client()
+        if self.on_request is not None:
+            self.on_request()  # this SDK does not retry
         resp = client.chat_completion(
             model=self.model,
             messages=[
@@ -648,6 +701,7 @@ __all__ = [
     "JudgeHypothesis",
     "OpenAIJudge",
     "TOP_K",
+    "count_requests",
     "select_judge",
     "select_usable_judge",
     "stage3_judge",
