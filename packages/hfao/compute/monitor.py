@@ -38,7 +38,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
@@ -480,6 +480,14 @@ def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
     return False, "HTTP request failed"
 
 
+# How ``delivery_errors`` ends for a channel without an outcome. The second text
+# also records that the channel has had its second try (Q-59).
+_UNFINISHED = ": delivery not finished"
+_UNFINISHED_AGAIN = ": delivery not finished, sent again after a restart"
+# Older alerts are not sent again.
+_RESEND_MAX_AGE = timedelta(hours=1)
+
+
 class MonitorEngine:
     """Evaluates monitors and dispatches alerts.
 
@@ -556,33 +564,28 @@ class MonitorEngine:
             threshold=threshold,
             operator=operator,
             message=message,
-            delivery_errors=[f"{url}: delivery not finished" for url in channels],
+            delivery_errors=[url + _UNFINISHED for url in channels],
         )
         self.control.mark_monitor_evaluated(
             project_id=project_id, monitor_id=monitor_id
         )
         delivered: list[str] = []
         errors: list[str] = []
-        payload = {
-            "monitor_id": monitor_id,
-            "monitor_name": row["name"],
-            "project_id": project_id,
-            "actual_value": actual,
-            "threshold": threshold,
-            "operator": operator,
-            "window": row["window"],
-            "message": message,
-            "nl_description": row["nl_description"],
-        }
-        for url in channels:
-            try:
-                ok, err = self._webhook(url, payload)
-            except Exception as exc:  # noqa: BLE001 — a raising channel must not lose the alert
-                ok, err = False, f"{type(exc).__name__}: {exc}"
-            if ok:
+        payload = _alert_payload({**record, **row, "monitor_name": row["name"]})
+        for n, url in enumerate(channels, 1):
+            error = self._send(url, payload)
+            if error is None:
                 delivered.append(url)
             else:
-                errors.append(f"{url}: {err or 'delivery failed'}")
+                errors.append(error)
+            if n < len(channels):
+                # A restart must repeat the unfinished channels only (Q-59).
+                with contextlib.suppress(Exception):  # the last update counts
+                    self.control.update_alert_delivery(
+                        str(record["id"]),
+                        channels_notified=delivered,
+                        delivery_errors=errors + [u + _UNFINISHED for u in channels[n:]],
+                    )
         record = self.control.update_alert_delivery(
             str(record["id"]), channels_notified=delivered, delivery_errors=errors
         )
@@ -620,6 +623,53 @@ class MonitorEngine:
             message=message,
             alert=_alert_from_row(record),
         )
+
+    def _send(self, url: str, payload: dict[str, Any]) -> str | None:
+        """Deliver to one channel; returns its ``delivery_errors`` entry, if any."""
+        try:
+            ok, err = self._webhook(url, payload)
+        except Exception as exc:  # noqa: BLE001 — a raising channel must not lose the alert
+            ok, err = False, f"{type(exc).__name__}: {exc}"
+        return None if ok else f"{url}: {err or 'delivery failed'}"
+
+    def resend_unfinished(
+        self, *, project_id: str | None = None, stop: threading.Event | None = None
+    ) -> None:
+        """Repeat, once, the deliveries a previous process did not finish (Q-59).
+
+        For start-up, before anything is evaluated: a delivery that is still
+        running looks the same. Each channel is marked before it is sent, so
+        neither another worker nor a later start sends it a third time.
+        """
+        since = datetime.now(timezone.utc) - _RESEND_MAX_AGE
+        for row in self.control.list_undelivered_alerts(since=since, project_id=project_id):
+            alert_id = str(row["id"])
+            payload = _alert_payload(row)
+            delivered = _parse_channels(row["channels_notified"])
+            errors = _parse_channels(row["delivery_errors"])
+            for entry in list(errors):
+                if not entry.endswith(_UNFINISHED):
+                    continue
+                age = datetime.now(timezone.utc) - _parse_iso(row["fired_at"])
+                if (stop is not None and stop.is_set()) or age >= _RESEND_MAX_AGE:
+                    return
+                url = entry.removesuffix(_UNFINISHED)
+                at = errors.index(entry)
+                marked = [*errors[:at], url + _UNFINISHED_AGAIN, *errors[at + 1 :]]
+                if not self.control.swap_alert_delivery(
+                    alert_id, was=errors, channels_notified=delivered, delivery_errors=marked
+                ):
+                    break  # another worker has it
+                log.info("sending alert %s to a channel again", alert_id)
+                error = self._send(url, payload)
+                if error is None:
+                    delivered.append(url)
+                errors = [
+                    *marked[:at], *([] if error is None else [error]), *marked[at + 1 :]
+                ]
+                self.control.swap_alert_delivery(
+                    alert_id, was=marked, channels_notified=delivered, delivery_errors=errors
+                )
 
     def evaluate_all_enabled(
         self, *, project_id: str
@@ -682,6 +732,21 @@ class MonitorEngine:
         # Caller may have omitted the alias — take the first column.
         first_key = next(iter(first.keys()))
         return _coerce_float(first[first_key])
+
+
+def _alert_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """What a channel receives, from an alert row and its monitor's fields."""
+    return {
+        "monitor_id": str(row["monitor_id"]),
+        "monitor_name": row["monitor_name"],
+        "project_id": str(row["project_id"]),
+        "actual_value": float(row["actual_value"]),
+        "threshold": float(row["threshold"]),
+        "operator": str(row["operator"]),
+        "window": row["window"],
+        "message": row["message"],
+        "nl_description": row["nl_description"],
+    }
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -845,7 +910,8 @@ class MonitorWorker(ProjectWorker):
 
     The worker wakes every ``interval_s`` (tick granularity) but evaluates
     each monitor at most once per its ``window`` via
-    :meth:`MonitorEngine.evaluate_due`."""
+    :meth:`MonitorEngine.evaluate_due`. Its first tick also repeats the
+    deliveries a previous process left unfinished (Q-59)."""
 
     DEFAULT_INTERVAL_S = 60
 
@@ -863,6 +929,16 @@ class MonitorWorker(ProjectWorker):
             interval_s=max(1, int(interval_s)),
         )
         self._engine = engine
+        self._resent = False
+
+    def tick(self) -> None:
+        if not self._resent:
+            try:
+                self._engine.resend_unfinished(project_id=self._project_id, stop=self._stop)
+                self._resent = True
+            except Exception:  # noqa: BLE001 — the monitors still run
+                log.exception("repeating unfinished deliveries failed; will retry")
+        super().tick()
 
     def run_project(self, project_id: str) -> None:
         self._engine.evaluate_due(project_id=project_id, stop=self._stop)

@@ -1139,6 +1139,53 @@ class ControlPlane:
             raise KeyError(alert_id)
         return dict(row)
 
+    def swap_alert_delivery(
+        self,
+        alert_id: str,
+        *,
+        was: list[str],
+        channels_notified: list[str],
+        delivery_errors: list[str],
+    ) -> bool:
+        """:meth:`update_alert_delivery`, unless the errors are no longer ``was``.
+
+        Of several processes that try the same step only one gets ``True``.
+        """
+        with self._lock:
+            cur = self._con.execute(
+                "UPDATE monitor_alerts SET channels_notified = ?, delivery_errors = ? "
+                "WHERE id = ? AND delivery_errors = ?",
+                (
+                    json.dumps(channels_notified),
+                    json.dumps(delivery_errors),
+                    alert_id,
+                    json.dumps(was),
+                ),
+            )
+        return cur.rowcount == 1
+
+    def list_undelivered_alerts(
+        self, *, since: datetime, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Alerts fired after ``since`` (UTC) with delivery errors, oldest first.
+
+        Each comes with its monitor's ``monitor_name``, ``window`` and
+        ``nl_description``.
+        """
+        sql = (
+            'SELECT a.*, m.name AS monitor_name, m."window", m.nl_description '
+            "FROM monitor_alerts a "
+            "JOIN monitors m ON m.project_id = a.project_id AND m.id = a.monitor_id "
+            "WHERE a.fired_at > ? AND a.delivery_errors <> '[]'"
+        )
+        params = [since.isoformat()]
+        if project_id is not None:
+            sql += " AND a.project_id = ?"
+            params.append(project_id)
+        with self._lock:
+            rows = self._con.execute(sql + " ORDER BY a.fired_at", params).fetchall()
+        return [dict(r) for r in rows]
+
     def list_alerts(
         self, *, project_id: str, monitor_id: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:

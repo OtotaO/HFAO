@@ -8,6 +8,7 @@ HFAO_TEST_POSTGRES_DSN.
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import random
 import threading
@@ -28,7 +29,7 @@ from hfao.compute.causal.judge import (
     OpenAIJudge,
     count_requests,
 )
-from hfao.compute.monitor import create_monitor
+from hfao.compute.monitor import MonitorEngine, MonitorWorker, create_monitor, http_webhook
 from hfao.compute.worker import (
     CausalAttributionWorker,
     JudgeBudget,
@@ -631,3 +632,167 @@ def test_a_control_plane_failure_refuses_no_project(
             registrar.tick()
     registrar.tick()
     assert sqlite.project_ids() == {"p1"}
+
+
+# --------------------------------------------------------------------------- #
+# Q-59: webhook deliveries cut short by a restart
+# --------------------------------------------------------------------------- #
+
+_A, _B, _C = "http://a.example/x: y", "http://b.example/", "http://c.example/"
+
+
+class _Killed(BaseException):
+    """The process ends here."""
+
+
+class _Receiver:
+    """Takes deliveries; ``fail`` maps a URL to its error, or to its exception."""
+
+    def __init__(self, **fail: Any) -> None:
+        self.got: list[tuple[str, dict[str, Any]]] = []
+        self.fail: dict[str, Any] = fail
+
+    def __call__(self, url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
+        self.got.append((url, payload))
+        error = self.fail.get(url)
+        if isinstance(error, BaseException):
+            raise error
+        return error is None, error
+
+
+def _monitor(cp: ControlPlane, *channels: str) -> dict[str, Any]:
+    cp.ensure_project("p1")
+    return create_monitor(
+        cp, project_id="p1", name="M", nl_description="all calls", threshold=0.1 + 0.2,
+        operator="gt", window="1h", channels=list(channels),
+    )
+
+
+def _cut_short(duck: DuckDBBackend, cp: ControlPlane, at: str, *channels: str) -> _Receiver:
+    """A worker that is killed while it delivers to ``at``."""
+    now = datetime.now(timezone.utc)
+    duck.write_events([_obs(f"o{i}", now, trace_id="t") for i in range(3)])
+    receiver = _Receiver(**{at: _Killed()})
+    with pytest.raises(_Killed):
+        MonitorEngine(duck, cp, webhook=receiver).evaluate(_monitor(cp, *channels))
+    return receiver
+
+
+def _start(duck: DuckDBBackend, cp: ControlPlane, webhook: Any) -> MonitorWorker:
+    """What a new process does first."""
+    worker = MonitorWorker(MonitorEngine(duck, cp, webhook=webhook))
+    worker.tick()
+    return worker
+
+
+def _outcome(cp: ControlPlane) -> tuple[list[str], list[str]]:
+    [alert] = cp.list_alerts(project_id="p1")
+    return json.loads(alert["channels_notified"]), json.loads(alert["delivery_errors"])
+
+
+def test_unfinished_deliveries_are_sent_once_more(
+    duck: DuckDBBackend, control: ControlPlane
+) -> None:
+    first = _cut_short(duck, control, _B, _A, _B, _C)
+    assert _outcome(control) == ([_A], [f"{u}: delivery not finished" for u in (_B, _C)])
+
+    second = _Receiver(**{_C: "HTTP 500"})
+    worker = _start(duck, control, second)
+    assert [url for url, _ in second.got] == [_B, _C]
+    payload = first.got[0][1]
+    assert all(json.dumps(p) == json.dumps(payload) for _, p in second.got)
+    assert _outcome(control) == ([_A, _B], [f"{_C}: HTTP 500"])
+
+    worker.tick()
+    _start(duck, control, second)
+    assert len(second.got) == 2
+
+
+def test_a_second_try_that_is_cut_short_is_the_last(
+    duck: DuckDBBackend, control: ControlPlane
+) -> None:
+    _cut_short(duck, control, _A, _A, _B)
+    with pytest.raises(_Killed):
+        _start(duck, control, _Receiver(**{_A: _Killed()}))
+    third = _Receiver()
+    _start(duck, control, third)
+    # Only the channel that has not had its second try yet.
+    assert [url for url, _ in third.got] == [_B]
+    [again] = _outcome(control)[1]
+    assert again == f"{_A}: delivery not finished, sent again after a restart"
+    _start(duck, control, third)
+    assert len(third.got) == 1
+
+
+def test_old_alerts_stay_as_they_are(duck: DuckDBBackend, control: ControlPlane) -> None:
+    monitor = _monitor(control, _A)
+    unfinished = [f"{_A}: delivery not finished"]
+    receiver = _Receiver()
+    for age, sent in ((61, 0), (59, 1)):
+        fired_at = datetime.now(timezone.utc) - timedelta(minutes=age)
+        control.record_alert(
+            project_id="p1", monitor_id=monitor["id"], fired_at=fired_at.isoformat(),
+            actual_value=1, threshold=0, operator="gt", message="m",
+            delivery_errors=unfinished,
+        )
+        _start(duck, control, receiver)
+        assert len(receiver.got) == sent
+    errors = [json.loads(a["delivery_errors"]) for a in control.list_alerts(project_id="p1")]
+    assert errors == [[], unfinished]
+
+
+def test_workers_that_start_together_send_once(
+    duck: DuckDBBackend, control: ControlPlane, control_dsn: str
+) -> None:
+    channels = [f"http://{i}.example/" for i in range(5)]
+    _cut_short(duck, control, channels[0], *channels)
+    receiver = _Receiver()
+    planes = [ControlPlane(control_dsn) for _ in range(4)]
+    barrier = threading.Barrier(len(planes))
+
+    def start(cp: ControlPlane) -> None:
+        barrier.wait()
+        MonitorEngine(duck, cp, webhook=receiver).resend_unfinished()
+
+    threads = [threading.Thread(target=start, args=(cp,)) for cp in planes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(url for url, _ in receiver.got) == channels
+    assert _outcome(control) == (channels, [])
+    for cp in planes:
+        cp.close()
+
+
+def test_a_stop_leaves_the_rest_for_the_next_start(
+    duck: DuckDBBackend, sqlite: ControlPlane
+) -> None:
+    _cut_short(duck, sqlite, _A, _A, _B)
+    stop = threading.Event()
+    sent: list[str] = []
+
+    def webhook(url: str, _payload: dict[str, Any]) -> tuple[bool, str | None]:
+        sent.append(url)
+        stop.set()
+        return True, None
+
+    engine = MonitorEngine(duck, sqlite, webhook=webhook)
+    engine.resend_unfinished(stop=stop)
+    assert _outcome(sqlite) == ([_A], [f"{_B}: delivery not finished"])
+    engine.resend_unfinished()
+    assert sent == [_A, _B]
+
+
+def test_a_second_try_checks_the_address(
+    duck: DuckDBBackend, sqlite: ControlPlane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An address that was allowed when the monitor was made may not be now."""
+    monkeypatch.setenv("HFAO_WEBHOOK_ALLOW_PRIVATE", "true")
+    url = "http://127.0.0.1:9/"
+    _cut_short(duck, sqlite, url, url)
+    monkeypatch.delenv("HFAO_WEBHOOK_ALLOW_PRIVATE")
+    _start(duck, sqlite, http_webhook)
+    [error] = _outcome(sqlite)[1]
+    assert error.startswith(url)
+    assert "HFAO_WEBHOOK_ALLOW_PRIVATE" in error
