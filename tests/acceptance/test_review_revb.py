@@ -2,22 +2,40 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import hfao.ingest.buffer as buffer_mod
+import hfao.ingest.messages as messages_mod
+import hfao.ingest.server as server_mod
 import pytest
-from hfao.ingest.body_offload import LocalBodyStore
-from hfao.ingest.buffer import MemoryBuffer, file_dead_letters, replay_dead_letter
+from hfao.config import HFAOConfig
+from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
+from hfao.ingest.buffer import (
+    IngestBuffer,
+    MemoryBuffer,
+    file_dead_letters,
+    replay_dead_letter,
+)
 from hfao.ingest.flush import is_connection_error
+from hfao.ingest.messages import MessageEvent
 from hfao.ingest.redact import Redactor
-from hfao.ingest.server import IngestWriter
+from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
+from hfao.storage import StorageBackend
+from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
+from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
+from starlette.testclient import TestClient
 
 _TWO_THREADS = """
 import random, string, sys, threading
@@ -140,7 +158,6 @@ def test_an_overloaded_clickhouse_is_not_sent_every_row_alone(
     if not dsn:
         pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
     import clickhouse_connect
-    import hfao.ingest.server as server_mod
     from hfao.storage.clickhouse_backend import ClickHouseBackend
 
     monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
@@ -201,3 +218,174 @@ def test_two_replays_at_once_do_not_trip_over_each_other(tmp_path: Path) -> None
     files[1].unlink()  # and this one before
     assert replay_dead_letter(first, lambda rows: ([], [], [])) == (1, 0)
     assert [letter.name for letter in ours] == [str(files[2])]
+
+
+def test_stopping_the_writer_parks_batches_there_is_no_time_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server_mod, "_STOP_DRAIN_DEADLINE_S", 0.5)
+    monkeypatch.setattr(buffer_mod, "_BATCH_MAX_SIZE", 1)
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    real = db.write_events
+
+    def slow(events: list[Observation]) -> int:
+        time.sleep(0.1)
+        return real(events)
+
+    monkeypatch.setattr(db, "write_events", slow)
+    buf = MemoryBuffer(dlq_dir=tmp_path)
+    for i in range(30):
+        buf.put([_obs(i)], [])
+    writer = IngestWriter(backend=db, buffer=buf)
+    writer.start()
+    writer.stop()
+    stored = len(db.get_trace("p", "t1"))
+    assert stored and buf.dlq_size
+    assert stored + buf.dlq_size == 30
+
+
+# --------------------------------------------------------------------------
+# Q-23 — merging message log records
+# --------------------------------------------------------------------------
+
+_TRACE = "5b8efff798038103d269b633813fc60c"
+_SPAN = "eee19b7ec3c1b174"
+_NS = 1_700_000_000_000_000_000
+_PB = {"content-type": "application/x-protobuf"}
+
+
+def _traces(project: str, **attrs: str) -> bytes:
+    req = trace_service_pb2.ExportTraceServiceRequest()
+    rs = req.resource_spans.add()
+    rs.resource.attributes.add(key="hfao.project_id").value.string_value = project
+    sp = rs.scope_spans.add().spans.add(
+        trace_id=bytes.fromhex(_TRACE),
+        span_id=bytes.fromhex(_SPAN),
+        name="chat",
+        start_time_unix_nano=_NS,
+        end_time_unix_nano=_NS + 5_000_000,
+    )
+    for k, v in {"gen_ai.operation.name": "chat", **attrs}.items():
+        sp.attributes.add(key=k).value.string_value = v
+    return req.SerializeToString()
+
+
+def _logs(project: str, *contents: str, event: str = "gen_ai.user.message") -> bytes:
+    req = logs_service_pb2.ExportLogsServiceRequest()
+    rl = req.resource_logs.add()
+    rl.resource.attributes.add(key="hfao.project_id").value.string_value = project
+    sl = rl.scope_logs.add()
+    for i, text in enumerate(contents):
+        lr = sl.log_records.add(
+            event_name=event,
+            time_unix_nano=_NS + i,
+            trace_id=bytes.fromhex(_TRACE),
+            span_id=bytes.fromhex(_SPAN),
+        )
+        lr.body.string_value = text
+    return req.SerializeToString()
+
+
+def _message(project: str, trace: str, text: str = "hi", *, second: int = 0) -> MessageEvent:
+    return MessageEvent(
+        project_id=project,
+        trace_id=trace,
+        observation_id="o1",
+        name="gen_ai.user.message",
+        timestamp=_T0 + timedelta(seconds=second),
+        message=json.dumps({"role": "user", "content": text}),
+    )
+
+
+def _wait(check: Callable[[], Any], timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        time.sleep(0.02)
+
+
+class _Stack:
+    """The ingest app with its writer, on one backend and buffer."""
+
+    def __init__(self, backend: StorageBackend, buffer: IngestBuffer, tmp_path: Path) -> None:
+        self.backend = backend
+        self.store = LocalBodyStore(tmp_path / "bodies")
+        self.offloader = BodyOffloader(self.store, threshold_bytes=2_000)
+        self.writer = IngestWriter(backend=backend, buffer=buffer)
+        cfg = HFAOConfig(control_plane_dsn=f"sqlite:///{tmp_path / 'control.db'}")
+        self.client = TestClient(
+            create_app(
+                backend=backend,
+                buffer=buffer,
+                config=cfg,
+                body_offloader=self.offloader,
+                on_shutdown=self.writer.stop,
+            )
+        )
+
+    def __enter__(self) -> _Stack:
+        self.client.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.client.__exit__(None, None, None)
+
+    def post(self, path: str, body: bytes) -> int:
+        return self.client.post(path, content=body, headers=_PB).status_code
+
+    def row(self, project: str) -> Observation | None:
+        rows = self.backend.get_trace(project, _TRACE)
+        return rows[0] if rows else None
+
+    def contents(self, project: str, field: str = "input") -> list[Any]:
+        obs = self.row(project)
+        if obs is None:
+            return []
+        ref = getattr(obs, f"{field}_ref")
+        text = getattr(obs, field) or (self.store.get(ref) if ref else "[]")
+        return [m.get("content") for m in json.loads(text)]
+
+
+@pytest.fixture(params=["duckdb", "clickhouse"])
+def backend(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[StorageBackend]:
+    b: StorageBackend
+    if request.param == "duckdb":
+        b = DuckDBBackend(tmp_path / "hfao.duckdb")
+    else:
+        dsn = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
+        if not dsn:
+            pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+        from hfao.storage.clickhouse_backend import ClickHouseBackend
+
+        b = ClickHouseBackend(dsn)
+    b.init_schema()
+    yield b
+    b.close()
+
+
+@pytest.fixture
+def redis_url() -> Iterator[str]:
+    url = os.environ.get("HFAO_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("HFAO_TEST_REDIS_URL not set")
+    import redis
+
+    client: Any = redis.Redis.from_url(url)
+    names = ("hfao:ingest", "hfao:messages", "hfao:dlq", "hfao:messages:lock")
+    client.delete(*names)
+    yield url
+    client.delete(*names)
+    client.close()
+
+
+@pytest.fixture
+def project() -> str:
+    return f"prj-{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture
+def quick(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(messages_mod, "_POLL_S", 0.02)
+    monkeypatch.setattr(messages_mod, "_RETRY_DELAYS_S", (0.05,) * 200)
+    monkeypatch.setattr(server_mod, "_BATCH_MAX_AGE_S", 0.1)

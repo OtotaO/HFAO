@@ -78,9 +78,9 @@ class IngestWriter:
         self._backend = backend
         self._buffer = buffer
         self._stop = threading.Event()
-        # Set by stop(): from then on a batch is dead-lettered as it is rather
-        # than split further, so that the thread is not abandoned mid-write.
-        self._split_deadline = math.inf
+        # Set by stop(): from then on batches are dead-lettered as they are, not
+        # split or stored, so that the thread is not abandoned mid-write.
+        self._deadline = math.inf
         self._thread = threading.Thread(target=self._run, name="hfao-ingest-writer", daemon=True)
 
     def start(self) -> None:
@@ -93,7 +93,7 @@ class IngestWriter:
         worst-case flush (retry back-off included), so the thread is not
         abandoned mid-write.
         """
-        self._split_deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
+        self._deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
@@ -114,8 +114,7 @@ class IngestWriter:
 
     def _final_drain(self) -> None:
         """Flush batches already accepted (HTTP 200) before exiting."""
-        deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
-        while time.monotonic() < deadline:
+        while time.monotonic() < self._deadline:
             try:
                 obs, scs = self._buffer.drain(timeout=0.05)
                 if not obs and not scs:
@@ -127,6 +126,17 @@ class IngestWriter:
                 log.exception("ingest writer final drain failed")
                 return
         log.error("ingest writer stop deadline reached with batches still queued")
+        self._park_queued()
+
+    def _park_queued(self) -> None:
+        """Dead-letter what an in-process buffer would lose with the process."""
+        if self._buffer.durable:
+            return
+        while True:
+            obs, scs = self._buffer.drain(timeout=0)
+            if not obs and not scs:
+                return
+            self._buffer.put_dlq(obs, scs)
 
     def _flush(self, observations: list[Observation], scores: list[Score]) -> None:
         last_err: Exception | None = None
@@ -160,7 +170,7 @@ class IngestWriter:
         """Store all rows but those the backend refuses, and return these (Q-44)."""
 
         def deadline() -> float:
-            return self._split_deadline
+            return self._deadline
 
         write_scores = self._backend.write_scores
         if not observations:
