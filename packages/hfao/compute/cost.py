@@ -3,8 +3,9 @@
 The ``cost_daily`` rollup feeds the cockpit Costs tab (PR #10) and the §9.2
 ``get_cost_by`` MCP tool. DuckDB needs a periodic refresh worker because the
 table is rebuilt by an aggregation query (the single-binary shape doesn't run
-a streaming aggregator); ClickHouse uses a ``SummingMergeTree`` MV that
-auto-refreshes.
+a streaming aggregator); ClickHouse aggregates the latest event versions at
+query time. Both keep the daily costs of events retention has purged (§16
+Q-27).
 
 This module is a thin façade over :meth:`StorageBackend.refresh_cost_rollup`
 plus a worker loop. The aggregation SQL lives in the backend (Appendix C

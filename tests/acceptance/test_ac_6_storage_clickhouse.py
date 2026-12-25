@@ -183,7 +183,7 @@ def ch_backend() -> Iterator[ClickHouseBackend]:
     # fresh start — reset via raw client; TRUNCATE is a write, cannot use
     # execute_readonly_sql. Touching _client is intentional at test boundary.
     client: Any = b._client  # pyright: ignore[reportPrivateUsage]
-    for t in ("events", "scores", "causal_edges"):
+    for t in ("events", "scores", "causal_edges", "cost_daily_mv"):
         client.command(f"TRUNCATE TABLE IF EXISTS {t}")
     try:
         yield b

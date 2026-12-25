@@ -145,7 +145,7 @@ def ch() -> Iterator[Any]:  # noqa: ANN401 — ClickHouseBackend, imported lazil
     b = ClickHouseBackend(_CH_DSN)
     b.init_schema()
     client: Any = b._client  # pyright: ignore[reportPrivateUsage]
-    for t in ("events", "scores", "causal_edges"):
+    for t in ("events", "scores", "causal_edges", "cost_daily_mv"):
         client.command(f"TRUNCATE TABLE IF EXISTS {t}")
     try:
         yield b

@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -96,6 +97,17 @@ class DuckDBBackend:
 
     def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int:
         return self._upsert("causal_edges", [_edge_row(e) for e in edges])
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """All-or-nothing block (caller holds the lock)."""
+        self._con.execute("BEGIN TRANSACTION")
+        try:
+            yield
+            self._con.execute("COMMIT")
+        except BaseException:
+            self._con.execute("ROLLBACK")
+            raise
 
     def _upsert(self, table: str, rows: list[tuple[Any, ...]]) -> int:
         """Bulk ``INSERT OR REPLACE`` (last row per primary key wins).
@@ -389,67 +401,90 @@ class DuckDBBackend:
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:
-        """DELETE rows older than ``before`` (§6.4). Returns counts per table."""
+        """DELETE rows older than ``before`` (§6.4). Returns counts per table.
+
+        ``cost_daily`` is brought up to date first, in the same transaction:
+        it is the only record of the purged events' cost (Q-27).
+        """
         purge_specs = (
             ("events", "start_time"),
             ("scores", "timestamp"),
             ("causal_edges", "computed_at"),
         )
         counts: dict[str, int] = {}
-        with self._lock:
+        with self._lock, self._transaction():
+            self._rebuild_cost_daily(project_id)
             for table, column in purge_specs:
+                where = f"project_id = ? AND {column} < ?"
                 pre = self._con.execute(
-                    f"SELECT count() FROM {table} "
-                    f"WHERE project_id = ? AND {column} < ?",
-                    [project_id, before],
+                    f"SELECT count() FROM {table} WHERE {where}", [project_id, before]
                 ).fetchone()
-                pre_count = int(pre[0]) if pre else 0
                 self._con.execute(
-                    f"DELETE FROM {table} "
-                    f"WHERE project_id = ? AND {column} < ?",
-                    [project_id, before],
+                    f"DELETE FROM {table} WHERE {where}", [project_id, before]
                 )
-                counts[table] = pre_count
+                counts[table] = int(pre[0]) if pre else 0
         return counts
 
     def refresh_cost_rollup(self) -> int:
-        """Rebuild cost_daily from events_current (§8.3).
+        """Rebuild cost_daily for the dates still in hot events (§8.3, Q-27).
 
         Aggregates by (project_id, date, user_id, agent_id, model, prompt_name)
         using empty-string sentinels for NULL group keys (§4.5 rule 4).
-        Idempotent: deletes and re-inserts the whole table; safe to call from
-        a periodic worker (60s cadence per §8.3).
+        Idempotent and atomic; safe to call from a periodic worker (60s
+        cadence per §8.3). Rows of dates retention has purged are kept.
         """
+        with self._lock:
+            with self._transaction():
+                self._rebuild_cost_daily()
+            row = self._con.execute("SELECT count() FROM cost_daily").fetchone()
+        return int(row[0]) if row else 0
+
+    def _rebuild_cost_daily(self, project_id: str | None = None) -> None:
+        """Replace each hot date's rollup rows (caller holds a transaction).
+
+        Only retention removes observations, so a date with fewer of them
+        than its rollup already counted has been partly purged; its complete
+        totals are kept rather than shrunk to the remainder.
+        """
+        scope = "" if project_id is None else "WHERE project_id = ?"
         # GROUP BY the projected (COALESCEd) keys so NULL and '' fold into the
         # single '' sentinel group; grouping on the raw columns produced two
         # groups with the same projected key and a PK violation.
-        insert_sql = """
-        INSERT INTO cost_daily
-        SELECT project_id,
-               CAST(start_time AS DATE) AS date,
-               COALESCE(user_id, '')     AS user_id,
-               COALESCE(agent_id, '')    AS agent_id,
-               COALESCE(model, '')       AS model,
-               COALESCE(prompt_name, '') AS prompt_name,
-               SUM(total_cost_usd)       AS total_cost_usd,
-               SUM(total_tokens)         AS total_tokens,
-               COUNT(*)                  AS call_count
-        FROM events_current
-        GROUP BY 1, 2, 3, 4, 5, 6
-        """
-        with self._lock:
-            # Atomic rebuild: a failed INSERT must not leave cost_daily empty.
-            self._con.execute("BEGIN TRANSACTION")
-            try:
-                self._con.execute("DELETE FROM cost_daily")
-                self._con.execute(insert_sql)
-            except BaseException:
-                self._con.execute("ROLLBACK")
-                raise
-            self._con.execute("COMMIT")
-            cur = self._con.execute("SELECT count() FROM cost_daily")
-            row = cur.fetchone()
-        return int(row[0]) if row else 0
+        self._con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _hfao_stage_cost_daily AS
+            SELECT project_id,
+                   CAST(start_time AS DATE) AS date,
+                   COALESCE(user_id, '')     AS user_id,
+                   COALESCE(agent_id, '')    AS agent_id,
+                   COALESCE(model, '')       AS model,
+                   COALESCE(prompt_name, '') AS prompt_name,
+                   SUM(total_cost_usd)       AS total_cost_usd,
+                   SUM(total_tokens)         AS total_tokens,
+                   COUNT(*)                  AS call_count
+            FROM events_current
+            {scope}
+            GROUP BY 1, 2, 3, 4, 5, 6
+            """,
+            [] if project_id is None else [project_id],
+        )
+        dates = "SELECT project_id, date, SUM(call_count) AS n FROM {} GROUP BY 1, 2"
+        self._con.execute(
+            f"""
+            DELETE FROM _hfao_stage_cost_daily WHERE (project_id, date) IN (
+                SELECT (project_id, date)
+                FROM ({dates.format("_hfao_stage_cost_daily")}) AS hot
+                JOIN ({dates.format("cost_daily")}) AS kept USING (project_id, date)
+                WHERE hot.n < kept.n
+            )
+            """
+        )
+        self._con.execute(
+            "DELETE FROM cost_daily WHERE (project_id, date) IN "
+            "(SELECT (project_id, date) FROM _hfao_stage_cost_daily)"
+        )
+        self._con.execute("INSERT INTO cost_daily SELECT * FROM _hfao_stage_cost_daily")
+        self._con.execute("DROP TABLE _hfao_stage_cost_daily")
 
     def cost_rollup(
         self,

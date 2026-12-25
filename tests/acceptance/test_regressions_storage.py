@@ -623,7 +623,7 @@ def test_clickhouse_purge_cutoff_is_parsed_as_utc() -> None:
     to match the DateTime64(3, 'UTC') columns (§4.3, §6.4)."""
     client = _StubClient()
     _stub_ch(client).purge_old("p1", before=datetime(2026, 4, 1, tzinfo=timezone.utc))
-    assert len(client.calls) == 6
+    assert len(client.calls) == 7  # cost snapshot, then count + delete per table
     for sql, _params in client.calls:
         assert "toDateTime64(%(b)s, 3, 'UTC')" in sql
         assert "toDateTime64(%(b)s, 3)" not in sql

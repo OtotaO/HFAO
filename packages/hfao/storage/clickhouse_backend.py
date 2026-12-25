@@ -130,6 +130,11 @@ _EDGE_COLUMNS = [
     "event_version",
 ]
 
+# ``cost_daily_mv`` project key under which :meth:`ClickHouseBackend.purge_old`
+# stores the exact daily costs of dates it is about to purge (Q-27). The NUL
+# keeps it apart from real ids, so project-scoped SQL never sees these rows.
+_PURGED_KEY = "concat(char(0), 'purged', char(0), %(p)s)"
+
 _SCOPED_TABLES = ("events", "scores", "causal_edges", "cost_daily_mv")
 # Relations the scoping rewrite defines on top of the scoped tables, so SQL
 # written against the canonical names (§4.2 ``events_current``: latest
@@ -357,12 +362,36 @@ class ClickHouseBackend:
         Returns per-table counts of rows matched when the mutation was
         submitted; ClickHouse applies the mutation in the background. Errors
         propagate so the retention worker records them per project.
+
+        Every date about to lose events, wholly or in part, first has its
+        exact costs saved for :meth:`cost_rollup`, once: a later pass over
+        the rest of a half-purged date keeps the complete totals.
         """
         if before.tzinfo is not None:
             before = before.astimezone(timezone.utc)
         params = {"p": project_id, "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}
         counts: dict[str, int] = {}
         with self._lock:
+            self._client.command(
+                f"""
+                INSERT INTO cost_daily_mv
+                SELECT {_PURGED_KEY} AS project_id, toDate(start_time) AS date,
+                       user_id, agent_id, model, prompt_name,
+                       sum(total_cost_usd) AS total_cost_usd,
+                       sum(total_tokens) AS total_tokens,
+                       count() AS call_count
+                FROM events FINAL
+                WHERE events.project_id = %(p)s
+                  AND toDate(start_time) <= toDate(
+                      toDateTime64(%(b)s, 3, 'UTC') - INTERVAL 1 MILLISECOND
+                  )
+                  AND toDate(start_time) NOT IN (
+                      SELECT date FROM cost_daily_mv WHERE project_id = {_PURGED_KEY}
+                  )
+                GROUP BY date, user_id, agent_id, model, prompt_name
+                """,
+                parameters=params,
+            )
             for table, column in (
                 ("events", "start_time"),
                 ("scores", "timestamp"),
@@ -380,8 +409,8 @@ class ClickHouseBackend:
         return counts
 
     def refresh_cost_rollup(self) -> int:
-        """No-op: ``cost_daily_mv`` is a ``SummingMergeTree`` materialized view
-        that ClickHouse keeps current as events are inserted (§8.3). The
+        """No-op: :meth:`cost_rollup` aggregates the events themselves, and
+        ClickHouse maintains ``cost_daily_mv`` on insert (§8.3, Q-27). The
         method exists to satisfy the :class:`StorageBackend` protocol and to
         let cross-backend workers call it without branching."""
         try:
@@ -403,13 +432,41 @@ class ClickHouseBackend:
         if bad:
             raise ValueError(f"Invalid group_by columns: {sorted(bad)}")
         select_cols = ", ".join(group_by) if group_by else "date"
+        # Each date is read from exactly one source, never a sum of two:
+        #   2 hot events, latest version of each (authoritative);
+        #   1 exact totals saved by purge_old, once the hot date has lost
+        #     events to retention;
+        #   0 the raw view, only for dates purged before purge_old saved
+        #     totals; it counts every version of a re-versioned event.
         sql = f"""
         SELECT {select_cols},
-               sum(total_cost_usd) AS total_cost_usd,
-               sum(total_tokens)   AS total_tokens,
-               sum(call_count)     AS call_count
-        FROM cost_daily_mv
-        WHERE project_id = %(p)s AND date >= %(df)s AND date <= %(dt)s
+               sum(cost)   AS total_cost_usd,
+               sum(tokens) AS total_tokens,
+               sum(calls)  AS call_count
+        FROM (
+            SELECT *, max((src > 0, src_calls, src)) OVER (PARTITION BY date) AS best
+            FROM (
+                SELECT *, sum(calls) OVER (PARTITION BY date, src) AS src_calls
+                FROM (
+                    SELECT 2 AS src, toDate(start_time) AS date,
+                           user_id, agent_id, model, prompt_name,
+                           sum(total_cost_usd) AS cost, sum(total_tokens) AS tokens,
+                           count() AS calls
+                    FROM events FINAL
+                    WHERE project_id = %(p)s
+                      AND toDate(start_time) BETWEEN %(df)s AND %(dt)s
+                    GROUP BY date, user_id, agent_id, model, prompt_name
+                    UNION ALL
+                    SELECT if(project_id = %(p)s, 0, 1) AS src, date,
+                           user_id, agent_id, model, prompt_name,
+                           total_cost_usd, total_tokens, call_count
+                    FROM cost_daily_mv
+                    WHERE project_id IN (%(p)s, {_PURGED_KEY})
+                      AND date BETWEEN %(df)s AND %(dt)s
+                )
+            )
+        )
+        WHERE src = best.3
         GROUP BY {select_cols}
         ORDER BY 1
         """

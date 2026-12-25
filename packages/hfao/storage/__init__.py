@@ -57,17 +57,17 @@ class StorageBackend(Protocol):
         Returns ``{'events': N, 'scores': N, 'causal_edges': N}`` row counts.
         Project-scoped: callers loop across projects so each can have its own
         retention policy. SQL stays in the storage backend (Appendix C rule 4).
+        Daily costs of the purged events stay available in :meth:`cost_rollup`.
         """
         ...
 
     def refresh_cost_rollup(self) -> int:
-        """Re-aggregate the cost rollup table from raw events.
+        """Bring the cost rollup up to date with the stored events.
 
-        DuckDB rebuilds the ``cost_daily`` table from ``events_current``
-        (§8.3). ClickHouse's ``cost_daily_mv`` is auto-refreshed by the
-        ``SummingMergeTree`` engine, so this is a no-op there. Returns the
-        number of rollup rows after refresh (informational; callers usually
-        ignore it).
+        DuckDB rebuilds ``cost_daily`` for every date still present in hot
+        events and keeps the rows of purged dates (§8.3, Q-27). A no-op on
+        ClickHouse, whose :meth:`cost_rollup` aggregates the events. Returns
+        the number of rollup rows (informational; callers usually ignore it).
         """
         ...
 
@@ -78,7 +78,13 @@ class StorageBackend(Protocol):
         date_from: datetime,
         date_to: datetime,
         group_by: list[str],
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Cost per ``group_by`` key over the UTC dates in the window.
+
+        Counts the latest version of each event once, and covers dates
+        :meth:`purge_old` has removed from hot storage (Q-27).
+        """
+        ...
 
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
         """Read-only SQL for monitor engine and console SQL playground.
