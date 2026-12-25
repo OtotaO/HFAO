@@ -21,6 +21,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal, cast
 
+from hfao.ingest.prices import PriceTable, cost_of
 from hfao.schema.events import (
     CostBreakdown,
     Observation,
@@ -88,19 +89,26 @@ _OTEL_MODEL_PARAM_KEYS = {
 }
 
 
-def normalize(span: Span, *, default_project_id: str = "default") -> list[Observation]:
+def normalize(
+    span: Span,
+    *,
+    default_project_id: str = "default",
+    prices: PriceTable | None = None,
+) -> list[Observation]:
     """Produce 1+ canonical Observations from a flattened OTLP span.
 
     - 1:1 in the common case.
     - 1:N reserved for spans carrying multiple events that should split out
       (currently unused; all events stay attached to the parent observation).
+
+    ``prices`` turns token counts into a cost when the span carries none (Q-43).
     """
     common = _build_common(span, default_project_id=default_project_id)
 
     if _has_prefix(span.attributes, "openinference."):
-        return [_from_openinference(span, common)]
+        return [_from_openinference(span, common, prices or {})]
     if _has_prefix(span.attributes, "gen_ai."):
-        return [_from_otel_genai(span, common)]
+        return [_from_otel_genai(span, common, prices or {})]
     return [_from_generic(span, common)]
 
 
@@ -369,7 +377,9 @@ def _empty_cost() -> CostBreakdown:
 # ---- OTel GenAI mapping (§5.2) ----
 
 
-def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
+def _from_otel_genai(
+    span: Span, common: dict[str, Any], prices: PriceTable
+) -> Observation:
     attrs = span.attributes
     op_name = _to_str_or_none(attrs.get("gen_ai.operation.name")) or span.name
     obs_type: ObservationType = _OTEL_OP_TO_TYPE.get(op_name, "SPAN")
@@ -415,7 +425,7 @@ def _from_otel_genai(span: Span, common: dict[str, Any]) -> Observation:
         model=model,
         model_parameters=model_params,
         usage=usage,
-        cost=_empty_cost(),
+        cost=cost_of(attrs, obs_type=obs_type, model=model, usage=usage, prices=prices),
         tool_calls=tool_calls,
         tool_call_names=tool_call_names,
         agent_id=agent_id,
@@ -447,7 +457,9 @@ def _collect_otel_tool_calls(attrs: dict[str, Any]) -> list[ToolCall]:
 # ---- OpenInference mapping (§5.3) ----
 
 
-def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
+def _from_openinference(
+    span: Span, common: dict[str, Any], prices: PriceTable
+) -> Observation:
     attrs = span.attributes
     kind_raw = _to_str_or_none(attrs.get("openinference.span.kind")) or ""
     obs_type: ObservationType = _OI_KIND_TO_TYPE.get(kind_raw.upper(), "SPAN")
@@ -477,8 +489,14 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
     usage = TokenUsage(
         prompt_tokens=_to_int(attrs.get("llm.token_count.prompt")),
         completion_tokens=_to_int(attrs.get("llm.token_count.completion")),
-        cache_read_tokens=_to_int(attrs.get("llm.token_count.prompt_cache.read")),
-        cache_creation_tokens=_to_int(attrs.get("llm.token_count.prompt_cache.write")),
+        cache_read_tokens=_to_int(
+            attrs.get("llm.token_count.prompt_details.cache_read")
+            or attrs.get("llm.token_count.prompt_cache.read")
+        ),
+        cache_creation_tokens=_to_int(
+            attrs.get("llm.token_count.prompt_details.cache_write")
+            or attrs.get("llm.token_count.prompt_cache.write")
+        ),
         total_tokens=_to_int(attrs.get("llm.token_count.total")),
     )
     if usage.total_tokens == 0 and (usage.prompt_tokens or usage.completion_tokens):
@@ -513,7 +531,7 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
         model=model,
         model_parameters=model_params,
         usage=usage,
-        cost=_empty_cost(),
+        cost=cost_of(attrs, obs_type=obs_type, model=model, usage=usage, prices=prices),
         tool_calls=tool_calls,
         tool_call_names=tool_call_names,
         agent_id=agent_id,

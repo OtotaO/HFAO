@@ -846,10 +846,10 @@ def test_rejected_spans_reported_in_partial_success(
 
     real = server_mod.normalize
 
-    def flaky(sp: Span, *, default_project_id: str) -> list[Observation]:
+    def flaky(sp: Span, **kwargs: Any) -> list[Observation]:
         if sp.name == "poison":
             raise RuntimeError("boom")
-        return real(sp, default_project_id=default_project_id)
+        return real(sp, **kwargs)
 
     monkeypatch.setattr(server_mod, "normalize", flaky)
     client, buffer = ingest_client

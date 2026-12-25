@@ -506,6 +506,29 @@ class ClickHouseBackend:
         cols = list(res.column_names)
         return [dict(zip(cols, r, strict=True)) for r in res.result_rows]
 
+    def unpriced_calls(
+        self, project_id: str, *, date_from: datetime, date_to: datetime
+    ) -> int:
+        sql = """
+        SELECT count()
+        FROM events FINAL
+        WHERE project_id = %(p)s
+          AND toDate(start_time) BETWEEN %(df)s AND %(dt)s
+          AND type IN ('GENERATION', 'EMBEDDING')
+          AND total_tokens > 0
+          AND total_cost_usd = 0
+        """
+        with self._lock:
+            res = self._client.query(
+                sql,
+                parameters={
+                    "p": project_id,
+                    "df": date_from.date(),
+                    "dt": date_to.date(),
+                },
+            )
+        return int(res.result_rows[0][0])
+
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
         """Run one read-only query scoped to ``project_id`` (§6.2, §13.5).
 

@@ -109,6 +109,13 @@ class StorageBackend(Protocol):
         """
         ...
 
+    def unpriced_calls(
+        self, project_id: str, *, date_from: datetime, date_to: datetime
+    ) -> int:
+        """Model calls with tokens but no cost, by whole days as
+        :meth:`cost_rollup` (§16 Q-43)."""
+        ...
+
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
         """Read-only SQL for monitor engine and console SQL playground.
 

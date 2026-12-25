@@ -949,6 +949,20 @@ def cockpit_cost_rollup(
     return out
 
 
+def cockpit_unpriced_calls(project: str, window: str = "7d") -> int:
+    """Model calls in the window stored without a cost (§16 Q-43)."""
+    from datetime import datetime, timezone
+
+    project = _authorize(project)
+    now = datetime.now(timezone.utc)
+    with _open_backend() as backend:
+        return backend.unpriced_calls(
+            project,
+            date_from=now - _parse_cockpit_window(window),
+            date_to=now,
+        )
+
+
 def _parse_cockpit_window(window: str):  # type: ignore[no-untyped-def]
     """Local copy of the MCP window parser to keep cockpit self-contained."""
     from datetime import timedelta
@@ -1392,6 +1406,19 @@ def cockpit_cost_chart_html(rows: list[list[Any]], group: str) -> str:
         )
     title = html.escape(f"Cost by {group}")
     return f'<div class="hfao-cost-chart"><strong>{title}</strong>{"".join(bars)}</div>'
+
+
+def cockpit_unpriced_notice_html(count: int) -> str:
+    """Says how many calls the totals below leave out, if any (§16 Q-43)."""
+    if not count:
+        return ""
+    calls = "1 model call is" if count == 1 else f"{count} model calls are"
+    return (
+        f'<div class="hfao-unpriced"><strong>{calls} unpriced</strong> in this window: '
+        "tokens were recorded but no cost, so the totals leave them out. Prices come "
+        "from the JSON file named by <code>HFAO_PRICES_PATH</code> on the ingest "
+        "server and apply to new calls only.</div>"
+    )
 
 
 def _clip(value: object, n: int = 200) -> str:
@@ -2116,13 +2143,14 @@ def _build_costs_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     def _rollup(p: str, group: str, window: str) -> tuple[dict[str, Any], str]:
         try:
             rows = cockpit_cost_rollup(p, [group], window)
+            unpriced = cockpit_unpriced_calls(p, window)
         except CockpitAuthError:
             raise
         except (ValueError, KeyError) as exc:
             raise gr.Error(str(exc)) from exc
         return (
             {"headers": [group, *_COSTS_HEADERS_TAIL], "data": rows},
-            cockpit_cost_chart_html(rows, group),
+            cockpit_unpriced_notice_html(unpriced) + cockpit_cost_chart_html(rows, group),
         )
 
     fn = _exported(

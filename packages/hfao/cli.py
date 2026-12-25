@@ -302,9 +302,9 @@ def _ingest_one(
     for obs in observations:
         processed = offloader.offload(redactor.redact_observation(obs))
         if cost_usd is not None:
-            # The normalizer leaves CostBreakdown empty — OTel GenAI has no
-            # standard cost attribute yet. Demo cost shows the rollup path
-            # works end-to-end and keeps the dashboard column meaningful.
+            # OTel GenAI has no standard cost attribute, so a synthetic span
+            # carries none. Demo cost shows the rollup path works end-to-end
+            # and keeps the dashboard column meaningful.
             processed = msgspec.structs.replace(
                 processed,
                 cost=CostBreakdown(

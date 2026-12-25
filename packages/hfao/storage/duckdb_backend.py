@@ -537,6 +537,24 @@ class DuckDBBackend:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
+    def unpriced_calls(
+        self, project_id: str, *, date_from: datetime, date_to: datetime
+    ) -> int:
+        sql = """
+        SELECT count(*)
+        FROM events_current
+        WHERE project_id = ?
+          AND CAST(start_time AS DATE) BETWEEN ? AND ?
+          AND type IN ('GENERATION', 'EMBEDDING')
+          AND total_tokens > 0
+          AND total_cost_usd = 0
+        """
+        with self._lock:
+            row = self._con.execute(
+                sql, [project_id, date_from.date(), date_to.date()]
+            ).fetchone()
+        return int(row[0]) if row else 0
+
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
         """Run one read-only query scoped to ``project_id`` (§6.2, §13.5).
 

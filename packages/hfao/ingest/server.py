@@ -40,6 +40,7 @@ from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import IngestBuffer, make_buffer
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_log_spans, parse_traces
+from hfao.ingest.prices import PriceTable, load_prices
 from hfao.ingest.redact import RedactionConfig, Redactor
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
@@ -134,6 +135,7 @@ def create_app(
     on_shutdown: Callable[[], None] | None = None,
 ) -> Starlette:
     redactor = redactor or Redactor(RedactionConfig.for_profile(config.redaction_profile))
+    prices = load_prices(config.prices_path)
     body_offloader = body_offloader or BodyOffloader(
         LocalBodyStore(config.bodies_path),
         threshold_bytes=config.body_offload_threshold_bytes,
@@ -149,6 +151,7 @@ def create_app(
             config=config,
             redactor=redactor,
             body_offloader=body_offloader,
+            prices=prices,
         )
 
     async def v1_logs(request: Request) -> Response:
@@ -263,6 +266,7 @@ async def _handle_traces(
     config: HFAOConfig,
     redactor: Redactor,
     body_offloader: BodyOffloader,
+    prices: PriceTable,
 ) -> Response:
     if buffer.near_full():
         return _too_busy()
@@ -287,7 +291,7 @@ async def _handle_traces(
         try:
             span_obs = [
                 body_offloader.offload(redactor.redact_observation(obs))
-                for obs in normalize(sp, default_project_id=config.project)
+                for obs in normalize(sp, default_project_id=config.project, prices=prices)
             ]
             span_scores = [
                 redactor.redact_score(s)
@@ -408,6 +412,7 @@ def serve(config: HFAOConfig) -> None:
     ``IngestWriter`` in :func:`granian_app` (a factory). The parent must not
     open the DuckDB file itself, because the worker needs its write lock.
     """
+    load_prices(config.prices_path)  # refuse to start, rather than fail each worker
     _SERVE_CONFIG[0] = config
     _run_granian(config)
 
