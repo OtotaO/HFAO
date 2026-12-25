@@ -20,10 +20,13 @@ section covers the work on this branch since `main`.
   URLs: e-mail addresses are refused at creation, and existing ones are recorded
   as `unsupported channel` (§16 Q-33, Q-34).
 - **`hfao up` listens on `127.0.0.1`** instead of `0.0.0.0`, and exits for any
-  other `--host` until `hfao user add NAME --role owner` has created a user. The
-  cockpit container therefore restarts until one exists. Its entrypoint is now
-  `hfao`: `docker run IMAGE --port N` becomes
-  `docker run IMAGE up --host 0.0.0.0 --port N` (Q-39).
+  other `--host`, and for `--share`, until a user exists. Create one with
+  `hfao user add NAME --role owner`, or let the first start create it: set
+  `HFAO_ADMIN_USER` and `HFAO_ADMIN_PASSWORD_FILE` (Compose, `hfao up`), or
+  `admin.user` and `admin.passwordSecretRef` (Helm). A cockpit container with
+  neither restarts until a user exists. Its entrypoint is now `hfao`:
+  `docker run IMAGE --port N` becomes
+  `docker run IMAGE up --host 0.0.0.0 --port N` (Q-39, Q-49).
 - **`hfao up` runs everything on DuckDB**: the cockpit, OTLP ingest (`:4318`), the
   MCP server (`:4319/mcp`) and the background workers. Do not start
   `python -m hfao.ingest.server` beside it. Commands that open the DuckDB file,
@@ -31,14 +34,36 @@ section covers the work on this branch since `main`.
 - **On ClickHouse, start `hfao worker`** next to `hfao up` and ingest, exactly
   once. Without it nothing evaluates monitors or purges old data (Q-28).
 - **Automatic attribution can call your judge.** With a provider key and its SDK
-  installed, up to 10 failing traces a minute are sent to the judge model. There
-  is no daily limit yet (Q-28; Q-52 is open).
+  installed, failing traces are sent to the judge model, at most 200 requests a day
+  per process. The images now include the Anthropic and OpenAI SDKs, so a key that
+  had no effect there does now. `HFAO_AUTO_JUDGE_DAILY_LIMIT` changes the limit, `0`
+  turns it off (Q-28, Q-51, Q-52).
+- **OpenAI judge: set a model before 2027-01-14.** OpenAI's SDK lists the default,
+  `gpt-4o-mini`, as shutting down then. Set `HFAO_JUDGE_PROVIDER=openai` and
+  `HFAO_JUDGE_MODEL` (Q-62 is open).
+- **Do not go back to an older version** after this one has opened a database: the
+  costs of what the older one purges can be lost. DuckDB files get a helper table,
+  `cost_daily_purged`. On ClickHouse the user needs `ALTER UPDATE` on `events` as
+  well as `ALTER DELETE` (Q-53).
+- **Redis needs clearly more than 512 MiB.** The span and message streams may take 256 MiB
+  each, for the whole deployment; ingest answers 429 from 80% of that. This replaces
+  the limit of 1,000,000 batches. `RedisBuffer` has no `max_len` argument any more
+  (Q-61).
+- **Ingest starts without Redis** and answers 503 until it is there, instead of
+  failing at start. Check the log, not only the process (Q-58).
+- **Upgrade all ingest workers together.** An older worker takes a merged input with
+  a system message for the span's own, and then ignores further messages for it
+  (Q-56).
+- **Large bodies need a shared directory.** The cockpit with the MCP server, ingest
+  and the worker must all see `HFAO_BODIES_PATH`. If you launch the cockpit with your
+  own `demo.launch()`, pass `app_kwargs=app_kwargs()` (Q-60).
 - **Compose** — the base file has one service, `cockpit`, with all three ports;
   the `ingest` service moved to the ClickHouse overlay, which needs Docker Compose
   2.24.4 or later. An explicit `HFAO_DUCKDB_PATH=/data/hfao.duckdb` is now used as
   it is; the cockpit used to replace it (Q-25).
 - **Helm** — the ClickHouse shape has a third Deployment, `worker`, with its own
-  image (`imageWorker`). `hot.backend=duckdb` renders one pod with a volume.
+  image (`imageWorker`). `hot.backend=duckdb` renders one pod with a volume. Upgrade
+  with `--reset-then-reuse-values`: `--reuse-values` lacks the new `admin` section.
 - **Ingest requires an API key once one exists.** If you have issued keys, for
   the MCP server for example, exporters without one now get 401. Set
   `HFAO_API_KEY` to a key of role `member` or above. The project must exist in
@@ -62,12 +87,29 @@ section covers the work on this branch since `main`.
   `skipped_judge` (Q-29).
 - **OpenAI Agents** now have their name as `agent_id`, so costs grouped by
   `agent_id` show them by name (Q-48).
-- A custom `StorageBackend` needs two new methods, `replace_causal_edges` and
-  `unpriced_calls` (Q-31, Q-43). An unsupported control-plane DSN raises
+- A custom `StorageBackend` needs five new methods: `replace_causal_edges`,
+  `unpriced_calls`, `unattributed_failures`, `get_observations` and `project_ids`
+  (Q-23, Q-28, Q-31, Q-43, Q-57). An unsupported control-plane DSN raises
   `ValueError` instead of `NotImplementedError`.
 
 ### Added
 
+- **First owner from the environment** — `HFAO_ADMIN_USER` and
+  `HFAO_ADMIN_PASSWORD_FILE` create the first cockpit user at start (Q-49).
+- **Hugging Face Spaces** — the extra `hfao[space]`; the account that owns the Space
+  becomes owner when it first signs in (Q-50). Not tested on a real Space.
+- **Judge SDKs** — the extra `hfao[judge]` installs `anthropic` and `openai`; the
+  images include it (Q-51).
+- **Large bodies** — attribution and the MCP trace tools read them, up to 1 MiB per
+  trace, and mark what they cut. The cockpit offers each one as a download (Q-60).
+- **System messages** — `gen_ai.system.message` log events are merged into the input,
+  first (Q-56).
+- **Projects found in events** are registered while ingest is open, so that they get
+  monitors, insights, retention and attribution (Q-57).
+- **Unfinished webhook deliveries** are sent once more after a restart, for alerts
+  under one hour old; receivers may see a duplicate (Q-59).
+- **Progress of a refused batch** — a warning every 30 seconds while it is split
+  (Q-55).
 - **Auth** — API keys on `/v1/traces` and `/v1/logs`, with workspace and role
   checks (Q-22). Cockpit login with workspaces and roles, and `hfao user add`
   (Q-39).
@@ -121,6 +163,18 @@ section covers the work on this branch since `main`.
 - **Cockpit** — launch offline eval runs from the Evals tab (echo runtime).
 
 ### Fixed
+
+- **Costs of late events** — an event that arrives for a date retention has purged is
+  added to its total. Before, late events were ignored and then replaced it. An event
+  delivered again after its retention period is counted again (Q-53).
+- **Cached tokens outside the prompt count** are charged on top when the reported total
+  equals prompt + completion + cached (Q-54).
+- **Redis outages** — ingest answers 503 with `Retry-After` when Redis does not
+  answer, instead of hanging (Q-58).
+- **Judge replies without text**, such as a refusal, skip Stage 3 and keep earlier
+  hypotheses. Monitor SQL inside a code fence is accepted (Q-51).
+- **Settings** — a wrong value in a whole-number variable gives an error that names
+  the variable (Q-52).
 
 A subsystem audit against SPEC.md. Each fix has a regression test and cites
 its SPEC section in the commit body. By area:
@@ -238,11 +292,10 @@ its SPEC section in the commit body. By area:
 - **Q-18** (2026-06-04) — proactive anomaly surfacing.
 - **Q-19** (2026-06-04) — insight routing intelligence.
 
-- **Q-22 … Q-48** (2026-12-25) — twenty-seven gaps found by two audits, resolved
-  as proposed. Implemented under this heading, except Q-35 (MCP SSO, deferred to
-  after v1.0.0).
+- **Q-22 … Q-61** (2026-12-25) — forty gaps, resolved as proposed. Implemented
+  under this heading, except Q-35 (MCP SSO, deferred to after v1.0.0).
 
-Q-49 to Q-58 were filed on 2026-12-25 and are open.
+Q-62, the successor of the OpenAI judge model, was filed on 2026-12-25 and is open.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

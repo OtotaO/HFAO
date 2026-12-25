@@ -27,6 +27,9 @@ MCP tools, the eval engine, the causal pipeline and the cockpit take a
 | `init_schema()` | Create tables and views if missing. Idempotent. |
 | `write_events(events)` / `write_scores(scores)` / `write_causal_edges(edges)` | Append rows; return the count written. |
 | `get_trace(project_id, trace_id)` | Current version of every observation in a trace. |
+| `get_observations(keys, *, started)` | Single observations by key; ingest merges log messages into them. |
+| `project_ids()` | Every project with stored events. |
+| `unattributed_failures(project_id, …)` | Recent failing traces without causal edges, for automatic attribution. |
 | `replace_causal_edges(project_id, trace_id, edges, methods)` | Replace a trace's edges of the given methods; keep the others. |
 | `list_traces(project_id, *, where_sql, limit, offset)` | One summary row per trace. `where_sql` selects the traces in which at least one observation matches; each summary covers the whole trace. |
 | `search_traces_text(project_id, query, *, limit)` | Substring search over names and bodies; one `list_traces`-shaped row per matching trace. |
@@ -101,7 +104,14 @@ DROP TABLE scores_new;
 ```
 
 `EXCHANGE TABLES` needs the default `Atomic` database engine. Scores that were
-already merged away are gone. Costs need no migration.
+already merged away are gone.
+
+### Costs of purged dates
+
+Both backends upgrade themselves when a newer version first opens the database. Do
+not go back to an older version afterwards: the costs of what it purges can be lost.
+On DuckDB they are kept in a helper table, `cost_daily_purged`, which user SQL cannot
+query.
 
 ## Control plane
 
@@ -146,11 +156,17 @@ At ingest, an `input` or `output` whose UTF-8 encoding is larger than
 2. replaced in the row by an empty string, with `input_ref` / `output_ref` set to the
    `file://` URI of that file.
 
-The cockpit's trace view reads these bodies back, up to 1 MiB for one view, and
-says where the rest is. "Add to dataset" copies the whole body. The cockpit must
-see the same directory as ingest. The MCP tools and causal attribution do not
-read bodies back (§16 Q-60, open). Only local paths are implemented:
-passing `s3://hfao-bodies` creates a local directory literally named `s3:`.
+These readers fill the bodies in again, up to 1 MiB per trace, and mark what they
+cut or cannot read: the cockpit's trace view, the MCP tool `get_trace` and trace
+resource, and causal attribution. The smallest bodies go first, and none gets more
+than an equal share of what is left, so a trace with less than 1 MiB of large bodies
+is read whole. The cockpit also offers each body as a
+[download](cockpit.md#large-bodies), and "Add to dataset" copies the whole body.
+SQL and text search see an empty string.
+
+The cockpit (with the MCP server), ingest and the worker must therefore see the same
+directory. Only local paths are implemented: passing `s3://hfao-bodies` creates a
+local directory literally named `s3:`.
 There is no S3, MinIO or HF Bucket body store, and no per-project encryption
 of offloaded bodies (SPEC §13.5).
 
@@ -163,6 +179,7 @@ of offloaded bodies (SPEC §13.5).
 | Anomaly detection | 5 min | [looks for insights](insights.md#scheduling) |
 | Retention | 24 h, first at start | [purges per stored policy](retention.md) |
 | Causal attribution | 60 s | [explains recent failing traces](causal/index.md#automatic-attribution) |
+| Projects | 60 s, first at start | registers projects found in events, while ingest is open |
 
 With DuckDB `hfao up` runs them. With ClickHouse they are a process of their own,
 `hfao worker`, which refuses to start on DuckDB:
@@ -178,9 +195,13 @@ and nothing stops you from starting one.
 
 They cover every project in the control plane, and read that list again on each
 pass. The configured `HFAO_PROJECT` is registered in the `default` workspace at
-start. A project that exists only in events, because a client wrote to it while
-ingest was open, is not covered until something registers it, such as a first
-write in the cockpit (SPEC §16 Q-57, open).
+start.
+
+While no live API key exists, clients can write to any project id, and the workers
+register the ids they find in events in the `default` workspace. Issuing a key stops
+this. The projects registered until then stay, and if every key is revoked it
+starts again. A client that invents ids gets a control-plane row for each, at most
+500 a minute.
 
 ## Deployment shapes
 
@@ -209,8 +230,9 @@ uv run hfao worker                       # background workers
 
 These three commands were run against live servers, and a trace sent to the
 ingest server came back from `hfao query`. Without `HFAO_REDIS_URL`, ingest
-buffers in memory and runs one process. Ingest and the worker must see the same
-`HFAO_BODIES_PATH`, or old bodies are never deleted.
+buffers in memory and runs one process. All three must see the same
+`HFAO_BODIES_PATH`, or large bodies cannot be read and are never deleted. The ClickHouse
+user needs `ALTER UPDATE` and `ALTER DELETE` on `events`, for retention.
 
 ### Docker Compose (not run)
 
@@ -219,31 +241,41 @@ buffers in memory and runs one process. Ingest and the worker must see the same
 | `docker-compose.yml` | one service, `cockpit`, which runs `hfao up` with DuckDB and SQLite; ports 7860, 4318 and 4319; everything on the volume `hfao-data` |
 | `docker-compose.clickhouse.yml` (overlay) | `cockpit` (7860, 4319), `ingest` (4318), `worker`, `clickhouse` (24.8), `postgres` (16), `redis` (7) |
 
-The cockpit container exits and is restarted until a user exists (SPEC §16 Q-49,
-open), so create one first. In the DuckDB shape ingest is in the same container
-and is down until then too.
+The container needs a cockpit user to start. Put a password in a file and name both:
 
 ```bash
-docker compose run --rm cockpit user add admin --role owner
+(umask 077; openssl rand -base64 18 > admin-password)
+export HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password
 docker compose up -d
 ```
 
-With ClickHouse, give both files to both commands:
+With ClickHouse, start both files instead:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml run --rm cockpit user add admin --role owner
+export HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password
 docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up -d
 ```
+
+- `HFAO_ADMIN_PASSWORD_FILE` is a path on the host, relative to the Compose file.
+  Compose mounts it as the secret `hfao_admin_password`.
+- The user is created [only while there is none](auth.md#the-first-user-from-the-environment).
+  Later starts need neither variable. The container has the file mounted, so delete
+  it only after a start without them.
+- To be asked for the password instead, run
+  `docker compose run --rm cockpit user add admin --role owner` before the first
+  start, with the same `-f` options.
+- With neither, the container exits and is restarted until a user exists. In the
+  DuckDB shape ingest is in it and is down too.
 
 - The overlay needs Docker Compose 2.24.4 or later, for `!override`.
 - All ports are published on every interface of the host, and in the overlay so
   are ClickHouse, Postgres and Redis, with the development passwords in the file.
 - The user protects the cockpit only. Ingest takes unauthenticated writes until
   the first [API key](mcp.md#issuing-a-key) exists (§16 Q-22).
-- `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `HF_TOKEN` are passed through, but the
-  images contain neither the Anthropic nor the OpenAI SDK, so only the Hugging
-  Face [judge](causal/index.md#judges) can work, with `HFAO_JUDGE_MODEL` set to one
-  of its models (§16 Q-51, open).
+- `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `HF_TOKEN` are passed through, and the
+  images contain the SDKs of all three [judges](causal/index.md#judges). With a key
+  set, failing traces are sent to the judge, up to `HFAO_AUTO_JUDGE_DAILY_LIMIT`
+  requests a day (200).
 
 ### Kubernetes / Helm (not run)
 
@@ -258,16 +290,21 @@ addresses. What it renders depends on `hot.backend`:
 No images are published: build and push them yourself and set repository and tag
 of `image`, `imageIngest` and `imageWorker` (`duckdb` needs `image` only).
 
-The cockpit pod exits and is restarted until a user exists. The chart's notes
-print the `kubectl` commands that create one, for either backend; for an external
-control plane:
+The cockpit pod needs a user to start. Put the password in a Secret and name both in
+the values:
 
 ```bash
-kubectl run hfao-user-add --rm -it --restart=Never \
-    --image=<cockpit image> \
-    --overrides='{"spec": {"enableServiceLinks": false}}' \
-    --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
+kubectl create secret generic hfao-admin --from-literal=admin-password="$(openssl rand -base64 18)"
+helm install hfao helm/hfao --set admin.user=admin --set admin.passwordSecretRef=hfao-admin …
 ```
+
+The key in the Secret must be `admin-password`. Without these values the pod exits
+and is restarted until a user exists; the chart's notes then print the `kubectl`
+commands that create one.
+
+When you upgrade a release installed with an older chart, use
+`--reset-then-reuse-values`, not `--reuse-values`: the old values have no `admin`
+section, and the templates are expected to fail on it.
 
 | Value | Maps to |
 | :-- | :-- |
@@ -277,7 +314,8 @@ kubectl run hfao-user-add --rm -it --restart=Never \
 | `redis.url` | `HFAO_REDIS_URL` |
 | `bodies.path` | `HFAO_BODIES_PATH` |
 | `hfBucket` | `HFAO_HF_BUCKET` |
-| `judge.provider`, `judge.model` | `HFAO_JUDGE_PROVIDER`, `HFAO_JUDGE_MODEL` |
+| `admin.user`, `admin.passwordSecretRef` | `HFAO_ADMIN_USER`, `HFAO_ADMIN_PASSWORD_FILE` (cockpit only) |
+| `judge.provider`, `judge.model`, `judge.autoDailyLimit` | `HFAO_JUDGE_PROVIDER`, `HFAO_JUDGE_MODEL`, `HFAO_AUTO_JUDGE_DAILY_LIMIT` |
 | `apiKeysSecretRef` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HF_TOKEN` |
 | `oidc.issuerUrl`, `oidc.clientId`, `oidc.clientSecretRef` | `HFAO_OIDC_*` |
 | `mcp.readOnly` | `HFAO_MCP_READ_ONLY` |
@@ -287,6 +325,7 @@ Set other variables, such as `HFAO_REDACTION_PROFILE`, with `extraEnv`. A price
 file also needs `extraVolumes` and `extraVolumeMounts`; `values.yaml` has an example.
 
 On ClickHouse the chart mounts no volume for offloaded bodies. Each ingest pod
-then writes them to its own disk: they are lost with the pod, and the worker
-cannot delete old ones. Add a volume shared by ingest and the worker, and set
+then writes them to its own disk: they are lost with the pod, the cockpit, the MCP
+tools and attribution cannot read them, and the worker cannot delete old ones. Add
+a volume shared by all of them with `extraVolumes` and `extraVolumeMounts`, and set
 `bodies.path`.

@@ -21,7 +21,9 @@ you create one.
 1. For every enabled policy with `hot_days > 0`, calls
    `backend.purge_old(project_id, before=now - hot_days)`, which deletes from
    `events`, `scores` and `causal_edges` and returns a count per table. The
-   daily [cost totals](cost.md#the-daily-rollup) of those events are kept.
+   daily [cost totals](cost.md#the-daily-rollup) of those events are kept. On
+   ClickHouse this first runs an `ALTER TABLE … UPDATE` on `events` and waits for
+   it, which can take long on a very large table.
 2. If `bodies_root` is given, walks `{bodies_root}/{project_id}/` and unlinks
    files whose modification time is older than `bodies_days`, then removes
    empty directories.

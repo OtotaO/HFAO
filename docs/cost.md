@@ -81,9 +81,12 @@ print(f"{o.cost.input_cost_usd:.4f} {o.cost.output_cost_usd:.4f} {o.cost.total_c
 The numbers are examples, not anyone's prices. Of the 10,000 input tokens, 8,000
 came from the cache and are charged at the cache rate, the other 2,000 at the
 input rate. Without a cache rate, cached tokens are charged at the input rate.
-If a client reports more cached than input tokens, the two are taken as separate
-counts. A client that always counts them separately, as the Anthropic API does,
-is otherwise charged too little (SPEC §16 Q-54, open).
+
+Some clients count cached tokens beside the input tokens, as the Anthropic API
+does. HFAO then charges them on top. It recognises this when the reported total
+equals input + output + cached (reads and writes), or when there are more cached
+than input tokens. Without a total that shows it, cached tokens are taken to be
+part of the input, and such a client is charged too little.
 
 The ingest server reads the file once, at start-up, and does not start if the
 file is missing, is not valid JSON, has an unknown field or a negative rate:
@@ -111,9 +114,10 @@ values are stored as empty strings.
 | ClickHouse | `cost_rollup` aggregates the latest version of each event when asked; `refresh_cost_rollup()` is a no-op. Do not read costs from `cost_daily_mv` in your own SQL: it counts every version of an event that was written again. |
 
 Daily totals are kept when [retention](retention.md) deletes the events. A date
-that is only partly deleted keeps its complete total; events that arrive for it
-later are not added while they are fewer than the calls already counted, and
-replace the total from then on (SPEC §16 Q-53, open).
+that is only partly deleted keeps its complete total. Events that arrive later for
+a deleted date are added to its total. HFAO cannot tell whether it has seen them
+before: an event that is delivered again after its retention period is counted
+again.
 
 On DuckDB the [background workers](storage.md#background-workers) in `hfao up`
 refresh the rollup every 60 seconds, so `backend.cost_rollup`, the MCP tool

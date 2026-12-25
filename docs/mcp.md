@@ -164,6 +164,12 @@ Notes on specific tools:
   least one observation matches; each summary covers the whole trace.
 - `search_traces` looks for the query as literal text, ignoring case. There is
   no semantic search in v1 (SPEC §16 Q-36).
+- `get_trace` and the trace resource include
+  [offloaded bodies](storage.md#body-offload), up to 1 MiB per trace. An
+  observation with a body that was cut or cannot be read has the keys `input_note`
+  and `output_note`, which say so. They are HFAO's words, not trace content.
+- `search_traces` and the `where` of `list_traces` do not look inside offloaded
+  bodies.
 - `run_eval` with a `runtime_url` makes the HFAO server send each dataset item's
   input and metadata to that address. Addresses are not restricted, so whoever
   holds a `member` key can reach hosts that only the server can reach.

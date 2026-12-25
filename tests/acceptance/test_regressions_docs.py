@@ -271,10 +271,13 @@ def test_readme_matches_cockpit_and_parquet_export() -> None:
 
 
 def test_no_resolved_question_is_called_pending() -> None:
-    """SPEC §16.1 resolved Q-22 to Q-48; the pages said "pending" for most."""
-    for path in (REPO / "README.md", *DOCS.rglob("*.md")):
+    """SPEC §16.1 resolved Q-22 to Q-61; the pages said "pending" or "open"."""
+    spec = (REPO / "SPEC.md").read_text(encoding="utf-8")
+    resolved = set(re.findall(r"^- \*\*(Q-\d+) resolved", spec, re.MULTILINE))
+    for path in (REPO / "README.md", REPO / "CHANGELOG.md", *DOCS.rglob("*.md")):
         flat = " ".join(path.read_text(encoding="utf-8").split())
-        assert not re.findall(r"(Q-\d+)[^.|]{0,20}pending", flat), path
+        called = re.findall(r"(Q-\d+)[^.|)]{0,20}\b(?:pending|open)\b", flat)
+        assert not resolved.intersection(called), path
 
 
 def test_open_questions_table_matches_the_spec() -> None:
@@ -302,6 +305,13 @@ _NO_LONGER_TRUE = (
     "never started",
     "never triggered",
     "hfapimodel",
+    # Q-49 to Q-61
+    "14,400",
+    "no daily limit",
+    "--share is not refused",
+    "including gen_ai.system.message",
+    "do not read bodies back",
+    "a number of messages",
 )
 
 

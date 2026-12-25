@@ -451,19 +451,19 @@ def test_readme_quickstart_programs_compile() -> None:
         compile(program, "README.md", "exec")
 
 
-def test_container_docs_create_the_first_user_before_compose_up() -> None:
-    """§16 Q-39: without a user the container exits, ingest included."""
+def test_container_docs_create_the_first_user_with_compose_up() -> None:
+    """§16 Q-39, Q-49: without a user the container exits, ingest included."""
     for page in (README, REPO / "docs" / "storage.md", REPO / "docs" / "DOGFOOD_CLAUDE_CODE.md"):
         blocks = [
             b
             for b in _code_blocks(page.read_text())
-            if re.search(r"^docker compose .*\bup\b", b, re.MULTILINE)
+            if re.search(r"\bdocker compose .*\bup\b", b)
         ]
         assert blocks, page.name
         for block in blocks:
-            up_at = re.search(r"^docker compose .*\bup\b", block, re.MULTILINE)
-            assert up_at is not None
-            assert "run --rm cockpit user add" in block[: up_at.start()], page.name
+            before = block[: block.index("docker compose")]
+            assert "HFAO_ADMIN_USER=" in before, page.name
+            assert "HFAO_ADMIN_PASSWORD_FILE=" in before, page.name
 
 
 def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> str:

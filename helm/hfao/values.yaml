@@ -70,7 +70,7 @@ redis:
 
 # Body offload (§6.6). Only a local filesystem body store exists (§16 Q-6);
 # an s3:// / r2:// / hf:// value is treated as a local directory name. Use
-# a path on a persistent volume shared by every ingest pod and the worker,
+# a path on a persistent volume shared by the cockpit, every ingest pod and the worker,
 # whose retention pass prunes it (this chart mounts none on ClickHouse; add it
 # with extraVolumes and extraVolumeMounts below). With hot.backend=duckdb the default is /data/bodies on the volume.
 bodies:

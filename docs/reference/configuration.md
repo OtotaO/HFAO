@@ -3,8 +3,7 @@
 HFAO is configured through environment variables, read once per process by
 `hfao.config.HFAOConfig.from_env()`. There is no configuration file.
 
-This page lists every variable in SPEC Appendix A and the two that SPEC §16
-added to it, checked one by one against
+This page lists every variable in SPEC Appendix A, checked one by one against
 `packages/hfao/config.py` and against the code that consumes each setting.
 Defaults in the table were read back from a process started with an empty
 environment.
@@ -29,7 +28,9 @@ is read into `HFAOConfig` and nothing acts on it.
 | `HFAO_HF_BUCKET` | unset | **parsed only** | **mismatch** — nothing reads it; `hfao parquet export` takes `--hf-bucket` instead |
 | `HFAO_MCP_READ_ONLY` | `false` | MCP server write tools | yes — true for `1`, `true`, `yes`, `on` (case-insensitive). `score_observation`, `create_subscription` and `run_eval` are refused when it is true ([MCP](../mcp.md#read-only-mode)). |
 | `HFAO_JUDGE_PROVIDER` | `anthropic` | `select_judge` | yes — one of `anthropic`, `openai`, `hf`; anything else raises `ValueError` |
-| `HFAO_JUDGE_MODEL` | `claude-haiku-4-5` | `select_judge` | yes — given only to the configured provider (`HFAO_JUDGE_PROVIDER`), and to `openai` only when you change it from the default. An Anthropic or OpenAI fallback uses its own default (`claude-haiku-4-5`, `gpt-4o-mini`). `hf`, configured or as a fallback, is used only when this variable differs from the default ([Causal attribution](../causal/index.md#judges)) |
+| `HFAO_JUDGE_MODEL` | `claude-haiku-4-5` | `select_judge` | yes — given only to the configured provider (`HFAO_JUDGE_PROVIDER`), and to `openai` only when you change it from the default. An Anthropic or OpenAI fallback uses its own default (`claude-haiku-4-5`, `gpt-4o-mini`; for OpenAI, [set a model before 2027-01-14](../causal/index.md#judges)). `hf`, configured or as a fallback, is used only when this variable differs from the default ([Causal attribution](../causal/index.md#judges)) |
+| `HFAO_AUTO_JUDGE_DAILY_LIMIT` | `200` | [automatic attribution](../causal/index.md#automatic-attribution) in `hfao up` and `hfao worker` | yes (§16 Q-52) — requests to the judge per UTC day and process; `0` is off, a negative value raises `ValueError` |
+| `HFAO_ADMIN_USER`, `HFAO_ADMIN_PASSWORD_FILE` | unset | `hfao up`, at start-up | yes (§16 Q-49) — the [first owner](../auth.md#the-first-user-from-the-environment), created only while no user exists. Set both or neither. Ignored on a Hugging Face Space. |
 | `HFAO_OIDC_ISSUER_URL` | unset | **parsed only** | **mismatch** — no code builds an OIDC flow from it ([Auth](../auth.md#single-sign-on)) |
 | `HFAO_OIDC_CLIENT_ID` | unset | **parsed only** | same |
 | `HFAO_OIDC_CLIENT_SECRET` | unset | **parsed only** | same |
@@ -101,6 +102,9 @@ SDKs' default clients, which read their own environment variables (the Compose
 file passes `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `HF_TOKEN` through for
 this purpose). No judge was run against a real provider for these docs.
 
+A variable that takes a whole number stops the process with a message that names it
+if the value is something else.
+
 ## Not configurable through the environment
 
 - Single redaction kinds, `hash_only` and Presidio: pass a `Redactor` to
@@ -109,5 +113,7 @@ this purpose). No judge was run against a real provider for these docs.
   the ingest writer: constants in `hfao/ingest/server.py`.
 - Intervals and limits of the [background workers](../storage.md#background-workers),
   such as the 10 traces a minute of automatic attribution: constants in the code.
+  Only its daily limit is a variable.
+- Limits and time-outs of the Redis buffer: constants in `hfao/ingest/buffer.py`.
 - Retention periods: per-project policies in the control plane
   ([Retention](../retention.md)).

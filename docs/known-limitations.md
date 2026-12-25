@@ -7,8 +7,8 @@ all others were reproduced by running something.
 
 This page describes; it does not decide. Where the code and the specification
 disagree, which of them should change is a question for SPEC §16. The
-[last section](#open-spec-16-questions) lists the questions that are still open,
-with today's behaviour.
+[last section](#open-spec-16-questions) lists what is still open, with today's
+behaviour.
 
 ## Running the services
 
@@ -28,11 +28,6 @@ says; the standalone ingest server uses Granian.
 A second `hfao worker` on the same stores sends every alert twice. Nothing
 prevents it. *(read)*
 
-### Containers need a user first
-
-A container that serves the cockpit exits and is restarted until a user exists
-([Storage](storage.md#docker-compose-not-run)); SPEC §16 Q-49, open.
-
 ### `hfao up` needs the repository root on the import path
 
 `uv run hfao up` from the repository root exits 1 with
@@ -49,9 +44,15 @@ The command in the message works.
 ### Automatic attribution has limits
 
 It covers failing traces of the last 24 hours, at most 10 a minute over all
-projects. Which traces were already tried without a result is kept in memory
-only, so a restart tries them, and may bill a judge call for them, once more. See
-[Causal attribution](causal/index.md#automatic-attribution). *(read)*
+projects, and sends at most 200 judge requests a day
+([Causal attribution](causal/index.md#automatic-attribution)). *(read)*
+
+- The daily limit is per process and counted in memory: a restart sets it back
+  to 0.
+- A trace that the limit left without a judge is not judged later. Use the button in
+  Trace detail.
+- Which traces were tried without a result is also kept in memory only, so a restart
+  tries them, and may bill a judge call for them, once more.
 
 ## Storage and deployment
 
@@ -62,11 +63,16 @@ a URI root is not rejected.
 There is no S3, MinIO or HF Bucket store, and no per-project body encryption
 (SPEC §6.6, §13.5).
 
-The cockpit loads at most 1 MiB of offloaded bodies for one trace view and cannot
-stream longer ones, as SPEC §6.6 asks. The MCP tools and causal attribution do
-not read them: an input or output over 64 KiB is empty there, with the file's
-address in `input_ref` or `output_ref` (§16 Q-60, open). Raise `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` to keep larger
-bodies in the database.
+The cockpit's trace view, the MCP server and causal attribution read at most 1 MiB of
+offloaded bodies per trace. What was cut is marked, but attribution misses evidence
+in it. The judge sees at most 500 characters of any body, and that cut is not
+marked. The whole body is available as a [download](cockpit.md#large-bodies) in the
+cockpit only.
+
+SQL filters and text search see offloaded bodies as empty. Raise
+`HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` to keep larger bodies in the database. MCP
+responses contain the server's file path of each one, in `input_ref` and
+`output_ref`.
 
 On Helm with ClickHouse no shared volume is mounted for them
 ([Storage](storage.md#kubernetes-helm-not-run)).
@@ -81,6 +87,17 @@ On Helm with ClickHouse no shared volume is mounted for them
 - Costs of days that an older version already purged may be too high, because
   they count every version of an event that was written again. A day the older
   version had half purged is too low. *(read)*
+
+- If a client sends an event again with a start time in another hour, the two are
+  separate rows, and both count in the costs. *(read)*
+- A retention pass first marks the rows it will delete and waits for that. On a very
+  large `events` table this can take long and delay the other workers. *(read)*
+
+### Costs of late events
+
+An event that is delivered again after retention deleted it is counted again
+([Cost](cost.md#the-daily-rollup)). Totals that a version before this rule had
+already replaced by late events cannot be restored.
 
 ### Postgres control plane
 
@@ -108,6 +125,9 @@ CI builds the images. The acceptance tests ran against ClickHouse 24.8, Postgres
 16 and Redis 7, with `hfao up`, `hfao worker` and ingest as separate processes.
 No images are published; the Helm chart's default image tags will not pull
 until you build and push your own.
+
+`helm upgrade --reuse-values` from an older chart has no `admin` section and is
+expected to fail; use `--reset-then-reuse-values`. *(read)*
 
 ## Ingest
 
@@ -138,6 +158,22 @@ model you priced at 0 is counted as unpriced on the Costs tab.
 `strict` hash is unsalted: it can be reversed by guessing the id. Only IPv4
 addresses are recognised, and only in `strict`. There is no per-project setting.
 
+### Redis limits do not cover everything
+
+- The dead-letter stream `hfao:dlq` has no limit.
+- A Redis that is out of memory, or answers with another error, makes ingest answer
+  500, which OTLP exporters do not retry. Only an unreachable or silent Redis gives
+  503.
+- Several busy workers can pass the 80% mark for up to a second.
+
+See [Ingest](ingest.md#when-redis-does-not-answer). *(read)*
+
+### Cached tokens without a total
+
+A client that counts cached tokens beside the prompt tokens, but sends no total that
+includes them, is charged too little
+([Cost](cost.md#price-file)). Send the cost from the client instead.
+
 ### Other gaps
 
 - `/metrics` is unauthenticated, and each worker process counts for itself.
@@ -150,8 +186,8 @@ addresses are recognised, and only in `strict`. There is no per-project setting.
   that only record `mcp._meta.traceparent`. *(read)*
 - A database error that affects every row, such as a missing table, makes the
   writer try each row on its own, which is slow. Clients get 429 once the buffer
-  is nearly full. Overload errors of ClickHouse are recognised and not split.
-  *(read)*
+  is nearly full, and the log shows the progress every 30 seconds. Overload errors
+  of ClickHouse are recognised and not split. *(read)*
 - `OTEL_SEMCONV_STABILITY_OPT_IN` is not read. *(read)*
 - CI does not post the acceptance report as a PR comment (SPEC §14.2); the
   result is in the workflow log.
@@ -188,12 +224,11 @@ channels. It needs the `member` role and is refused in read-only mode.
   belongs to one workspace. Login attempts are not limited.
 - Users added while the cockpit runs without a login lock it until it is
   restarted.
-- `hfao up --share` publishes a cockpit without a login if there are no users
-  (SPEC §16 Q-49, open).
 - With a login, members of the `default` workspace can read projects that exist
   in the trace store but not in the control plane.
-- On a Hugging Face Space `hfao up` fails to start without `gradio[oauth]`, which
-  HFAO does not install (SPEC §16 Q-50, open). Sign-in there was not tested.
+- On a [Hugging Face Space](auth.md#on-a-hugging-face-space) that an organization
+  owns, nobody becomes owner by signing in; add the first user by hand. Sign-in was
+  not tested on a real Space.
 
 ### Cockpit features in SPEC §10.2 that are absent
 
@@ -205,7 +240,7 @@ hypotheses. *(read)*
 
 ### SSO is not wired
 
-`hfao.auth.oidc` and `hfao.auth.hf_oauth` are helper libraries that no
+`hfao.auth.oidc` and the token check of `hfao.auth.hf_oauth` are helpers that no
 surface calls. *(read)* The Hugging Face button of a Space is Gradio's own.
 
 ### Audit coverage is partial
@@ -221,9 +256,10 @@ Channels are http(s) only, and
 [addresses are restricted](monitors.md#channels). Webhooks do not use a proxy
 from the environment, so a host that reaches the internet only through one
 cannot deliver them. A delivery is cut off after 10 seconds; only the name
-lookup before it is not limited. Failed deliveries are not retried, and those of
+lookup before it is not limited. Failed deliveries are not retried; one that a restart
+cut short is [sent once more](monitors.md#what-happens-on-a-breach). Deliveries of
 [subscriptions](insights.md#routing) started by a monitor are not recorded
-anywhere. *(read)*
+anywhere and are not repeated. *(read)*
 
 ## Framework coverage
 
@@ -258,26 +294,14 @@ so the numbers move with the hardware and with other load on it: run
 
 ## Open SPEC §16 questions
 
-Q-22 to Q-48 are resolved in
+Q-22 to Q-61 are resolved in
 [SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md) and implemented,
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-Q-49 to Q-61 are open. SPEC §16 holds a proposed answer for each; none is decided
-or implemented. Until then:
+One question is open. SPEC §16 holds a proposed answer, which is neither decided nor
+implemented:
 
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
-| Q-49 | First login in containers, and `--share` | The cockpit container exits and restarts until a user exists; on DuckDB ingest is in it and is down too. `--share` publishes an open cockpit when there are no users. | [Create the user](storage.md#docker-compose-not-run) before the first start, and before you use `--share`. |
-| Q-50 | Login on Hugging Face Spaces | `hfao up` fails at start there: `gradio[oauth]` is not installed. An account needs an HFAO user of the same name. | Add `gradio[oauth]` to the Space, and create the users with `hfao user add`. Not tested. |
-| Q-51 | Judge SDKs | Neither `anthropic` nor `openai` is installed, also not in the images. Without them their judges are skipped, even with a key set. | Install the SDK next to HFAO, or use the [Hugging Face judge](causal/index.md#judges). |
-| Q-52 | Spending limit for automatic attribution | With a usable judge, up to 10 calls a minute, 14,400 a day, over all projects. | Give `hfao up` or `hfao worker` no provider key. On ClickHouse the cockpit is another process and can keep one for its re-run button. |
-| Q-53 | Costs of events that arrive for a purged date | They are ignored while they are fewer than the calls already counted, and then replace the date's total. | None. Avoid importing old events into a date that retention has purged. |
-| Q-54 | Cached tokens reported outside the prompt count | Pricing takes cached tokens to be part of the prompt tokens. A client that reports them separately is charged too little, unless they outnumber the prompt tokens. | Send the cost from the client ([Cost](cost.md#where-cost-lives)). |
-| Q-55 | Time limit for splitting a refused batch | None. On DuckDB a few bad rows can hold the writer for minutes, and clients get 429. Nothing is lost. | None needed for OTLP exporters that retry on 429. |
-| Q-56 | Message events | `gen_ai.system.message` is dropped with a warning. The JSON shape of merged messages, about four minutes of retries, and a limit that closes `/v1/logs` only are not specified and may change. | Send the messages as the span attribute `gen_ai.input.messages`. |
-| Q-57 | Projects that exist only in events | They get no monitors, insights, retention or automatic attribution. `HFAO_PROJECT` is covered. | Create the project, for example by a first write in the cockpit. |
-| Q-58 | Ingest when Redis does not answer | Requests hang, because the Redis client has no timeout. *(read)* | None. Watch Redis itself; `/health` does not check it. |
-| Q-59 | Webhook deliveries cut short by a restart | The alert history shows "delivery not finished". The delivery is not repeated. | Check the alert history after a restart. |
-| Q-60 | Large bodies in MCP and attribution | An input or output over 64 KiB is empty for the MCP tools, the static causal rules and the judge. | Raise `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES`. |
-| Q-61 | Size limit of the Redis buffer | Waiting messages are limited to 256 MiB per deployment, waiting spans only by the number of batches (1,000,000). | Watch the memory of Redis. |
+| Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to another OpenAI model before that date. |

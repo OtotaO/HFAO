@@ -53,7 +53,9 @@ $ hfao up --help
 │                                                                   for ingest). An address other  │
 │                                                                   than loopback needs a login:   │
 │                                                                   create the first user with     │
-│                                                                   `hfao user add`.               │
+│                                                                   `hfao user add`, or set        │
+│                                                                   HFAO_ADMIN_USER and            │
+│                                                                   HFAO_ADMIN_PASSWORD_FILE.      │
 │                                                                   [default: 127.0.0.1]           │
 │ --port        -p                     INTEGER RANGE [1<=x<=65535]  Cockpit port. [default: 7860]  │
 │ --mcp-port                           INTEGER RANGE [1<=x<=65535]  MCP server port (§9.1).        │
@@ -63,7 +65,8 @@ $ hfao up --help
 │                                                                   cockpit.write.*).              │
 │                                                                   [default: mcp-server]          │
 │ --share           --no-share                                      Tunnel via gradio.live for     │
-│                                                                   remote demos.                  │
+│                                                                   remote demos. Needs a login,   │
+│                                                                   like --host.                   │
 │                                                                   [default: no-share]            │
 │ --help                                                            Show this message and exit.    │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
@@ -80,7 +83,8 @@ $ hfao worker --help
  Cost rollup (60 s), monitors (60 s), anomaly detection (5 min), retention
  (daily, first pass at start) and causal attribution of failing traces
  (60 s), for every project of the control plane and the configured default
- project. Run one per deployment. With DuckDB, `hfao up` runs them instead.
+ project, and for every project with events while no API key exists. Run
+ one per deployment. With DuckDB, `hfao up` runs them instead.
 
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
 │ --help          Show this message and exit.                                                      │

@@ -5,14 +5,13 @@
 #
 #     docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up
 #
-# Create the first cockpit user with the same two -f options and
-# ``run --rm cockpit user add NAME --role owner``, or set HFAO_ADMIN_USER and
-# HFAO_ADMIN_PASSWORD_FILE as in the base file.
+# For the first cockpit user, set HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE as
+# in the base file, or run its ``user add`` command with the same two -f options.
 #
 # The base file's one container becomes three: the cockpit (with the MCP
 # server), ingest and the background workers. The shared ``hfao-data`` volume
-# holds the offloaded bodies (§6.6), which ingest writes and the worker's
-# retention pass prunes. Run a single worker: two would send alerts twice.
+# holds the offloaded bodies (§6.6), which ingest writes, the cockpit and the
+# worker read, and the worker's retention pass prunes. Run a single worker: two would send alerts twice.
 #
 # Needs Docker Compose 2.24.4 or later for ``!override``.
 #
@@ -23,7 +22,8 @@
 # Defaults are dev-grade. For production:
 #   - replace clickhouse-server with ClickHouse Cloud (set HFAO_CLICKHOUSE_DSN)
 #   - replace postgres with managed Postgres (set HFAO_CONTROL_PLANE_DSN)
-#   - replace redis with a managed cluster (set HFAO_REDIS_URL)
+#   - replace redis with a managed cluster (set HFAO_REDIS_URL); give it clearly
+#     more than 512 MiB, ingest limits its two streams to 256 MiB each (§16 Q-61)
 
 x-stores: &stores
   HFAO_PROJECT: ${HFAO_PROJECT:-default}

@@ -130,8 +130,14 @@ and treats any status other than 2xx, redirects included, as a failure. A
 delivery is cut off after 10 seconds in total, or after 5 seconds without
 progress; the response body is not read.
 It does not use `HTTP_PROXY` or `HTTPS_PROXY`, so it needs a direct connection to
-the receiver. A failed delivery is recorded on the alert; it is not retried. One that a restart
-cuts short shows as `delivery not finished` (§16 Q-59, open).
+the receiver. A failed delivery is recorded on the alert; it is not retried.
+
+If the process stops during a delivery, the worker sends it once more at its next
+start, provided the alert is less than one hour old. Only channels without an
+outcome get it. The payload is the same, so a receiver may see a duplicate. If that
+is cut short too, the alert shows `delivery not finished, sent again after a
+restart`. An older alert keeps `delivery not finished`. Subscriptions, which are
+routed after the monitor's own channels, are not repeated.
 
 ### Channels
 

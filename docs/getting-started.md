@@ -130,8 +130,8 @@ tabs.
 
 The cockpit is open until you create a user, and by default it also publishes its
 handlers, including the ones that write, as Gradio MCP tools; `--no-mcp-server`
-turns that off. `hfao up` refuses any `--host` other than loopback until
-`hfao user add NAME --role owner` has created a user.
+turns that off. `hfao up` refuses `--share`, and any `--host` other than loopback,
+until `hfao user add NAME --role owner` has created a user.
 
 To query the same data from an agent, [issue a key](mcp.md#issuing-a-key) and
 connect an [MCP client](mcp.md#calling-it).

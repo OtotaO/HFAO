@@ -15,9 +15,9 @@ stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-g
     executed end to end (no Claude Code session was routed into HFAO for these
     docs). Checks that were run against the tree bear on these steps:
 
-    - **`docker compose up` needs a cockpit user first**, or the container exits
-      and restarts ([Storage](storage.md#docker-compose-not-run)). The Compose
-      stack was not run here; `hfao up` from a source checkout was.
+    - **`docker compose up` needs a cockpit user**, as in
+      [Step 1](#with-docker). The Compose stack was not run here; `hfao up` from a
+      source checkout was.
     - **The cockpit's Settings tab cannot create a workspace, project or API
       key.** It only lists keys. Issue a key from Python, as in
       [MCP server](mcp.md#issuing-a-key).
@@ -138,12 +138,12 @@ curl -fsS http://localhost:4318/health    # → {"status":"ok"}
 
 ### With Docker
 
-The same process in a container. It listens on all interfaces, so it needs a user first (it asks for
-a password):
+The same process in a container. It listens on all interfaces, so it needs a cockpit user, here
+`admin` with the password in the file:
 
 ```bash
-export HFAO_PROJECT=claude-code
-docker compose run --rm cockpit user add admin --role owner
+(umask 077; openssl rand -base64 18 > admin-password)
+export HFAO_PROJECT=claude-code HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password
 docker compose up
 ```
 

@@ -5,17 +5,18 @@
 # workers, with a SQLite control plane and an in-memory ingest buffer.
 # Everything it stores is on the hfao-data volume.
 #
-# Create the first cockpit user (it asks for a password), then boot. Without
-# a user the container exits and is restarted until one exists:
+# Name the first cockpit user and a file on this machine with their password.
+# Both are ignored once a user exists, so later starts need neither (§16 Q-49):
 #
-#     docker compose run --rm cockpit user add admin --role owner
-#     docker compose up
-#
-# Or name that user and a file on this machine with their password; both are
-# ignored once a user exists (§16 Q-49):
-#
+#     (umask 077; openssl rand -base64 18 > admin-password)
 #     HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password \
 #         docker compose up
+#
+# Or create the user before the first start; it asks for a password:
+#
+#     docker compose run --rm cockpit user add admin --role owner
+#
+# With neither, the container exits and is restarted until a user exists.
 #
 # Then:
 #
@@ -25,6 +26,9 @@
 #
 # Ingest accepts unauthenticated writes until the first API key is issued
 # (§16 Q-22).
+#
+# With a model provider's key set, failing traces are sent to the judge model, at
+# most HFAO_AUTO_JUDGE_DAILY_LIMIT requests a day; 0 turns that off (§16 Q-52).
 #
 # Add ``docker-compose.clickhouse.yml`` for the multi-container shape:
 # ClickHouse, Postgres and Redis, with ingest and the workers on their own.

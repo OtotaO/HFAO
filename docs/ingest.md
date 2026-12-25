@@ -57,8 +57,10 @@ HTTP 415.
 
 Other responses: 413 when the body (after gzip inflation) exceeds
 `HFAO_INGEST_MAX_BODY_BYTES` (4 MiB by default), 400 for a body that does not
-parse, and 429 with `Retry-After: 1` under
-[backpressure](#buffering-batching-and-backpressure).
+parse, 429 with `Retry-After: 1` under
+[backpressure](#buffering-batching-and-backpressure), and 503 with
+`Retry-After: 1` when [Redis](#when-redis-does-not-answer) or the control plane does
+not answer.
 
 ### Authentication
 
@@ -78,8 +80,9 @@ works. With another exporter, set
 
 With a key, the project must already exist in the control plane, and
 `hfao.project_id` must be its **id**, not its slug. The background workers register the
-configured `HFAO_PROJECT` when they start; create others from Python
-(`ControlPlane.create_project_with_id`).
+configured `HFAO_PROJECT` when they start and, while ingest is open, every project
+they [find in events](storage.md#background-workers). After the first key, create
+others from Python (`ControlPlane.create_project_with_id`).
 
 Answers are cached for 5 seconds, so a revoked key works for up to that long.
 Revoking the last live key makes ingest open again. Ingest reads the keys from
@@ -99,13 +102,14 @@ other records are dropped.
 | Event | Effect |
 | :-- | :-- |
 | `gen_ai.evaluation.result` | becomes a [`Score`](concepts/data-model.md#score) |
-| `gen_ai.user.message`, `gen_ai.tool.message` | added to the `input` of the span they name |
+| `gen_ai.system.message`, `gen_ai.user.message`, `gen_ai.tool.message` | added to the `input` of the span they name |
 | `gen_ai.assistant.message`, `gen_ai.choice` | added to the `output` of the span they name |
-| any other `gen_ai.*`, including `gen_ai.system.message` | acknowledged, logged as a warning, not stored |
+| any other `gen_ai.*` | acknowledged, logged as a warning, not stored |
 
-Merged messages form a JSON list; each item also carries `event_name` and
-`timestamp`. If the span itself carried an `input` or `output`, that one is
-kept and the messages for it are ignored. A message may arrive before its span:
+Merged messages form a JSON list, ordered by time but with system messages first.
+Each item has the message's own fields, such as `role` and `content`, plus
+`event_name` and `timestamp`. If the span itself carried an `input` or `output`, that
+one is kept and the messages for it are ignored. A message may arrive before its span:
 it is retried for about four minutes and then
 [dead-lettered](#buffering-batching-and-backpressure). Records without a trace
 id and span id are reported as rejected.
@@ -115,8 +119,9 @@ copied to the new version, unless it carries an `input` or `output` of its own.
 
 Messages that wait for their span have a limit of their own. When it is 80% full,
 `/v1/logs` answers 429 and `/v1/traces` goes on. In memory the limit is 100,000
-messages or 256 MiB, with Redis a number of messages. One client's messages
-without a span can thus close `/v1/logs` for everyone for up to four minutes.
+messages or 256 MiB, with Redis 256 MiB for the whole deployment. `/v1/logs` also
+answers 429 when the span buffer is full. One client's messages without a span can
+thus close `/v1/logs` for everyone for up to four minutes.
 
 ## Which mapping applies
 
@@ -437,11 +442,27 @@ replays at once do no harm. Run it with the same `HFAO_DUCKDB_PATH` and
 and Redis it can run beside ingest; without Redis, stop ingest first, or merged
 messages can be lost.
 
-Splitting a batch has no time limit. On DuckDB a few bad rows can hold the writer
-for minutes, during which clients get 429 (SPEC §16 Q-55, open).
+Splitting a batch has no time limit, because a limit would dead-letter good rows. On
+DuckDB a few bad rows can hold the writer for minutes, during which clients may get
+429. Every 30 seconds the log shows the progress:
+
+```text
+still splitting a refused batch after N s: X of Y row(s) stored, Z refused so far
+```
 
 `/v1/traces` and `/v1/logs` return **HTTP 429 with `Retry-After: 1`** when the
-buffer is at least 80% full (in memory: 80,000 of 100,000 rows). `GET /metrics` counts those answers:
+buffer is at least 80% full:
+
+| Buffer | Full at |
+| :-- | :-- |
+| In memory | 100,000 rows |
+| Redis | 256 MiB of Redis memory for the stream `hfao:ingest`, for the whole deployment |
+
+With Redis each worker measures the stream at most once a second, so several busy
+workers can pass 80% for a moment. Messages have the stream `hfao:messages` with the
+same limit.
+
+`GET /metrics` counts the 429 answers:
 
 ```console
 $ curl -s http://localhost:4318/metrics
@@ -466,6 +487,22 @@ dies first, the entries stay pending and another writer reclaims them after
 they have been idle for 5 minutes. Delivery is at-least-once, and a re-written
 event is deduplicated by `event_version`. Spans therefore become visible to readers
 up to about two seconds after they are accepted.
+
+### When Redis does not answer
+
+If Redis is unreachable or silent, `/v1/traces` and `/v1/logs` answer **503 with
+`Retry-After: 1`**, which OTLP exporters retry. The first requests wait up to 5
+seconds; later ones are refused at once until Redis answers again. The log says
+`Redis does not answer; requests get 503 until it does` and then `Redis answers
+again`. `/health` keeps answering 200. Ingest also starts while Redis is down.
+
+A client that repeats a request after a 503 may send a duplicate, which does no
+harm. What was accepted before the outage survives if Redis kept its data.
+
+A Redis that answers with an error, such as out of memory, is another case: the
+request fails with 500, which exporters do not retry. Give Redis clearly more than
+the 512 MiB of the two streams. The dead-letter stream `hfao:dlq` has no limit, so
+watch its size and replay it.
 
 ## Running the endpoint
 

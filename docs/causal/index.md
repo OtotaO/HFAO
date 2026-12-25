@@ -15,9 +15,10 @@ caused the failure (SPEC §8.1). The output is a list of
 
 !!! note "What was run"
     The example below was executed offline with `DeterministicJudge`. The
-    Anthropic, OpenAI and Hugging Face judges were **not** run (no API keys and
-    no SDKs in the environment these docs were built in), and neither was any
-    real replay driver (they need the framework packages and model access).
+    Anthropic, OpenAI and Hugging Face judges were **not** run against the real
+    services (no API keys). The tests run the Anthropic and OpenAI SDKs against a
+    local stand-in. No real replay driver was run (they need the framework packages
+    and model access).
 
 ## Running the pipeline
 
@@ -46,14 +47,21 @@ minute are done, over all projects. A failure that is not reached within 24
 hours is left alone; use the button.
 
 !!! warning "It can call a paid model"
-    If a [judge](#judges) is usable, each of these traces may cost one judge call:
-    up to 10 a minute, or 14,400 a day. There is no daily limit (SPEC §16 Q-52,
-    open). To avoid the calls, do not give the process a provider key. `hfao up`
-    and `hfao worker` name the judge in their start-up log:
+    If a [judge](#judges) is usable, these traces are sent to it, with at most
+    `HFAO_AUTO_JUDGE_DAILY_LIMIT` requests per UTC day (default 200) over all
+    projects. `0` turns automatic judging off. Failed requests and the SDK's own
+    retries count. The cockpit's button and calls from Python are not limited.
+
+    `hfao up` and `hfao worker` name the judge and the limit in their start-up log,
+    or what is missing:
 
     ```text
-    background workers ready: cost rollup, monitors, anomaly, retention, causal attribution (judge: none usable, static edges only)
+    background workers ready: cost rollup, monitors, anomaly, retention, causal attribution (judge: none usable, static edges only: ANTHROPIC_API_KEY is not set; OPENAI_API_KEY is not set; no HF Inference Provider judge model configured)
     ```
+
+Past the limit, a trace still gets Stage 1 and Stage 2, and the log says so once a
+day. It is **not** judged the next day; use the button. The count is kept in memory
+by each process, so a restart sets it back to 0.
 
 Traces that yield no edges are remembered in memory only, so after a restart
 those of the last 24 hours are tried, and possibly billed, once more. A judge
@@ -158,6 +166,9 @@ When several rules link the same two observations, one `STATIC` edge is
 returned: the type with the highest confidence, with the evidence of all the
 rules joined by "; ". The `o1->o2` edge above is such a case.
 
+[Offloaded bodies](../storage.md#body-offload) are read back first, up to 1 MiB per
+trace. Evidence after a cut is missed, and a body that cannot be read is skipped.
+
 Matching is by exact substring (`MIN_LEN = 32`) and looks back at most 50
 observations (`MAX_LOOKBACK_SPANS`). The optional embedding-similarity match
 that SPEC §8.1 mentions (`MIN_SIM`) is not implemented, so paraphrased content
@@ -168,9 +179,9 @@ calibrated probabilities.
 
 `stage3_judge` picks up to five candidate observations (targets of the
 strongest static edges, then error observations), sends the judge a compact
-JSON summary of the trace — ids, parents, agents, types, names, statuses,
-status messages, models, tool names and durations, **not** the input/output
-bodies — and turns each returned hypothesis into an edge with:
+JSON summary of the steps that lead to them — ids, parents, agents, types, names,
+statuses, models, durations, and at most 500 characters of each status message,
+input, output and tool-call argument — and turns each returned hypothesis into an edge with:
 
 - `method="LLM_JUDGE"`, `edge_type="DECISIVE_ERROR"`;
 - `source_observation_id == target_observation_id` (the blamed step);
@@ -188,9 +199,15 @@ A hypothesis naming an observation id that is not in the trace is dropped.
 | `HFJudge` | `huggingface_hub.InferenceClient().chat_completion` | the Hugging Face token the hub client finds |
 | `DeterministicJudge` | nothing — picks the latest error candidate, confidence 0.6 | none |
 
-`HFAO_API_KEY` is not a model credential. Neither `anthropic` nor `openai` is a
-dependency of `hfao`; install the one you use. The container images do not
-include them (SPEC §16 Q-51, open).
+`HFAO_API_KEY` is not a model credential. The Anthropic and OpenAI SDKs come with
+the extra `hfao[judge]` (`uv sync --extra judge`). The container images include
+them, the base install does not.
+
+!!! warning "Using the OpenAI judge? Set a model before 2027-01-14"
+    `gpt-4o-mini`, the default OpenAI judge, is listed by OpenAI's SDK as shutting
+    down on that date. Its successor is an [open question](../known-limitations.md#open-spec-16-questions).
+    Set both `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to another
+    model; without the provider, the model does not reach the OpenAI judge.
 
 !!! warning "Check `skipped_judge`"
     HFAO tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
@@ -205,7 +222,8 @@ include them (SPEC §16 Q-51, open).
 
     With no usable provider, Stage 3 is skipped: the static edges are still
     stored, the result has `skipped_judge=True`, and "no judge provider is
-    available" is logged. The same flag is set when a judge call fails.
+    available" is logged with what each one lacks. The same flag is set when a
+    judge call fails or the model answers without text, as in a refusal.
 
     `select_judge`, for callers that want a judge object in any case, returns
     the configured provider's judge when none is usable. That one fails on
@@ -225,7 +243,7 @@ include them (SPEC §16 Q-51, open).
 
     ```text
     AnthropicJudge claude-haiku-4-5
-    ModuleNotFoundError No module named 'anthropic'
+    ImportError judge SDK 'anthropic' is not installed; run pip install 'hfao[judge]'
     ```
 
 ## Stage 2 — counterfactual replay

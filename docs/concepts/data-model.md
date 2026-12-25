@@ -121,7 +121,7 @@ sent again over OTLP therefore supersedes the stored one. Merging
 
 An `input` or `output` longer than the offload threshold (64 KiB by default) is
 written to the body store; the column is set to an empty string and
-`input_ref` / `output_ref` holds the URI. See
+`input_ref` / `output_ref` holds the URI. SQL sees the empty string. See
 [Storage](../storage.md#body-offload).
 
 ## Score

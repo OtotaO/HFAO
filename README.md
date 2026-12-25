@@ -66,16 +66,22 @@ One codebase. Three shapes per [SPEC §6.1](SPEC.md):
 
 In all of them the warm tier is a manual Parquet export; the DuckLake catalog and automatic sync arrive in v1.1 (§16 Q-13).
 
-The cockpit container listens on all interfaces, so it exits and restarts until the first user exists (§16 Q-49, open); in the DuckDB shape that includes ingest. Create it before the first start:
+To start the DuckDB shape in a container, from a source checkout:
 
 ```bash
-docker compose run --rm cockpit user add admin --role owner
-docker compose up
+(umask 077; openssl rand -base64 18 > admin-password)
+HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password docker compose up
 ```
+
+Then log in at <http://localhost:7860> as `admin` with the password in that file. The container creates this user only while there is none; later starts need neither variable. Compose builds the image, because none is published.
+
+The user protects the cockpit only: ingest takes unauthenticated writes until you issue an API key, and all ports are published on every interface of the host ([Before you expose it](#before-you-expose-it)).
 
 [docs/storage.md](docs/storage.md#deployment-shapes) has the ClickHouse and Helm variants. The images were never built or started for these docs: there was no Docker daemon or `helm` to do it with.
 
-A Postgres control plane needs the extra `hfao[postgres]` (`uv sync --extra postgres`).
+Only `docker compose config` was run on the command above, and `hfao up` with the two variables outside a container.
+
+A Postgres control plane needs the extra `hfao[postgres]`, the Anthropic and OpenAI judges need `hfao[judge]` (`uv sync --extra postgres --extra judge`). The images include both.
 
 ---
 
@@ -180,11 +186,13 @@ A fresh install is open: the cockpit has no login, and ingest accepts unauthenti
 uv run hfao user add alice --role owner     # asks for a password; restart `hfao up` afterwards
 ```
 
-A user does not close ingest, and `--host` opens it together with the cockpit. Issue an API key first, as in step 4. `hfao up --share` is not refused without a user and publishes an open cockpit (§16 Q-49, open).
+`--share`, which opens a public link, is refused in the same way. Instead of running the command you can set `HFAO_ADMIN_USER` and `HFAO_ADMIN_PASSWORD_FILE` ([docs/auth.md](docs/auth.md#the-first-user-from-the-environment)).
+
+A user does not close ingest, and `--host` opens it together with the cockpit. Issue an API key first, as in step 4.
 
 Everything is plain HTTP, so put TLS in front. See [docs/auth.md](docs/auth.md).
 
-With a model provider's key and SDK installed, automatic attribution calls the judge model for up to 10 failing traces a minute, over all projects. There is no daily limit yet (§16 Q-52, open): [Causal attribution](docs/causal/index.md#automatic-attribution).
+With a model provider's key and SDK (extra `hfao[judge]`, included in the images), automatic attribution sends failing traces to the judge model, at most 200 requests a day per process. `HFAO_AUTO_JUDGE_DAILY_LIMIT` changes the limit; 0 turns it off: [Causal attribution](docs/causal/index.md#automatic-attribution).
 
 What is redacted before storage is chosen with `HFAO_REDACTION_PROFILE` ([docs/ingest.md](docs/ingest.md#redaction)). `hfao.init()` also sends the session id and project name to every MCP server your agent calls; `patch_mcp=False` turns that off ([docs/ingest.md](docs/ingest.md#mcp-and-a2a-context)).
 

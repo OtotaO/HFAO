@@ -10,7 +10,7 @@ as a security boundary.
     were exercised over HTTP ([MCP server](mcp.md#authentication-and-authorization)).
     The OIDC and Hugging Face OAuth helpers were **not** run: they need an
     identity provider or network access to huggingface.co. `hfao user add` was
-    run with the password on standard input.
+    run with the password on standard input, and `hfao up` with a password file.
 
 ## Tenancy model
 
@@ -119,11 +119,31 @@ part of the `default` workspace.
 There is no command to change a password or a role, or to list or remove users,
 and login attempts are not limited.
 
-### The first user in a container
+### The first user from the environment
 
-A container that serves the cockpit listens on `0.0.0.0`, so it exits and is
-restarted until a user exists. Create the user against the same control plane
-([Storage](storage.md#deployment-shapes) has the Compose and Helm commands).
+`hfao up` refuses `--share`, and any `--host` other than loopback, until a user
+exists. A container always listens on `0.0.0.0`. So that it can start without a
+prompt, name the first user in two variables:
+
+```console
+$ (umask 077; openssl rand -base64 18 > admin-password)
+$ export HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password
+$ PYTHONPATH=. uv run hfao up --host 0.0.0.0
+Created the first owner admin (HFAO_ADMIN_USER).
+```
+
+(Output abridged.) If the control plane has no user, `hfao up` creates this one as
+`owner` in the `default` workspace. The password is the content of the file
+without trailing newlines.
+
+- Once any user exists, both variables are ignored. They never change a user or a
+  password, and the file may be gone.
+- If only one is set, or the file is missing, unreadable, empty or not UTF-8,
+  `hfao up` exits with a message.
+- They have no effect on a [Hugging Face Space](#on-a-hugging-face-space), which
+  has no passwords.
+
+[Storage](storage.md#docker-compose-not-run) has the Compose and Helm commands.
 
 ## Roles and permissions
 
@@ -208,14 +228,24 @@ caller. `HFAO_OIDC_ISSUER_URL`, `HFAO_OIDC_CLIENT_ID` and
 `HFAO_OIDC_CLIENT_SECRET` are parsed into `HFAOConfig`, but no code builds an
 `OIDCConfig` from them.
 
-**Hugging Face OAuth** — `hfao.auth.hf_oauth.verify_token(token)` calls the
+**Hugging Face tokens** — `hfao.auth.hf_oauth.verify_token(token)` calls the
 Hub's `whoami-v2` endpoint and returns the user name, e-mail and
 organisations.
 
-On a Hugging Face Space the cockpit shows Gradio's own Hugging Face sign-in
-button instead of the password form. The Hub user name must already exist as an
-HFAO user. This was not tested on a real Space, and it needs `gradio[oauth]`,
-which HFAO does not install: without it `hfao up` fails to start there (SPEC §16
-Q-50, open).
+### On a Hugging Face Space
+
+There the cockpit shows Gradio's Hugging Face sign-in button instead of the
+password form. This was tested against a stand-in for the sign-in server, not on a
+real Space.
+
+- Install the extra `hfao[space]`; the images include it. Without it `hfao up` stops
+  and names it.
+- Set `hf_oauth: true` in the metadata of the Space's README.
+- The account that owns the Space (`SPACE_AUTHOR_NAME`) becomes `owner` of the
+  `default` workspace when it first signs in.
+- Everyone else is refused until an HFAO user with exactly their Hub user name
+  exists. `hfao user add` creates it; the password it asks for is not used there.
+- If an organization owns the Space, no account matches the owner, so add the first
+  user by hand.
 
 SAML is out of scope for v1 (SPEC §13.3).

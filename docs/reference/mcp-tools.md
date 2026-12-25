@@ -36,7 +36,7 @@ List trace summaries for a project. ``where`` is a SQL WHERE fragment over the p
 
 ### `get_trace`
 
-Return a trace's observations + scores + causal edges.
+Return a trace's observations + scores + causal edges. Large bodies are read back up to 1 MiB per trace. An observation whose body was cut or cannot be read says so in ``input_note`` or ``output_note``; the notes are HFAO's, not trace content.
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |

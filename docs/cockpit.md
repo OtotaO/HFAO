@@ -44,9 +44,8 @@ writes the spans already accepted before it exits.
     With no users there is no login: anyone who can reach the port can read
     every project, create datasets, prompts, annotation queues and monitors, and
     launch eval runs. `hfao up` therefore listens on `127.0.0.1` by default and
-    refuses any address other than loopback. `--share` is not refused: it
-    publishes the open cockpit through a public Gradio tunnel (SPEC §16 Q-49,
-    open).
+    refuses any address other than loopback, and `--share`, which opens a public
+    Gradio link.
 
     Create a user, then restart `hfao up`:
 
@@ -54,6 +53,9 @@ writes the spans already accepted before it exits.
     $ hfao user add alice --role owner
     $ PYTHONPATH=. uv run hfao up --host 0.0.0.0
     ```
+
+    For a start without a prompt, see
+    [the first user from the environment](auth.md#the-first-user-from-the-environment).
 
     From then on the cockpit asks for a login, and applies the user's workspace
     and role to every read and write
@@ -77,7 +79,7 @@ A workspace selector, a project selector and a Refresh button sit above the tabs
 | :-- | :-- |
 | **Home** | Last-24-hour counts (traces, spans, error rate, total cost) over at most 5000 recent traces; recent activity. |
 | **Traces** | Table of traces with an optional SQL `WHERE` filter and a row limit (≤ 5000). The filter selects traces in which some span matches; each row covers the whole trace. Clicking a row opens it in Trace detail. |
-| **Trace detail** | Paste a trace id (or click one in Traces): span tree, the trace rendered as a chat, a Scores table, a Causal edges table (source, target, edge type, confidence, method, replay supported), and an "Add to dataset" accordion that adds the root span (or a chosen observation) to a dataset as an item. "Re-run causal attribution" is described [below](#re-running-causal-attribution). |
+| **Trace detail** | Paste a trace id (or click one in Traces): span tree, the trace rendered as a chat, a Scores table, a Causal edges table (source, target, edge type, confidence, method, replay supported), and an "Add to dataset" accordion that adds the root span (or a chosen observation) to a dataset as an item. "Re-run causal attribution" is described [below](#re-running-causal-attribution), as are [large bodies](#large-bodies). |
 | **Live tail** | Polls the latest traces once a second. |
 | **Datasets** | List and create datasets; select one to see its items. |
 | **Prompts** | List prompts; create a version (text or chat) with an optional label; move a label to a version. |
@@ -110,6 +112,20 @@ Things worth knowing when reading the tabs:
 - **Settings** is a read-only view. The values come from the process
   environment; nothing on the tab changes them.
 
+### Large bodies
+
+An input or output over 64 KiB is [stored outside the database](storage.md#body-offload).
+Trace detail shows up to 1 MiB of such bodies per trace and marks what it cut. The
+list "Large bodies" above the span tree has a link to download each one whole.
+
+Every role that can read the project may download. With a login, the cockpit
+checks the user, workspace and trace on every download. A body it cannot read, for
+example because the directory is not mounted, is marked in the view, and its link
+answers 404.
+
+If you launch the cockpit with your own `demo.launch()` call instead of `hfao up`,
+pass `app_kwargs=app_kwargs()` from `apps.cockpit.cockpit`, or the links answer 404.
+
 ### Re-running causal attribution
 
 The button in Trace detail runs [attribution](causal/index.md) on the trace
@@ -120,7 +136,8 @@ Attribution re-run: 2 static edges, 0 replay-verified. The LLM judge did not run
 ```
 
 It replaces the edges of the stages that ran and keeps the others. If a judge is
-configured it is called, and the provider may bill you. With a login it needs
+usable it is called, and the provider may bill you. The
+[daily limit](causal/index.md#automatic-attribution) does not apply to the button. With a login it needs
 the `member` role. Each use is written to the audit log.
 
 ### Ask HFAO
