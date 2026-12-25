@@ -1156,7 +1156,7 @@ ENGINE \= ReplacingMergeTree(event\_version)
 
 PARTITION BY toYYYYMM(timestamp)
 
-ORDER BY (project\_id, toStartOfHour(timestamp), trace\_id, observation\_id, name);
+ORDER BY (project\_id, toStartOfHour(timestamp), trace\_id, observation\_id, name, timestamp);
 
 CREATE TABLE IF NOT EXISTS causal\_edges (
 
