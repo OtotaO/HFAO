@@ -49,8 +49,10 @@ openai_agents_extra.install()  # no-op if `agents` is not importable
 
 ## What lands in the observatory
 
+- Each agent's name is stored as both `agent_id` and `agent_role`, because the
+  SDK gives agents no id. They appear by name in costs grouped by `agent_id`.
 - `HandoffSpan` → `AGENT` observation with `handoff_target_agent_id`
-  populated.
+  populated, from which causal attribution draws a `HANDOFF` edge.
 - `GuardrailSpan` → `GUARDRAIL` observation. The span's `guardrail.triggered`
   attribute is not stored.
 - `MCPListToolsSpan` → `TOOL` observation with `tool.name="mcp.list_tools"`
@@ -59,3 +61,18 @@ openai_agents_extra.install()  # no-op if `agents` is not importable
 
 All spans inside a `hfao.session(...)` block carry `session_id`; handoffs
 preserve the session across agent transitions automatically.
+
+## Recording the run state for replay
+
+Replay needs the serialised `RunState` a run started from. It can hold user
+content, so it is sent only if you ask for it:
+
+```python
+with openai_agents_extra.using_run_state(state.to_string()):
+    result = await Runner.run(agent, state)
+```
+
+Every span `HFAOTracingProcessor` opens in the block carries a full copy, so a
+large state makes large rows. Redaction applies to it, and a replay then resumes
+from the redacted state. You still have to register a
+[replay driver](../causal/index.md#stage-2-counterfactual-replay).

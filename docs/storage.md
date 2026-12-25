@@ -5,15 +5,15 @@ HFAO keeps data in three places (SPEC §6):
 | Tier | Holds | Implementations in the tree |
 | :-- | :-- | :-- |
 | **Hot tier** | observations, scores, causal edges, the daily cost rollup | `DuckDBBackend`, `ClickHouseBackend` |
-| **Control plane** | workspaces, projects, API keys, prompts, datasets, monitors, experiments, insights, subscriptions, retention policies, audit log | `ControlPlane` — **SQLite only** |
+| **Control plane** | workspaces, projects, API keys, prompts, datasets, monitors, experiments, insights, subscriptions, retention policies, audit log | `ControlPlane` — SQLite, or Postgres with the extra `hfao[postgres]` |
 | **Body store** | `input` / `output` bodies over the offload threshold | `LocalBodyStore` — local filesystem only |
 
 !!! note "What was run"
     Everything on this page that concerns DuckDB, SQLite and the local body
-    store was exercised. The ClickHouse backend, the Compose stacks and the Helm
-    chart were **not** run: no ClickHouse server, Docker daemon or `helm` binary
-    was available. `docker compose config` was used to check that both Compose
-    files parse.
+    store was exercised. The acceptance tests also ran against ClickHouse 24.8,
+    Postgres 16 and Redis 7. The Compose stacks and the Helm chart were **not**
+    run: no Docker daemon or `helm` binary was available. `docker compose
+    config` was used to check that both Compose files parse.
 
 ## The backend boundary
 
@@ -26,10 +26,11 @@ MCP tools, the eval engine, the causal pipeline and the cockpit take a
 | `init_schema()` | Create tables and views if missing. Idempotent. |
 | `write_events(events)` / `write_scores(scores)` / `write_causal_edges(edges)` | Append rows; return the count written. |
 | `get_trace(project_id, trace_id)` | Current version of every observation in a trace. |
-| `list_traces(project_id, *, where_sql, limit, offset)` | One summary row per trace. |
+| `replace_causal_edges(project_id, trace_id, edges, methods)` | Replace a trace's edges of the given methods; keep the others. |
+| `list_traces(project_id, *, where_sql, limit, offset)` | One summary row per trace. `where_sql` selects the traces in which at least one observation matches; each summary covers the whole trace. |
 | `search_traces_text(project_id, query, *, limit)` | Substring search over names and bodies; one `list_traces`-shaped row per matching trace. |
 | `get_scores(project_id, trace_id)` / `get_causal_edges(project_id, trace_id)` | Rows attached to a trace. |
-| `refresh_cost_rollup()` / `cost_rollup(project_id, *, date_from, date_to, group_by)` | See [Cost](cost.md). |
+| `refresh_cost_rollup()` / `cost_rollup(project_id, *, date_from, date_to, group_by)` / `unpriced_calls(project_id, *, date_from, date_to)` | See [Cost](cost.md). |
 | `purge_old(project_id, *, before)` | Delete hot rows older than a cutoff. See [Retention](retention.md). |
 | `execute_readonly_sql(project_id, sql)` | Project-scoped read-only SQL. |
 | `close()` | Release the connection. |
@@ -84,12 +85,39 @@ pending).
 "hfao parquet export is not supported with HFAO_BACKEND=clickhouse; it uses
 DuckDB's COPY ... TO PARQUET".
 
+### Upgrading the `scores` table
+
+New installs sort `scores` by `timestamp` last. A table created by an older
+version keeps its key and keeps working, but it still keeps only one of several
+scores with the same name on one observation within an hour. ClickHouse cannot
+add a column to an existing key, so rebuild the table, with every HFAO process
+that writes stopped:
+
+```sql
+CREATE TABLE scores_new AS scores ENGINE = ReplacingMergeTree(event_version)
+  PARTITION BY toYYYYMM(timestamp)
+  ORDER BY (project_id, toStartOfHour(timestamp), trace_id, observation_id, name, timestamp);
+INSERT INTO scores_new SELECT * FROM scores;
+EXCHANGE TABLES scores AND scores_new;
+DROP TABLE scores_new;
+```
+
+`EXCHANGE TABLES` needs the default `Atomic` database engine. Scores that were
+already merged away are gone. Costs need no migration.
+
 ## Control plane
 
-`ControlPlane(dsn)` accepts `sqlite:///…` DSNs. Any other scheme raises
-`NotImplementedError` — including the `postgresql://` DSN that
-`docker-compose.clickhouse.yml` and the Helm values suggest. See
-[Known limitations](known-limitations.md#control-plane-is-sqlite-only).
+`ControlPlane(dsn)` accepts `sqlite:///…` and `postgresql://…` (or
+`postgres://…`) DSNs; any other scheme raises `ValueError`. Postgres needs
+psycopg 3, from the optional extra:
+
+```bash
+uv sync --extra postgres
+export HFAO_CONTROL_PLANE_DSN=postgresql://hfao:secret@db.example.com:5432/hfao_control
+```
+
+Both use the same tables, created by `hfao migrate` or on first use. There is no
+command to copy a SQLite control plane into Postgres.
 
 SQLite DSNs follow the SQLAlchemy convention: three slashes is a relative
 path, four is absolute.
@@ -151,9 +179,6 @@ expect these problems:
   ([details](known-limitations.md#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces)).
 - Port 4319 is published, but no shipped entrypoint starts the MCP server
   ([details](known-limitations.md#nothing-starts-the-mcp-server)).
-- The overlay sets `HFAO_CONTROL_PLANE_DSN=postgresql://…`, which
-  `ControlPlane` rejects
-  ([details](known-limitations.md#control-plane-is-sqlite-only)).
 - The `worker` image's command, `hfao worker`, does not exist
   ([details](known-limitations.md#container-entrypoints)).
 
@@ -179,5 +204,5 @@ supply their addresses.
 
 The chart was not rendered or installed. The container caveats listed for
 Compose apply to it as well, since it runs the same images, and the example
-values for `control.dsn` (Postgres) and `bodies.path` (`s3://`) name backends
-that the code does not implement.
+value for `bodies.path` (`s3://`) names a body store that the code does not
+implement.

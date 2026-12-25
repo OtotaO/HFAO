@@ -67,7 +67,7 @@ pillars, not pillars themselves. Causal attribution in particular produces
 | SDK (`init`, `session`, `observe`, `score`, `prompt`) | `hfao.sdk` | [Framework integrations](integrations/index.md) |
 | OTLP parsing, normalization, redaction, body offload | `hfao.ingest` | [Ingest & wire protocol](ingest.md) |
 | Canonical structs | `hfao.schema` | [Data model](concepts/data-model.md) |
-| DuckDB and ClickHouse backends, SQLite control plane | `hfao.storage` | [Storage & deployment shapes](storage.md) |
+| DuckDB and ClickHouse backends, SQLite or Postgres control plane | `hfao.storage` | [Storage & deployment shapes](storage.md) |
 | Causal attribution (static, replay, judge) | `hfao.compute.causal` | [Causal attribution](causal/index.md) |
 | Evaluators, offline runner, gates | `hfao.compute.eval` | [Evals & CI gates](evals.md) |
 | Experiment runner and paired statistics | `hfao.compute.eval.experiments` | [Experiments](experiments.md) |
@@ -77,7 +77,7 @@ pillars, not pillars themselves. Causal attribution in particular produces
 | Retention and Parquet export | `hfao.compute.retention`, `hfao parquet export` | [Retention & warm tier](retention.md) |
 | MCP server | `hfao.mcp_server` | [MCP server](mcp.md) |
 | Gradio cockpit | `apps/cockpit/cockpit.py` | [Cockpit](cockpit.md) |
-| API keys, roles, OIDC, HF OAuth helpers | `hfao.auth` | [Auth & RBAC](auth.md) |
+| API keys, users, roles, OIDC, HF OAuth helpers | `hfao.auth` | [Auth & RBAC](auth.md) |
 | `hfao` command | `hfao.cli` | [CLI reference](reference/cli.md) |
 
 ## How these docs were written
@@ -86,8 +86,8 @@ Each page describes what the code in this repository does, and says so where
 that differs from `SPEC.md`. Code samples were executed against this checkout
 before being pasted in, and the output shown is the output they produced. Where
 something could not be run in the environment the docs were built in — anything
-needing a model API key, a container runtime, a Kubernetes cluster, ClickHouse,
-or Hugging Face Hub access — the page says it was not run.
+needing a model API key, a container runtime, a Kubernetes cluster or Hugging
+Face Hub access — the page says it was not run.
 
 `SPEC.md` at the repository root remains the design's source of truth; section
 references such as "§8.1" point there.

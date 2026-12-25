@@ -50,7 +50,7 @@ export HFAO_BODIES_PATH="$HFAO_HOME/bodies"
 ```
 
 `HFAO_DUCKDB_PATH` is the hot tier (traces, scores, causal edges).
-`HFAO_CONTROL_PLANE_DSN` is the SQLite control plane (projects, API keys,
+`HFAO_CONTROL_PLANE_DSN` is the SQLite control plane (projects, users, API keys,
 datasets, prompts, monitors, …). `HFAO_BODIES_PATH` receives request/response
 bodies larger than 64 KiB.
 
@@ -90,8 +90,8 @@ $ uv run hfao query 3
 ```
 
 Trace ids are random, so yours will differ. The cost column on these rows is a
-random number the generator attaches; HFAO does not compute cost from token
-counts (see [Cost](cost.md)). `uv run hfao dashboard` renders a one-shot
+random number the generator attaches. Real calls get a cost from a price file you
+supply (see [Cost](cost.md)). `uv run hfao dashboard` renders a one-shot
 summary of the same database, and `uv run hfao seed --count 25` adds a larger
 batch.
 
@@ -141,11 +141,12 @@ print(ctx.instrumentors, ctx.mcp_patched)
 ```console
 $ uv run python sdk_app.py
 weather in Paris? -> Paris: 21C, contact ops@example.com
-() False
+() True
 ```
 
 The empty tuple is the list of auto-instrumented OpenInference packages — none
-are installed in a bare checkout. `force_flush()` makes the batch exporter send
+are installed in a bare checkout. `True` means that MCP tool calls carry trace
+context ([Ingest](ingest.md#mcp-and-a2a-context)). `force_flush()` makes the batch exporter send
 before the process exits.
 
 DuckDB allows one writing process per file, so **stop the ingest server before
@@ -201,10 +202,12 @@ answered HTTP 200 five seconds after launch.
 
 `hfao up` starts **only the cockpit**. It does not start the OTLP endpoint on
 `:4318` or the HFAO MCP server on `:4319`; those are separate processes
-(`python -m hfao.ingest.server` above, and [MCP server](mcp.md)). The cockpit has no login,
-and by default it also publishes its handlers — including the ones that write —
-as Gradio MCP tools. Keep `--host 127.0.0.1`, and pass `--no-mcp-server` unless
-you want that export. See [Cockpit](cockpit.md).
+(`python -m hfao.ingest.server` above, and [MCP server](mcp.md)). The cockpit is open
+until you create a user, and by default it also publishes its handlers —
+including the ones that write — as Gradio MCP tools. It listens on `127.0.0.1`
+unless you say otherwise, and refuses other addresses until
+`hfao user add NAME --role owner` has created a user. Pass `--no-mcp-server`
+unless you want that export. See [Cockpit](cockpit.md).
 
 ## Run a gated eval
 

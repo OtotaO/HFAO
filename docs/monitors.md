@@ -19,7 +19,7 @@ breached (SPEC §8.4). For patterns you did *not* configure, see
 | `sql_query` | Generated once from the description at creation, then **frozen**. |
 | `threshold`, `operator` | `gt`, `lt`, `gte`, `lte` or `eq` against the query's value. |
 | `window` | `<number><unit>` with unit `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h`, `24h`. |
-| `channels` | Webhook URLs. |
+| `channels` | Webhook URLs; see [Channels](#channels). |
 | `enabled` | Disabled monitors are skipped. |
 
 ## From description to SQL
@@ -126,12 +126,26 @@ https://hooks.example.com/hfao 0.3
 The webhook payload has the keys `monitor_id`, `monitor_name`, `project_id`,
 `actual_value`, `threshold`, `operator`, `window`, `message` and
 `nl_description`. The built-in sender `http_webhook` POSTs it with a 5-second
-timeout and treats any status other than 2xx, redirects included, as a failure. A failed delivery
-is recorded on the alert; it is not retried.
+timeout and treats any status other than 2xx, redirects included, as a failure.
+It does not use `HTTP_PROXY` or `HTTPS_PROXY`, so it needs a direct connection to
+the receiver. A failed delivery is recorded on the alert; it is not retried.
 
-Channels are URLs. SPEC §8.4 mentions e-mail as a channel; there is no e-mail
-sender: a channel that is not an `http://` or `https://` URL is recorded as a
-failed delivery.
+### Channels
+
+A channel is an `http://` or `https://` URL. Anything else, e-mail addresses
+included, is refused when the monitor or subscription is created, and recorded
+as `unsupported channel` on alerts of monitors that already hold one.
+
+| Address of the receiver | Delivered to |
+| :-- | :-- |
+| Public | yes |
+| Loopback, RFC 1918 and other non-public ranges | only with `HFAO_WEBHOOK_ALLOW_PRIVATE=true` |
+| Link-local, `0.0.0.0`, multicast, cloud metadata | never |
+
+The address is checked at creation and again at each delivery. A refused
+delivery is recorded in the alert's `delivery_errors`, with the setting to
+change. A name that does not resolve is accepted at creation. A receiver in your
+own cluster or on the same machine needs the setting.
 
 `evaluate()` itself has no de-duplication: every call that finds a breach
 sends the webhooks and records an alert. The worker limits this by running

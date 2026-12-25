@@ -9,6 +9,7 @@ the command it quotes.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import io
@@ -249,7 +250,9 @@ _STALE: dict[str, tuple[str, ...]] = {
     "experiments.md": ("export the per-run scores if you need an exact",),
     "mcp.md": ("unknown project:",),
     "cockpit.md": ("37 tools", "`_list`", 'no "Add to dataset"'),
-    "auth.md": ("a `viewer` key can call the write tools",),
+    "auth.md": ("a `viewer` key can call the write tools", "There is no users table"),
+    "cost.md": ("leaves `cost` empty",),
+    "ingest.md": ("There is **no authentication**", "parsed but has"),
 }
 
 
@@ -267,10 +270,24 @@ def test_readme_matches_cockpit_and_parquet_export() -> None:
     assert "under `hfao/v1/events/project_id=" not in text
 
 
-def test_known_limitations_points_at_every_pending_question() -> None:
+def test_only_unimplemented_questions_are_called_pending() -> None:
+    """SPEC §16.1 resolved Q-22 to Q-48; the pages said "pending" for most."""
+    for path in (REPO / "README.md", *DOCS.rglob("*.md")):
+        flat = " ".join(path.read_text(encoding="utf-8").split())
+        called = set(re.findall(r"(Q-\d+)[^.|]{0,20}pending", flat))
+        assert called <= {"Q-25", "Q-28"}, path
     text = (DOCS / "known-limitations.md").read_text(encoding="utf-8")
-    for q in range(22, 41):
-        assert f"Q-{q}" in text, f"Q-{q} missing from known-limitations.md"
+    assert "Q-35" in text
+
+
+def test_scores_migration_in_the_docs_is_the_tested_one() -> None:
+    """§16 Q-27: test_resolutions_storage runs these statements on ClickHouse."""
+    page = (DOCS / "storage.md").read_text(encoding="utf-8")
+    [sql] = re.findall(r"```sql\n(.*?)```", page, re.DOTALL)
+    documented = [" ".join(s.split()) for s in sql.split(";") if s.strip()]
+    source = (REPO / "tests/acceptance/test_resolutions_storage.py").read_text(encoding="utf-8")
+    [block] = re.findall(r"^_SCORES_MIGRATION = (\(\n.*?^\))", source, re.MULTILINE | re.DOTALL)
+    assert documented == list(ast.literal_eval(block))
 
 
 # --------------------------------------------------------------------------- #

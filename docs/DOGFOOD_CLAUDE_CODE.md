@@ -28,8 +28,8 @@ stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-g
       key.** It only lists keys. Issue a key from Python, as in
       [MCP server](mcp.md#starting-it).
 
-    Also: HFAO does not derive cost from spans. Token counts are stored; cost
-    stays zero for OTLP-ingested spans ([Cost](cost.md)).
+    Also: HFAO ships no prices, and Claude Code's spans do not carry a cost HFAO
+    reads, so their cost stays zero ([Cost](cost.md)).
 
 ---
 
@@ -55,9 +55,9 @@ HFAO exposes a Granian OTLP/HTTP server (`packages/hfao/ingest/server.py`):
   `parse_traces` in `packages/hfao/ingest/otlp_http.py`, normalized by
   `normalize` in `packages/hfao/ingest/normalize.py`.
 - `POST /v1/logs` — OTLP logs. Parsed by `parse_logs`, but **only log records whose name
-  starts with `gen_ai.` are kept** (`parse_logs` in `otlp_http.py`); everything else is dropped.
-  In practice the only log records HFAO turns into data are `gen_ai.evaluation.result`
-  events, which become eval `Score` rows (`normalize.normalize_scores`).
+  starts with `gen_ai.` are kept** (`parse_logs` in `otlp_http.py`); everything else, including
+  Claude Code's `claude_code.*` events, is dropped. `gen_ai.evaluation.result` becomes a `Score`,
+  and `gen_ai.*` message events are merged into their span ([Ingest](ingest.md#logs)).
 - `GET /health` — liveness.
 
 The normalizer branches on attribute namespace (`normalize` in `normalize.py`):
@@ -212,9 +212,10 @@ Notes on each:
   `normalize._ids` / `_build_common`. Setting `hfao.project_id` here is what routes your
   Claude Code traces into the `claude-code` project regardless of the server's
   `HFAO_PROJECT` default. Values cannot contain spaces.
-- **Auth header (if you front HFAO with a gateway)** — add
-  `"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer <token>"`. The bare ingest server
-  itself does not require a token on `/v1/traces`.
+- **Auth header** — once an API key has been issued, ingest requires one. Add
+  `"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20hfao_pat_..."` with a key of role
+  `member` or above. The project `claude-code` must then exist in the control plane
+  ([Ingest](ingest.md#authentication)).
 
 ### Or, shell-only
 
@@ -238,7 +239,7 @@ Drive a couple of Claude Code turns, then inspect what landed. The exporter batc
 `OTEL_TRACES_EXPORT_INTERVAL` (1s above), and HFAO's writer drains every ~2s
 (`server.py` `_BATCH_MAX_AGE_S`), so allow a few seconds.
 
-### No-auth surfaces (read DuckDB directly)
+### Surfaces that read DuckDB directly
 
 ```bash
 HFAO_PROJECT=claude-code hfao query 20     # last 20 traces as a table (cli.py `query`)
@@ -267,7 +268,8 @@ workspace, and every tool enforces workspace→project isolation
 mint a PAT in v1.0.0, and the cockpit's Settings tab only lists keys — issue one from Python
 as in [MCP server](mcp.md#starting-it), start the MCP server the same way, then register
 HFAO as an MCP server in your client. Example for a
-second Claude Code instance acting as the "analyst":
+second Claude Code instance acting as the "analyst" (remember that the first key you issue also
+closes ingest to exporters without one):
 
 ```jsonc
 // .mcp.json (or "mcpServers" in settings.json) on the analyst instance

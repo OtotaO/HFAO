@@ -170,7 +170,7 @@ A **subscription** says who wants which insights:
 | `match_kind` | `*` or one insight kind |
 | `match_signal_name` | `*`, an exact name, or a case-sensitive glob with `*`, `?` and `[…]` (`error_rate_*`, `*_per_hour`) |
 | `match_min_severity` | lowest severity to deliver; default `info` |
-| `channels` | webhook URLs |
+| `channels` | webhook URLs, [restricted by destination](monitors.md#channels) |
 | `enabled` | default true |
 
 `InsightRouter.route_insight(...)` loads the project's enabled subscriptions,

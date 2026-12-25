@@ -33,11 +33,15 @@ print(ctx.instrumentors, ctx.mcp_patched)
 ```
 
 ```text
-() False
+() True
 ```
 
-An empty tuple, because no instrumentor package was installed. Check this
-attribute in your own environment to see what was actually picked up. The
+The tuple is empty because no instrumentor package was installed. `True` means
+that HFAO patched the `mcp` package to carry trace context: every MCP server
+you call then receives your session id and project name
+([details](../ingest.md#mcp-and-a2a-context)).
+
+Check `instrumentors` in your own environment to see what was picked up. The
 instrumentor packages are not dependencies of `hfao`; install the ones you
 need.
 
@@ -69,8 +73,8 @@ Covered by per-framework acceptance tests
 
 | Framework | Auto-instrumented by `init()` | HFAO helper | Replay driver |
 | :-- | :-- | :-- | :-- |
-| LangGraph / LangChain | yes (`langchain`) | `langgraph_extra.install()` copies `thread_id` to `session.id`; `using_thread(...)` | `LangGraphReplayDriver` |
-| OpenAI Agents SDK | yes (`openai_agents`) | `openai_agents_extra.install()` registers `HFAOTracingProcessor` | `OpenAIAgentsReplayDriver` |
+| LangGraph / LangChain | yes (`langchain`) | `langgraph_extra.install()` copies the id given to `using_thread(...)` to `session.id` and `langgraph.thread_id` | `LangGraphReplayDriver` |
+| OpenAI Agents SDK | yes (`openai_agents`) | `openai_agents_extra.install()` registers `HFAOTracingProcessor`; `using_run_state(...)` records the run state for replay | `OpenAIAgentsReplayDriver` |
 | Claude Agent SDK | yes (`claude_agent_sdk`) | `claude_agent_extra.build_hooks()` returns hooks for `ClaudeAgentOptions` | `ClaudeAgentReplayDriver` |
 | smolagents | yes (`smolagents`) | `transformers_agents_extra.using_code_action(...)` | none — replay unsupported |
 | OpenAI, Anthropic, Mistral, Groq, Bedrock, Vertex AI, Google GenAI SDKs | yes | none needed | n/a |
@@ -119,7 +123,7 @@ HFAO, then call the instrumentor's `.instrument()` yourself.
 | Pydantic AI | native OpenTelemetry; no HFAO shim |
 | Google ADK | `instrumentations/adk_extra.py` is an empty file |
 | AWS Strands | `instrumentations/strands_extra.py` is an empty file |
-| MCP as instrumentation | auto-instrumented when `openinference-instrumentation-mcp` is installed; HFAO's own `_meta` fallback is a stub |
+| MCP as instrumentation | auto-instrumented when `openinference-instrumentation-mcp` is installed; otherwise HFAO only propagates context in `_meta` and records no spans of its own |
 
 SPEC §12.2 marks several Tier 2 rows "`hfao.init()` (auto)". That is not what
 the code does; they are listed in
@@ -148,4 +152,6 @@ what will be recognised; spans with neither convention are stored as generic
 
 The key is read from an observation's `metadata["framework"]`
 (or `openinference.framework` / `hfao.framework`), or from a span-name prefix
-such as `langgraph.node`.
+such as `langgraph.node`. Ingest fills in `framework` from the instrumentation
+scope; what else replay needs is in
+[Causal attribution](../causal/index.md#stage-2-counterfactual-replay).

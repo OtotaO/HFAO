@@ -60,5 +60,7 @@ opts = ClaudeAgentOptions(hooks=claude_agent_extra.build_hooks(extra_hooks=my_ho
 - `PostToolUse` → `claude_agent.post_tool_use` event with `tool.result`.
 - `SessionStart` → `claude_agent.session.source` attribute on the root span.
 - Each `Message` turn → a canonical `GENERATION` observation via the
-  OpenInference instrumentor, with token usage + cost from the API response.
+  OpenInference instrumentor, with token usage. See [Cost](../cost.md) for where its cost comes from.
+- The hooks put `claude_agent_sdk.session_id` on the span that is current when
+  they fire. Replay resumes from it; other spans do not have it.
 - Every observation carries `session_id` when wrapped in `hfao.session(...)`.

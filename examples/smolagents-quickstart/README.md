@@ -15,7 +15,7 @@ has no resume API, so HFAO treats these traces as replay-unsupported
 
 ## Version pin
 
-SPEC §12.3 uses `HfApiModel`. smolagents renamed it `InferenceClientModel` in
+This example uses `HfApiModel`. smolagents renamed it `InferenceClientModel` in
 1.14 and removed the old name in 1.19, so `requirements.txt` pins
 `smolagents>=1.14,<1.19`. On a newer smolagents, `app.py` exits with a message
 that says this.
@@ -49,5 +49,5 @@ smolagents span from a real model was ingested.
 With the pinned smolagents 1.18.0 and a stub model, the current
 `openinference-instrumentation-smolagents` (0.1.57) fails to load, and
 `hfao.init()` logs that it was skipped. The run is still traced, but only as
-session and step spans: no model or tool calls. Moving past the pin is SPEC §16
-Q-38 (pending).
+session and step spans: no model or tool calls. SPEC §12.3 has since
+moved to `InferenceClientModel` (§16 Q-38); this example has not.
