@@ -8,9 +8,11 @@ and MCP server. Values are resolved lazily at service startup via
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Literal
 
 from msgspec import Struct
+from msgspec.structs import replace
 
 Backend = Literal["duckdb", "clickhouse"]
 JudgeProvider = Literal["anthropic", "openai", "hf"]
@@ -117,4 +119,39 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
         )
 
 
-__all__ = ["HFAOConfig", "Backend", "JudgeProvider", "RedactionProfile"]
+# Appendix A defaults, read off the config model so they cannot drift.
+_DEFAULTS = HFAOConfig()
+
+
+def with_local_paths(cfg: HFAOConfig) -> HFAOConfig:
+    """``cfg`` with usable DuckDB and bodies paths on a machine without ``/data``.
+
+    The Appendix A defaults (``/data/...``) need root on most laptops, so an
+    untouched default becomes ``./hfao.duckdb`` / ``./hfao-bodies``. An
+    explicit ``HFAO_DUCKDB_PATH=/data/...`` (docker-compose sets exactly that)
+    is honoured as-is, and so is any other value.
+    """
+
+    def local(env_name: str, value: str, default: str, fallback: str) -> str:
+        if env_name in os.environ or value != default:
+            return value
+        return str(Path.cwd() / fallback)
+
+    return replace(
+        cfg,
+        duckdb_path=local(
+            "HFAO_DUCKDB_PATH", cfg.duckdb_path, _DEFAULTS.duckdb_path, "hfao.duckdb"
+        ),
+        bodies_path=local(
+            "HFAO_BODIES_PATH", cfg.bodies_path, _DEFAULTS.bodies_path, "hfao-bodies"
+        ),
+    )
+
+
+__all__ = [
+    "Backend",
+    "HFAOConfig",
+    "JudgeProvider",
+    "RedactionProfile",
+    "with_local_paths",
+]

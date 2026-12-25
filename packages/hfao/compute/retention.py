@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hfao.compute.periodic import PeriodicWorker
 from hfao.ingest.body_offload import safe_component
 
 if TYPE_CHECKING:
@@ -168,8 +168,13 @@ def _remove_empty_dirs(root: Path) -> None:
                 sub.rmdir()
 
 
-class RetentionWorker:
-    """Daemon thread that runs :func:`run_once` every ``interval_s``."""
+class RetentionWorker(PeriodicWorker):
+    """Daemon thread that runs :func:`run_once` at start and every ``interval_s``.
+
+    Running at start is what keeps retention daily for a process that never
+    stays up 24 hours. It is safe to repeat: a pass only deletes rows already
+    older than an enabled, stored policy's ``*_days``.
+    """
 
     def __init__(
         self,
@@ -179,42 +184,21 @@ class RetentionWorker:
         interval_s: int = DEFAULT_INTERVAL_S,
         bodies_root: Path | str | None = None,
     ) -> None:
+        # never tighter than 1 min
+        super().__init__(name="hfao-retention", interval_s=max(60, int(interval_s)))
         self._backend = backend
         self._control = control
-        self._interval_s = max(60, int(interval_s))  # never tighter than 1 min
         self._bodies_root = bodies_root
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
         self._last_result: RetentionResult | None = None
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="hfao-retention", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self, *, timeout: float = 5.0) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
 
     @property
     def last_result(self) -> RetentionResult | None:
         return self._last_result
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._last_result = run_once(
-                    self._backend, self._control, bodies_root=self._bodies_root
-                )
-            except Exception:  # noqa: BLE001 — log + keep ticking
-                log.exception("retention pass failed; will retry")
-            self._stop.wait(self._interval_s)
+    def tick(self) -> None:
+        self._last_result = run_once(
+            self._backend, self._control, bodies_root=self._bodies_root
+        )
 
 
 __all__ = [

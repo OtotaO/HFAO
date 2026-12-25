@@ -1,0 +1,198 @@
+"""The background worker set (SPEC §8.1, §8.3, §8.4, §6.4, §16 Q-28).
+
+``hfao worker`` runs it as a process of its own on ClickHouse; with DuckDB
+``hfao up`` runs it in-process, because one process owns the file (Q-25).
+
+=================  ========  ==================================================
+Worker             Every     Does
+=================  ========  ==================================================
+cost rollup        60 s      refreshes the daily costs
+monitors           60 s      evaluates each monitor that is due
+anomaly            5 min     looks for insights nobody asked for
+retention          daily     purges per stored policy; first pass at start
+causal attribution 60 s      explains recent failing traces
+=================  ========  ==================================================
+
+Run one set per deployment: a second one would send every alert twice.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from itertools import chain, zip_longest
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from hfao.compute.anomaly import (
+    DEFAULT_PROBES,
+    AnomalyEngine,
+    AnomalyWorker,
+    ReplayVerifiedScanner,
+    default_detectors,
+)
+from hfao.compute.causal.judge import select_usable_judge
+from hfao.compute.causal.pipeline import attribute_failure
+from hfao.compute.cost import CostRollupWorker
+from hfao.compute.monitor import MonitorEngine, MonitorWorker
+from hfao.compute.periodic import PeriodicWorker
+from hfao.compute.retention import RetentionWorker
+from hfao.compute.routing import InsightRouter
+
+if TYPE_CHECKING:
+    from hfao.config import HFAOConfig
+    from hfao.storage import StorageBackend
+    from hfao.storage.control_plane import ControlPlane
+
+log = logging.getLogger(__name__)
+
+CAUSAL_INTERVAL_S = 60
+# "Recent": older failures are only attributed by hand (§10.2 button).
+CAUSAL_LOOKBACK = timedelta(hours=24)
+# A trace is still being written until nothing new was stored for this long.
+CAUSAL_QUIET = timedelta(seconds=60)
+# How long to wait for a parent span that has not arrived: spans are exported
+# when they end, so a trace whose root is missing is usually still running.
+CAUSAL_STALLED = timedelta(minutes=10)
+# Traces per tick, over all projects. Each may cost one judge call, so this is
+# also the ceiling on what automatic attribution can spend: 14,400 calls a day.
+CAUSAL_BATCH = 10
+# More than a day of full batches, so that no trace is forgotten (and billed
+# again) while it still counts as recent.
+_TRIED_MAX = 20_000
+_MAX_ATTEMPTS = 3
+
+
+class CausalAttributionWorker(PeriodicWorker):
+    """Runs §8.1 attribution on recent failing traces that have no edges.
+
+    A trace may yield no edges (a single span and no judge), so which ones
+    were tried is remembered in memory: such a trace is tried again only after
+    a restart, while it is still recent. Storage errors are retried, up to
+    three attempts; a failed judge call is not, use the cockpit's button.
+    """
+
+    def __init__(
+        self,
+        backend: StorageBackend,
+        control: ControlPlane,
+        config: HFAOConfig,
+        *,
+        interval_s: int = CAUSAL_INTERVAL_S,
+    ) -> None:
+        super().__init__(name="hfao-causal", interval_s=max(1, int(interval_s)))
+        self._backend = backend
+        self._control = control
+        self._config = config
+        self._attempts: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._turn = 0
+
+    def tick(self) -> None:
+        projects = sorted(self._control.project_ids())
+        if not projects:
+            return
+        # Take turns, so that a project full of failures starves no other.
+        first = self._turn % len(projects)
+        self._turn += CAUSAL_BATCH
+        tried = Counter(project_id for project_id, _ in self._attempts)
+        pending = [
+            [(p, trace_id) for trace_id in self._pending(p, tried[p])]
+            for p in projects[first:] + projects[:first]
+        ]
+        batch = [t for t in chain.from_iterable(zip_longest(*pending)) if t is not None]
+        for project_id, trace_id in batch[:CAUSAL_BATCH]:
+            if self._stop.is_set():
+                return
+            self._attribute(project_id, trace_id)
+
+    def _pending(self, project_id: str, tried: int) -> list[str]:
+        now = datetime.now(timezone.utc)
+        try:
+            found = self._backend.unattributed_failures(
+                project_id,
+                since=now - CAUSAL_LOOKBACK,
+                quiet_since=now - CAUSAL_QUIET,
+                stalled_since=now - CAUSAL_STALLED,
+                # Enough to reach past every trace already tried.
+                limit=CAUSAL_BATCH + tried,
+            )
+        except Exception:  # noqa: BLE001 — the other projects still run
+            log.exception("causal scan of project %s failed; will retry", project_id)
+            return []
+        return [t for t in found if self._attempts.get((project_id, t), 0) < _MAX_ATTEMPTS]
+
+    def _attribute(self, project_id: str, trace_id: str) -> None:
+        key = (project_id, trace_id)
+        self._attempts[key] = self._attempts.get(key, 0) + 1
+        if len(self._attempts) > _TRIED_MAX:
+            self._attempts.popitem(last=False)
+        try:
+            result = attribute_failure(
+                self._backend, project_id=project_id, trace_id=trace_id, config=self._config
+            )
+        except Exception:  # noqa: BLE001 — the other traces still run
+            log.exception("attribution of trace %s (%s) failed", trace_id, project_id)
+            return
+        self._attempts[key] = _MAX_ATTEMPTS
+        log.info("attributed trace %s (%s): %d edge(s)", trace_id, project_id, len(result.edges))
+
+
+class WorkerSet:
+    """The Q-28 workers over one backend and one control plane.
+
+    The configured default project may have no control-plane row, because
+    ingest accepts it without one. :meth:`start` registers it (in the
+    ``default`` workspace, as the cockpit does), so that it is covered too.
+    """
+
+    def __init__(
+        self,
+        backend: StorageBackend,
+        control: ControlPlane,
+        config: HFAOConfig,
+        *,
+        bodies_root: Path | str | None = None,
+    ) -> None:
+        self._control = control
+        self._config = config
+        router = InsightRouter(control)
+        self._workers: list[PeriodicWorker] = [
+            CostRollupWorker(backend),
+            MonitorWorker(MonitorEngine(backend, control, router=router)),
+            AnomalyWorker(
+                AnomalyEngine(
+                    backend,
+                    control,
+                    detectors=default_detectors(),
+                    probes=list(DEFAULT_PROBES),
+                    replay_scanner=ReplayVerifiedScanner(),
+                    router=router,
+                )
+            ),
+            RetentionWorker(backend, control, bodies_root=bodies_root),
+            CausalAttributionWorker(backend, control, config),
+        ]
+
+    def start(self) -> None:
+        self._control.ensure_project(self._config.project)
+        judge = select_usable_judge(self._config)
+        for worker in self._workers:
+            worker.start()
+        log.info(
+            "background workers ready: cost rollup, monitors, anomaly, retention, "
+            "causal attribution (judge: %s)",
+            f"{judge.model}, at most {CAUSAL_BATCH} traces a minute"
+            if judge is not None
+            else "none usable, static edges only",
+        )
+
+    def stop(self) -> None:
+        """Stop every worker, waiting a few seconds for the current ticks."""
+        with ThreadPoolExecutor(len(self._workers)) as pool:
+            for worker in self._workers:
+                pool.submit(worker.stop)
+
+
+__all__ = ["CausalAttributionWorker", "WorkerSet"]

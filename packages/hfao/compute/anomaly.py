@@ -30,12 +30,12 @@ from __future__ import annotations
 import logging
 import math
 import statistics
-import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from hfao.compute.periodic import ProjectWorker
 from hfao.schema.insights import (
     SEVERITY_RANK,
     InsightKind,
@@ -709,7 +709,8 @@ class AnomalyEngine:
                         "confidence": detection.confidence,
                         "observed_at": now.isoformat(),
                     },
-                    workspace_id=self.workspace_id,
+                    workspace_id=self.workspace_id
+                    or self.control.get_project(project_id)["workspace_id"],
                 )
             except Exception:  # noqa: BLE001 — routing never blocks persistence
                 log.exception(
@@ -773,52 +774,33 @@ def _series_from_rows(rows: Iterable[dict[str, object]]) -> list[float]:
     return out
 
 
-class AnomalyWorker:
+class AnomalyWorker(ProjectWorker):
     """Background thread that ticks :meth:`AnomalyEngine.evaluate` every
-    ``interval_s`` for the given ``project_id``. Mirrors
-    :class:`hfao.compute.cost.CostRollupWorker` etc."""
+    ``interval_s``, for one project or (without a ``project_id``) for all."""
 
     def __init__(
         self,
         engine: AnomalyEngine,
         *,
-        project_id: str,
+        project_id: str | None = None,
         interval_s: int = DEFAULT_INTERVAL_S,
     ) -> None:
-        self._engine = engine
-        self._project_id = project_id
-        self._interval_s = max(60, int(interval_s))
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._last_count: int = 0
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="hfao-anomaly", daemon=True
+        super().__init__(
+            engine.control,
+            project_id=project_id,
+            name="hfao-anomaly",
+            interval_s=max(60, int(interval_s)),
         )
-        self._thread.start()
-
-    def stop(self, *, timeout: float = 5.0) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
+        self._engine = engine
+        self._last_count: int = 0
 
     @property
     def last_count(self) -> int:
+        """Insights persisted by the latest pass over a project."""
         return self._last_count
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                persisted = self._engine.evaluate(project_id=self._project_id)
-                self._last_count = len(persisted)
-            except Exception:  # noqa: BLE001 — log + keep ticking
-                log.exception("anomaly worker tick failed; will retry")
-            self._stop.wait(self._interval_s)
+    def run_project(self, project_id: str) -> None:
+        self._last_count = len(self._engine.evaluate(project_id=project_id))
 
 
 def default_detectors() -> list[Detector]:

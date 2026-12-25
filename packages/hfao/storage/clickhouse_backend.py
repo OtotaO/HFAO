@@ -234,6 +234,56 @@ class ClickHouseBackend:
             )
             return self.write_causal_edges(scoped)
 
+    def unattributed_failures(
+        self,
+        project_id: str,
+        *,
+        since: datetime,
+        quiet_since: datetime,
+        stalled_since: datetime,
+        limit: int,
+    ) -> list[str]:
+        failed = """
+            SELECT trace_id FROM events
+            WHERE project_id = %(p)s AND status = 'error'
+              AND start_time >= toDateTime64(%(since)s, 3, 'UTC')
+            UNION DISTINCT
+            SELECT trace_id FROM scores
+            WHERE project_id = %(p)s AND name = 'success' AND value < 0.5
+              AND timestamp >= toDateTime64(%(since)s, 3, 'UTC')
+        """
+        sql = f"""
+        SELECT trace_id
+        FROM events
+        WHERE project_id = %(p)s
+          AND start_time >= toDateTime64(%(since)s, 3, 'UTC')
+          AND trace_id IN ({failed})
+          AND trace_id NOT IN (
+              SELECT trace_id FROM causal_edges
+              WHERE project_id = %(p)s AND trace_id IN ({failed})
+          )
+        GROUP BY trace_id
+        HAVING max(ingested_at) <= toDateTime64(%(quiet)s, 3, 'UTC') AND (
+            max(ingested_at) <= toDateTime64(%(stalled)s, 3, 'UTC')
+            OR hasAll(
+                groupUniqArray(observation_id),
+                groupUniqArrayIf(parent_observation_id, parent_observation_id != '')
+            )
+        )
+        ORDER BY max(start_time) DESC, trace_id
+        LIMIT %(n)s
+        """
+        params = {
+            "p": project_id,
+            "since": _utc_text(since),
+            "quiet": _utc_text(quiet_since),
+            "stalled": _utc_text(stalled_since),
+            "n": limit,
+        }
+        with self._lock:
+            rows = self._client.query(sql, parameters=params).result_rows
+        return [str(r[0]) for r in rows]
+
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         sql = (
             "SELECT * FROM events FINAL "
@@ -448,13 +498,7 @@ class ClickHouseBackend:
         stand (the DuckDB rule). Each save is a whole copy, never an addition
         to another one, so concurrent or repeated purges cannot inflate it.
         """
-        if before.tzinfo is not None:
-            before = before.astimezone(timezone.utc)
-        params = {
-            "p": project_id,
-            "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            "run": _new_run_id(),
-        }
+        params = {"p": project_id, "b": _utc_text(before), "run": _new_run_id()}
         counts: dict[str, int] = {}
         with self._lock:
             self._client.command(
@@ -515,7 +559,9 @@ class ClickHouseBackend:
         method exists to satisfy the :class:`StorageBackend` protocol and to
         let cross-backend workers call it without branching."""
         try:
-            row = self._client.query("SELECT count() FROM cost_daily_mv").result_rows
+            # The client refuses concurrent queries, whoever sent them.
+            with self._lock:
+                row = self._client.query("SELECT count() FROM cost_daily_mv").result_rows
             return int(row[0][0]) if row else 0
         except Exception:  # noqa: BLE001 — non-fatal informational return
             return 0
@@ -687,6 +733,13 @@ def parse_dsn(dsn: str) -> dict[str, Any]:
         "database": database,
         "secure": secure,
     }
+
+
+def _utc_text(ts: datetime) -> str:
+    """``ts`` for ``toDateTime64(..., 3, 'UTC')``; a naive value is UTC."""
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc)
+    return ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def _row_version(ts: datetime) -> int:

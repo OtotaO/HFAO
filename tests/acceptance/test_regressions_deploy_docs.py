@@ -202,7 +202,7 @@ def _strip_uv_run(argv: list[str]) -> list[str]:
     return rest
 
 
-@pytest.mark.parametrize("name", ["cockpit", "ingest"])
+@pytest.mark.parametrize("name", PY_DOCKERFILES)
 def test_dockerfile_entrypoint_runs_a_real_command(name: str) -> None:
     """The cockpit image ran `python -m hfao.cli up`; cli.py has no
     `__main__` block, so the container printed nothing, exited 0 and
@@ -218,17 +218,6 @@ def test_dockerfile_entrypoint_runs_a_real_command(name: str) -> None:
         assert cmd[0] == "hfao", f"{name}: unexpected entrypoint {cmd}"
         res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
         assert res.exit_code == 0, f"{name}: `{' '.join(cmd)}` is not a CLI command"
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="`hfao worker` does not exist: SPEC §16 Q-28 (where workers run) is pending",
-)
-def test_worker_dockerfile_entrypoint_is_a_real_command() -> None:
-    cmd = _strip_uv_run(_entrypoint(REPO / "docker" / "worker.Dockerfile"))
-    assert cmd[0] == "hfao"
-    res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
-    assert res.exit_code == 0
 
 
 # --------------------------------------------------------------------------- #

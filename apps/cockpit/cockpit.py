@@ -343,34 +343,14 @@ def _open_control_plane() -> Iterator[ControlPlane]:
 
 
 def _ensure_project(cp: ControlPlane, project: str) -> str:
-    """Resolve ``project`` to a control-plane ``projects.id``.
+    """Give ``project`` a control-plane row; returns its id.
 
     The Home/Traces tabs accept any string as a project label and pass it
     straight to the backend (events store the project_id as a free string).
     The Week-6 control-plane tabs (Datasets/Prompts/Annotations) need a real
-    ``projects`` row because the FK is enforced by the SQLite DDL. To keep the
-    single-binary UX seamless this helper:
-
-      1. Returns the ``projects.id`` if a row already exists with that id.
-      2. Otherwise creates a ``default`` workspace if missing and a project
-         whose ``id`` equals the given string (so subsequent backend rows
-         keyed on that same string stay joined). Returns the id.
-
-    Idempotent on repeat calls.
+    ``projects`` row because the DDL enforces the foreign key.
     """
-    try:
-        cp.get_project(project)
-        return project
-    except KeyError:
-        pass
-    ws_row = cp.get_workspace_by_slug(DEFAULT_WORKSPACE_SLUG)
-    if ws_row is None:
-        ws_row = cp.create_workspace(slug=DEFAULT_WORKSPACE_SLUG, name="Default")
-    # Insert with the caller's id literally so events written under that same
-    # project string remain referentially intact across cockpit lifetimes.
-    cp.create_project_with_id(
-        project_id=project, workspace_id=ws_row["id"], slug=project, name=project
-    )
+    cp.ensure_project(project)
     return project
 
 

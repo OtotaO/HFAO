@@ -555,10 +555,9 @@ class ControlPlane:
     ) -> dict[str, Any]:
         """Insert a project with a caller-supplied id.
 
-        Used by the cockpit's single-binary auto-bootstrap (``_ensure_project``)
-        when an event already references a project_id that the control plane
-        has never seen — the literal id must be preserved so the events table
-        and the ``projects`` row stay joined.
+        Used by :meth:`ensure_project` when an event already references a
+        project_id that the control plane has never seen — the literal id must
+        be preserved so the events table and the ``projects`` row stay joined.
         """
         with self._lock:
             self._con.execute(
@@ -567,6 +566,30 @@ class ControlPlane:
                 (project_id, workspace_id, slug, name, _now()),
             )
         return self.get_project(project_id)
+
+    def ensure_project(self, project_id: str) -> None:
+        """Register ``project_id`` in the ``default`` workspace unless it has a row.
+
+        Events store the project id as a free string, so a project can hold
+        traces before the control plane knows it; monitors, insights and
+        datasets need the row. Safe to call from several processes at once.
+        """
+        with self._lock:
+            if project_id in self.project_ids():
+                return
+            with self._write_transaction():
+                if project_id in self.project_ids():
+                    return
+                ws = self.get_workspace_by_slug("default") or self.create_workspace(
+                    slug="default", name="Default"
+                )
+                taken = {p["slug"] for p in self.list_projects(ws["id"])}
+                self.create_project_with_id(
+                    project_id=project_id,
+                    workspace_id=ws["id"],
+                    slug=project_id if project_id not in taken else _new_id("proj"),
+                    name=project_id,
+                )
 
     def get_project(self, project_id: str) -> dict[str, Any]:
         with self._lock:

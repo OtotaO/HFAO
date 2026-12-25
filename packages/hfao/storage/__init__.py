@@ -45,6 +45,28 @@ class StorageBackend(Protocol):
         """
         ...
 
+    def unattributed_failures(
+        self,
+        project_id: str,
+        *,
+        since: datetime,
+        quiet_since: datetime,
+        stalled_since: datetime,
+        limit: int,
+    ) -> list[str]:
+        """Recent failing traces without causal edges, newest first (§8.1, Q-28).
+
+        A trace qualifies when a span started at or after ``since``, and a
+        span has status ``error`` or a ``success`` score is below 0.5. It must
+        be complete: nothing was stored for it after ``quiet_since``, and
+        every span's parent is present. A parent that never arrives (it may
+        be recorded elsewhere) stops counting after ``stalled_since``.
+
+        Superseded span versions count too, which may name a trace whose
+        latest version no longer failed; ``attribute_failure`` checks that.
+        """
+        ...
+
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]: ...
 
     def get_observations(

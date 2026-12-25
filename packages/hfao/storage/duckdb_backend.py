@@ -213,6 +213,53 @@ class DuckDBBackend:
         self._pk_cache[table] = idx
         return idx
 
+    def unattributed_failures(
+        self,
+        project_id: str,
+        *,
+        since: datetime,
+        quiet_since: datetime,
+        stalled_since: datetime,
+        limit: int,
+    ) -> list[str]:
+        sql = """
+        SELECT trace_id
+        FROM events
+        WHERE project_id = $p AND start_time >= $since AND trace_id IN (
+            SELECT trace_id FROM events
+            WHERE project_id = $p AND status = 'error' AND start_time >= $since
+            UNION
+            SELECT trace_id FROM scores
+            WHERE project_id = $p AND name = 'success' AND value < 0.5
+              AND timestamp >= $since
+            EXCEPT
+            SELECT trace_id FROM causal_edges WHERE project_id = $p
+        )
+        GROUP BY trace_id
+        HAVING max(ingested_at) <= $quiet AND (
+            max(ingested_at) <= $stalled
+            OR list_has_all(
+                list(observation_id),
+                coalesce(
+                    list(DISTINCT parent_observation_id)
+                        FILTER (WHERE parent_observation_id <> ''),
+                    []
+                )
+            )
+        )
+        ORDER BY max(start_time) DESC, trace_id
+        LIMIT $n
+        """
+        params = {
+            "p": project_id,
+            "since": since,
+            "quiet": quiet_since,
+            "stalled": stalled_since,
+            "n": limit,
+        }
+        with self._lock:
+            return [str(r[0]) for r in self._con.execute(sql, params).fetchall()]
+
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         with self._lock:
             cur = self._con.execute(

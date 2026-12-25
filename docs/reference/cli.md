@@ -20,6 +20,7 @@ $ hfao --help
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
 │ up         Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1.                         │
+│ worker     Run the background workers until stopped (SPEC §8, §16 Q-28).                         │
 │ migrate    Initialize storage schemas for the configured backend + control plane.                │
 │ seed       Seed the configured backend with synthetic traces for the cockpit demo.               │
 │ query      Tabulate the most recent N traces from ``events_current``.                            │
@@ -56,6 +57,24 @@ $ hfao up --help
 │                                                                   remote demos.                  │
 │                                                                   [default: no-share]            │
 │ --help                                                            Show this message and exit.    │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao worker`
+
+```console
+$ hfao worker --help
+ Usage: hfao worker [OPTIONS]
+
+ Run the background workers until stopped (SPEC §8, §16 Q-28).
+
+ Cost rollup (60 s), monitors (60 s), anomaly detection (5 min), retention
+ (daily, first pass at start) and causal attribution of failing traces
+ (60 s), for every project of the control plane and the configured default
+ project. Run one per deployment. With DuckDB, `hfao up` runs them instead.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 

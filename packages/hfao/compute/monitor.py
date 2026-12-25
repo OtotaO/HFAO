@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
 
+from hfao.compute.periodic import ProjectWorker
 from hfao.schema.monitors import Alert, Monitor, MonitorOperator
 from hfao.webhooks import ChannelError, parse_channel, resolve_channel
 
@@ -499,7 +500,7 @@ class MonitorEngine:
         that fans persisted alerts through subscriptions (§16 Q-19). Typed
         ``Any`` to avoid an import cycle with ``compute.routing``."""
         self._backend = backend
-        self._control = control
+        self.control = control
         self._webhook = webhook
         self._router = router
         self._workspace_id = workspace_id
@@ -515,7 +516,7 @@ class MonitorEngine:
         threshold = float(row["threshold"])
         operator = str(row["operator"])
         if actual is None:
-            self._control.mark_monitor_evaluated(
+            self.control.mark_monitor_evaluated(
                 project_id=project_id, monitor_id=monitor_id
             )
             return MonitorEvaluation(
@@ -526,7 +527,7 @@ class MonitorEngine:
                 alert=None,
             )
         breached = _compare(actual, operator, threshold)
-        self._control.mark_monitor_evaluated(
+        self.control.mark_monitor_evaluated(
             project_id=project_id, monitor_id=monitor_id
         )
         if not breached:
@@ -568,7 +569,7 @@ class MonitorEngine:
             else:
                 errors.append(f"{url}: {err or 'delivery failed'}")
         fired_at = datetime.now(timezone.utc).isoformat()
-        record = self._control.record_alert(
+        record = self.control.record_alert(
             project_id=project_id,
             monitor_id=monitor_id,
             fired_at=fired_at,
@@ -601,7 +602,8 @@ class MonitorEngine:
                         "message": message,
                         "fired_at": fired_at,
                     },
-                    workspace_id=self._workspace_id,
+                    workspace_id=self._workspace_id
+                    or self.control.get_project(project_id)["workspace_id"],
                 )
             except Exception:  # noqa: BLE001 — routing never blocks alert persistence
                 log.exception("MonitorEngine: router failed for monitor %s", monitor_id)
@@ -622,7 +624,7 @@ class MonitorEngine:
         table) is logged and skipped; the rest are still evaluated. Only
         monitors that evaluated appear in the result.
         """
-        monitors = self._control.list_monitors(
+        monitors = self.control.list_monitors(
             project_id=project_id, only_enabled=True
         )
         return self._evaluate_each(monitors)
@@ -640,7 +642,7 @@ class MonitorEngine:
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
-        monitors = self._control.list_monitors(
+        monitors = self.control.list_monitors(
             project_id=project_id, only_enabled=True
         )
         due = [m for m in monitors if _is_due(m, now)]
@@ -823,9 +825,10 @@ def create_monitor(
 # --------------------------------------------------------------------------- #
 
 
-class MonitorWorker:
-    """Periodically evaluate enabled monitors for a project. Best-effort: any
-    individual monitor failure is logged and the loop continues.
+class MonitorWorker(ProjectWorker):
+    """Periodically evaluate enabled monitors, of one project or (without a
+    ``project_id``) of every project. Best-effort: any individual monitor
+    failure is logged and the loop continues.
 
     The worker wakes every ``interval_s`` (tick granularity) but evaluates
     each monitor at most once per its ``window`` via
@@ -837,37 +840,19 @@ class MonitorWorker:
         self,
         engine: MonitorEngine,
         *,
-        project_id: str,
+        project_id: str | None = None,
         interval_s: int = DEFAULT_INTERVAL_S,
     ) -> None:
-        self._engine = engine
-        self._project_id = project_id
-        self._interval_s = max(1, int(interval_s))
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="hfao-monitor-worker", daemon=True
+        super().__init__(
+            engine.control,
+            project_id=project_id,
+            name="hfao-monitor-worker",
+            interval_s=max(1, int(interval_s)),
         )
-        self._thread.start()
+        self._engine = engine
 
-    def stop(self, *, timeout: float = 5.0) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._engine.evaluate_due(project_id=self._project_id)
-            except Exception:  # noqa: BLE001 — log + keep ticking
-                log.exception("monitor worker iteration failed; will retry")
-            self._stop.wait(self._interval_s)
+    def run_project(self, project_id: str) -> None:
+        self._engine.evaluate_due(project_id=project_id)
 
 
 __all__ = [

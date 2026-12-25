@@ -7,6 +7,7 @@ this module ships the portfolio-visible demo surface ahead of that work:
   hfao ingest send — write a synthetic OTel GenAI span to the configured
                      backend (in-process); prints the trace_id
   hfao ingest replay-dlq — write dead-lettered batches back to storage
+  hfao worker      — run the background workers (ClickHouse shape)
   hfao query N     — tabulate the most recent N traces from events_current
   hfao --version   — print the installed package version
 
@@ -19,10 +20,12 @@ safe row in the same terminal session without spinning up Granian.
 from __future__ import annotations
 
 import itertools
-import os
+import logging
 import random
 import secrets
+import signal
 import sys
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -44,7 +47,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from hfao.config import HFAOConfig
+from hfao.config import HFAOConfig, with_local_paths
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.redact import RedactionConfig, Redactor
@@ -125,37 +128,9 @@ def root_callback(
     """HFAO CLI root — hands off to subcommands (dashboard / ingest / query)."""
 
 
-# Appendix A defaults, read off the config model so they cannot drift.
-_APPENDIX_A_DUCKDB_PATH: str = HFAOConfig().duckdb_path
-_APPENDIX_A_BODIES_PATH: str = HFAOConfig().bodies_path
-
-
-def _resolve_local(
-    env_name: str, value: str, default: str, fallback: Path
-) -> str:
-    """Return ``value`` unless it is the untouched Appendix A default.
-
-    The Appendix A defaults (``/data/...``) need root on most laptops, so
-    the CLI substitutes a cwd-relative path -- but only when the operator
-    did *not* set the variable AND the config value still equals that
-    default. An explicit ``HFAO_DUCKDB_PATH=/data/...`` (docker-compose
-    sets exactly that) is honoured as-is, so the CLI and the ingest server
-    agree on the file; so is a programmatically built
-    ``HFAOConfig(duckdb_path=...)`` with any non-default value.
-    """
-    if env_name in os.environ or value != default:
-        return value
-    return str(fallback)
-
-
 def _duckdb_path_for(cfg: HFAOConfig) -> str:
     """Resolve the DuckDB path (``./hfao.duckdb`` unless set explicitly)."""
-    return _resolve_local(
-        "HFAO_DUCKDB_PATH",
-        cfg.duckdb_path,
-        _APPENDIX_A_DUCKDB_PATH,
-        Path.cwd() / "hfao.duckdb",
-    )
+    return with_local_paths(cfg).duckdb_path
 
 
 def _bodies_root_for(cfg: HFAOConfig) -> Path:
@@ -164,14 +139,7 @@ def _bodies_root_for(cfg: HFAOConfig) -> Path:
     Every command (``ingest send``, ``seed``, ``retention run``) uses this
     one resolver so retention prunes the same tree the CLI writes.
     """
-    return Path(
-        _resolve_local(
-            "HFAO_BODIES_PATH",
-            cfg.bodies_path,
-            _APPENDIX_A_BODIES_PATH,
-            Path.cwd() / "hfao-bodies",
-        )
-    )
+    return Path(with_local_paths(cfg).bodies_path)
 
 
 def _redact_dsn(dsn: str) -> str:
@@ -507,6 +475,68 @@ def up(
         theme=theme,
         auth=auth,
     )
+
+
+@contextmanager
+def _stop_on_signal() -> Iterator[threading.Event]:
+    """An event set by SIGTERM or Ctrl-C; a second signal acts as usual."""
+    stop = threading.Event()
+    signals = (signal.SIGTERM, signal.SIGINT)
+    previous = {s: signal.getsignal(s) for s in signals}
+
+    def restore() -> None:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+    def on_signal(*_: object) -> None:
+        stop.set()
+        restore()
+
+    for s in signals:
+        signal.signal(s, on_signal)
+    try:
+        yield stop
+    finally:
+        restore()
+
+
+def _log_to_stderr() -> None:
+    """Show HFAO's own progress, and only warnings of the libraries."""
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("hfao").setLevel(logging.INFO)
+
+
+@app.command()
+def worker() -> None:
+    """Run the background workers until stopped (SPEC §8, §16 Q-28).
+
+    Cost rollup (60 s), monitors (60 s), anomaly detection (5 min), retention
+    (daily, first pass at start) and causal attribution of failing traces
+    (60 s), for every project of the control plane and the configured default
+    project. Run one per deployment. With DuckDB, `hfao up` runs them instead.
+    """
+    from hfao.compute.worker import WorkerSet
+    from hfao.storage.control_plane import ControlPlane
+
+    cfg = HFAOConfig.from_env()
+    if cfg.backend == "duckdb":
+        Console(stderr=True).print(
+            "[red]hfao worker:[/red] with DuckDB one process owns the file, and "
+            "`hfao up` already runs the workers in it. Set HFAO_BACKEND=clickhouse "
+            "to run them separately."
+        )
+        raise typer.Exit(code=1)
+    _log_to_stderr()
+    with _stop_on_signal() as stop, _open_backend(cfg) as backend:
+        control = ControlPlane(cfg.control_plane_dsn)
+        try:
+            control.init_schema()
+            workers = WorkerSet(backend, control, cfg, bodies_root=_bodies_root_for(cfg))
+            workers.start()
+            stop.wait()
+            workers.stop()
+        finally:
+            control.close()
 
 
 def _is_loopback(host: str) -> bool:
