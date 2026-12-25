@@ -439,6 +439,8 @@ class ControlPlane:
         self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._con.row_factory = sqlite3.Row
         self._con.execute("PRAGMA foreign_keys = ON")
+        # LIKE as in Postgres: project "Demo" is not project "demo".
+        self._con.execute("PRAGMA case_sensitive_like = ON")
         self._con.execute("PRAGMA journal_mode = WAL")
 
     def close(self) -> None:

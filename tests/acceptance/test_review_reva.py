@@ -247,3 +247,17 @@ def test_postgres_refuses_to_store_nul_with_a_readable_error(postgres_dsn: str) 
     assert cp.list_dataset_items(project_id="p", dataset_id=ds) == []
     assert cp.list_prompts(project_id="p") == []
     cp.close()
+
+
+def test_audit_target_match_is_case_sensitive(control: ControlPlane) -> None:
+    ws = control.create_workspace(slug="w", name="W")["id"]
+    action = "create_prompt_version"
+    control.record_audit(workspace_id=ws, actor="ann", action=action, target="demo/p@v1")
+
+    def actor(**match: str) -> str | None:
+        return control.latest_audit_actor(workspace_id=ws, action=action, **match)
+
+    assert actor(target_prefix="demo/p@") == "ann"
+    assert actor(target_prefix="Demo/p@") is None
+    assert actor(target_contains="/p@") == "ann"
+    assert actor(target_contains="/P@") is None
