@@ -136,7 +136,21 @@ def _read(path: Path) -> str:
 
 
 def safe_component(component: str) -> str:
-    """Collapse any path-traversal characters to safe tokens."""
+    """``component`` as the name of one directory or file, distinct for each value.
+
+    Percent-encodes what would leave the directory, so that two projects never
+    share a body (§13). Other values keep their name.
+    """
+    if component.strip(".") == "":  # also the empty one
+        return "%" + component.replace(".", "%2E")
+    return component.replace("%", "%25").replace("/", "%2F").replace("\\", "%5C")
+
+
+def legacy_safe_component(component: str) -> str:
+    """The name used before, under which existing bodies stay.
+
+    It is not distinct: ``org/app`` and ``org_app`` share it.
+    """
     if not component:
         return "_"
     return component.replace("/", "_").replace("\\", "_").replace("..", "_")
@@ -207,6 +221,7 @@ __all__ = [
     "BodyStore",
     "LocalBodyStore",
     "MayReplace",
+    "legacy_safe_component",
     "read_body",
     "safe_component",
 ]

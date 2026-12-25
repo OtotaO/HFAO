@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hfao.compute.periodic import PeriodicWorker
-from hfao.ingest.body_offload import safe_component
+from hfao.ingest.body_offload import legacy_safe_component, safe_component
 
 if TYPE_CHECKING:
     from hfao.storage import StorageBackend
@@ -114,25 +114,29 @@ def _body_dir_days(
 ) -> dict[str, int]:
     """Body directory name → ``bodies_days``.
 
-    Directories carry the path-safe form of the project id, so ``org/app``
-    lives in ``org_app``. When several projects share one directory the
-    longest retention wins, and "keep" (0, disabled, or a project without a
-    policy, registered or only ingested) beats any number of days: pruning
-    must never delete what another project keeps.
+    Directories carry the path-safe form of the project id: ``org%2Fapp`` for
+    ``org/app``, and ``org_app`` for its older bodies. When several projects
+    share such an older directory the longest retention wins, and "keep" (0,
+    disabled, or a project without a policy, registered or only ingested) beats
+    any number of days: pruning must never delete what another project keeps.
     """
     by_dir: dict[str, int] = {}
     selected: set[str] = set()
     for p in policies:
         pid = str(p["project_id"])
-        name = safe_component(pid)
-        if only_project is None or pid == only_project:
-            selected.add(name)
         days = int(p.get("bodies_days") or 0) if p.get("enabled") else 0
-        previous = by_dir.get(name, days)
-        by_dir[name] = max(previous, days) if previous > 0 and days > 0 else 0
+        for name in _body_dirs(pid):
+            if only_project is None or pid == only_project:
+                selected.add(name)
+            previous = by_dir.get(name, days)
+            by_dir[name] = max(previous, days) if previous > 0 and days > 0 else 0
     policy_ids = {str(p["project_id"]) for p in policies}
-    kept = {safe_component(pid) for pid in known_projects - policy_ids}
+    kept = {name for pid in known_projects - policy_ids for name in _body_dirs(pid)}
     return {n: days for n, days in by_dir.items() if n in selected and n not in kept}
+
+
+def _body_dirs(project_id: str) -> set[str]:
+    return {safe_component(project_id), legacy_safe_component(project_id)}
 
 
 def _prune_bodies(root: Path, now: datetime, days_by_dir: dict[str, int]) -> int:

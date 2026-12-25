@@ -320,3 +320,25 @@ def test_few_but_large_messages_fill_the_redis_buffer(
     b.ack_messages([token for token, _ in taken])
     time.sleep(0.1)
     assert not a.messages_near_full() and not b.messages_near_full()
+
+
+# --------------------------------------------------------------------------
+# §6.6, §13 — one body file per project, trace and span
+# --------------------------------------------------------------------------
+
+
+def test_ids_that_look_alike_do_not_share_bodies(tmp_path: Path) -> None:
+    store = LocalBodyStore(tmp_path)
+    ids = ["org/app", "org_app", "org\\app", "org%2Fapp", "org..app", "", "_", ".", "..", "%"]
+
+    def put(body: str, **key: str) -> str:
+        where = {"project_id": "p", "trace_id": "t", "observation_id": "o", **key}
+        return store.put(**where, field="input", body=body)
+
+    for part in ("project_id", "trace_id", "observation_id"):
+        uris = {i: put(f"{part} {i}", **{part: i}) for i in ids}
+        assert {i: store.get(uri) for i, uri in uris.items()} == {i: f"{part} {i}" for i in ids}
+        for uri in uris.values():
+            depth = Path(uri.removeprefix("file://")).relative_to(tmp_path.resolve()).parts
+            assert len(depth) == 3
+    assert put("x", project_id="org_app").endswith("/org_app/t/o.input.json.zst")  # unchanged

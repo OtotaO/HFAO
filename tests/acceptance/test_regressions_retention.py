@@ -194,8 +194,9 @@ def test_control_plane_valid_dsns_still_work(
 def test_bodies_of_a_slashed_project_id_are_pruned(
     backend: DuckDBBackend, control: ControlPlane, tmp_path: Path
 ) -> None:
-    """§6.4/§6.6: ``org/app`` bodies live under ``org_app`` and expire too,
-    but never at the expense of another project sharing that directory."""
+    """§6.4/§6.6: ``org/app`` bodies live under ``org%2Fapp`` and expire too.
+    Older ones are under ``org_app`` and expire as well, but never at the
+    expense of another project sharing that directory."""
     from hfao.ingest.body_offload import LocalBodyStore
 
     root = tmp_path / "bodies"
@@ -213,11 +214,13 @@ def test_bodies_of_a_slashed_project_id_are_pruned(
     _project(control, "org/app")
     control.upsert_retention_policy(project_id="org/app", bodies_days=5)
     body = _old_body("org/app")
-    assert body.parent.parent.name == "org_app"
+    assert body.parent.parent.name == "org%2Fapp"
     assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 1
     assert not body.exists()
 
-    body = _old_body("org/app")
+    body = _old_body("org_app")  # where a body of org/app was put before
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 1
+    body = _old_body("org_app")
     control.create_project_with_id(
         project_id="org_app",
         workspace_id=control.get_project("org/app")["workspace_id"],
@@ -239,7 +242,7 @@ def test_bodies_of_a_slashed_project_id_are_pruned(
 def test_shared_body_directory_of_a_project_without_policy_is_kept(
     backend: DuckDBBackend, control: ControlPlane, tmp_path: Path, registered: bool
 ) -> None:
-    """``a/b_c`` and ``a_b/c`` both store bodies under ``a_b_c``."""
+    """``a/b_c`` and ``a_b/c`` both had their bodies under ``a_b_c``."""
     root = tmp_path / "bodies"
     old = root / "a_b_c" / "t" / "o-input.txt"
     old.parent.mkdir(parents=True)
