@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Collection, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -124,7 +124,10 @@ class DuckDBBackend:
             yield
             self._con.execute("COMMIT")
         except BaseException:
-            self._con.execute("ROLLBACK")
+            # The first error is the one to report. After some of them (a full
+            # disk) DuckDB has ended the transaction, and ROLLBACK fails too.
+            with suppress(duckdb.Error):
+                self._con.execute("ROLLBACK")
             raise
 
     def _upsert(self, table: str, rows: list[tuple[Any, ...]]) -> int:
