@@ -308,3 +308,4 @@ implemented:
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
 | Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to another OpenAI model before that date. |
+| Q-63 | Older GenAI attribute names | Spans that use `gen_ai.usage.prompt_tokens`, `llm.usage.*` and other names from before the renaming are stored with zero tokens, zero cost and no content. There is no error. | Update the instrumentation, or use an OpenInference one. |

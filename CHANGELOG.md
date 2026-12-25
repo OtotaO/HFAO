@@ -302,7 +302,8 @@ its SPEC section in the commit body. By area:
 - **Q-22 … Q-61** (2026-12-25) — forty gaps, resolved as proposed. Implemented
   under this heading, except Q-35 (MCP SSO, deferred to after v1.0.0).
 
-Q-62, the successor of the OpenAI judge model, was filed on 2026-12-25 and is open.
+Q-62, the successor of the OpenAI judge model, and Q-63, older GenAI attribute
+names, were filed on 2026-12-25 and are open.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).
