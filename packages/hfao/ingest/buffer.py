@@ -58,6 +58,8 @@ _CLAIM_MIN_IDLE_MS = 5 * 60 * 1000
 _CLAIM_INTERVAL_S = 30.0
 
 _DLQ_STREAM = "hfao:dlq"
+# How often dead letters that could not be written to a file are tried again.
+_DLQ_RETRY_S = 10.0
 _MESSAGES_PER_TAKE = 10_000
 # A message can be as large as a request body, so a count alone would not bound
 # the memory of the in-process queue.
@@ -166,6 +168,10 @@ class IngestBuffer(Protocol):
         messages: Iterable[MessageEvent] = (),
     ) -> None: ...
 
+    def close(self) -> None:
+        """Last chance to persist anything, after every writer has stopped."""
+        ...
+
     @property
     def dlq_size(self) -> int: ...
 
@@ -174,8 +180,9 @@ class MemoryBuffer:
     """In-process FIFO buffer backed by ``queue.Queue``.
 
     With ``dlq_dir`` set, dead-lettered batches are written as msgpack files
-    under that directory (§7.2 ``dead-letter/``) so they survive a restart;
-    without it they are kept in memory (used by tests).
+    under that directory (§7.2 ``dead-letter/``) so they survive a restart. A
+    batch that cannot be written is kept in memory and tried again. Without
+    ``dlq_dir`` all of them stay in memory (used by tests).
     """
 
     durable = False
@@ -193,9 +200,9 @@ class MemoryBuffer:
         self._cond = threading.Condition()
         self._dlq_lock = threading.Lock()
         self._dlq_dir = dlq_dir
-        self._dlq_obs: list[Observation] = []
-        self._dlq_scores: list[Score] = []
-        self._dlq_messages: list[MessageEvent] = []
+        # Batches not in a file (yet), each with its number of rows.
+        self._dlq_unwritten: deque[tuple[bytes, int]] = deque()
+        self._dlq_retry_at = 0.0
         self._dlq_file_rows = 0
 
     def near_full(self) -> bool:
@@ -258,7 +265,14 @@ class MemoryBuffer:
         return obs, scs
 
     def commit(self) -> None:
-        """No-op: an in-process batch is lost with the process either way."""
+        """Try dead letters again that a full disk kept in memory.
+
+        There is nothing to acknowledge: an in-process batch is lost with the
+        process either way.
+        """
+        with self._dlq_lock:
+            if self._dlq_unwritten and time.monotonic() >= self._dlq_retry_at:
+                self._write_dlq()
 
     def put_messages(self, messages: list[MessageEvent]) -> None:
         with self._cond:
@@ -282,32 +296,45 @@ class MemoryBuffer:
         scores: Iterable[Score],
         messages: Iterable[MessageEvent] = (),
     ) -> None:
-        obs_list = list(observations)
-        scs_list = list(scores)
-        msg_list = list(messages)
-        if not obs_list and not scs_list and not msg_list:
+        batch = _Batch(
+            observations=list(observations), scores=list(scores), messages=list(messages)
+        )
+        rows = len(batch.observations) + len(batch.scores) + len(batch.messages)
+        if not rows:
             return
         with self._dlq_lock:
-            if self._dlq_dir is not None:
-                try:
-                    batch = _Batch(observations=obs_list, scores=scs_list, messages=msg_list)
-                    _write_dlq_file(self._dlq_dir, _ENCODER.encode(batch))
-                    self._dlq_file_rows += len(obs_list) + len(scs_list) + len(msg_list)
-                    return
-                except OSError:
-                    log.exception(
-                        "failed to write dead-letter file under %s; keeping in memory",
-                        self._dlq_dir,
-                    )
-            self._dlq_obs.extend(obs_list)
-            self._dlq_scores.extend(scs_list)
-            self._dlq_messages.extend(msg_list)
+            self._dlq_unwritten.append((_ENCODER.encode(batch), rows))
+            self._write_dlq()
+
+    def _write_dlq(self) -> None:
+        """Write the dead letters still in memory (caller holds the lock)."""
+        if self._dlq_dir is None:
+            return
+        while self._dlq_unwritten:
+            payload, rows = self._dlq_unwritten[0]
+            try:
+                _write_dlq_file(self._dlq_dir, payload)
+            except OSError as e:
+                self._dlq_retry_at = time.monotonic() + _DLQ_RETRY_S
+                log.error(
+                    "cannot write %d dead-lettered row(s) under %s; they are lost if the "
+                    "process ends before this succeeds: %s",
+                    sum(n for _, n in self._dlq_unwritten),
+                    self._dlq_dir,
+                    e,
+                )
+                return
+            self._dlq_unwritten.popleft()
+            self._dlq_file_rows += rows
+
+    def close(self) -> None:
+        with self._dlq_lock:
+            self._write_dlq()
 
     @property
     def dlq_size(self) -> int:
         with self._dlq_lock:
-            in_memory = len(self._dlq_obs) + len(self._dlq_scores) + len(self._dlq_messages)
-            return in_memory + self._dlq_file_rows
+            return self._dlq_file_rows + sum(rows for _, rows in self._dlq_unwritten)
 
 
 def _message_size(m: MessageEvent) -> int:
@@ -325,8 +352,12 @@ def _write_dlq_file(dlq_dir: Path, payload: bytes) -> None:
     dlq_dir.mkdir(parents=True, exist_ok=True)
     name = f"{time.time_ns()}-{uuid.uuid4().hex}.msgpack"
     tmp = dlq_dir / f".{name}.tmp"
-    tmp.write_bytes(payload)
-    os.replace(tmp, dlq_dir / name)
+    try:
+        tmp.write_bytes(payload)
+        os.replace(tmp, dlq_dir / name)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class RedisBuffer:
@@ -600,6 +631,9 @@ class RedisBuffer:
             _Batch(observations=obs_list, scores=scs_list, messages=msg_list)
         )
         self._client.xadd(self._dlq_stream, {"payload": payload})
+
+    def close(self) -> None:
+        """No-op: everything is in Redis already."""
 
     @property
     def dlq_size(self) -> int:

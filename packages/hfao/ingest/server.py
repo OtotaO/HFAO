@@ -272,6 +272,7 @@ def create_app(
             finally:
                 # After the span writer: the last merge attempt needs its rows.
                 merger.stop()
+                buffer.close()
                 auth.close()
 
     return Starlette(
