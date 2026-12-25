@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 
 # Wait before each repeated attempt: about four minutes in all, so that a
 # message logged when a long model call starts still finds the span that is
-# exported when it ends. Must stay below the buffer's reclaim time (5 min).
+# exported when it ends.
 _RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
 _POLL_S = 0.5
 

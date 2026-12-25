@@ -51,11 +51,13 @@ _BATCH_MAX_BYTES = 32 * 1024 * 1024
 _BACKPRESSURE_PCT = 0.8
 
 # Redis: a pending entry owned by another consumer is reclaimed only after it
-# has sat unread this long. Live consumers re-read their own pending entries
-# on every drain (resetting the idle time), so only a dead process's entries
-# ever get this old.
+# has been idle this long. A live consumer resets the idle time of what it is
+# working on, however long that takes (splitting a refused batch has no limit,
+# §16 Q-55), so only a dead process's work ever gets this old.
 _CLAIM_MIN_IDLE_MS = 5 * 60 * 1000
 _CLAIM_INTERVAL_S = 30.0
+_KEEP_INTERVAL_S = 60.0
+_KEEP_IDS_PER_COMMAND = 1_000
 
 # Redis may be silent rather than gone (§16 Q-58). Must be longer than any
 # blocking read. A client that has seen a failure refuses requests at once until
@@ -394,7 +396,8 @@ class RedisBuffer:
     workers and ingest replicas never share a pending-entries list: each
     entry is delivered to one consumer. Entries left pending by a consumer
     that died (including an uncommitted in-flight batch) are reclaimed with
-    ``XAUTOCLAIM`` once idle for ``_CLAIM_MIN_IDLE_MS``.
+    ``XAUTOCLAIM`` once idle for ``_CLAIM_MIN_IDLE_MS``. Until :meth:`close`, a
+    thread keeps what this consumer is working on from getting that old.
 
     When Redis does not answer, every method raises
     :class:`BufferUnavailableError` (§16 Q-58). A command whose reply was lost
@@ -433,6 +436,27 @@ class RedisBuffer:
         with suppress(BufferUnavailableError):  # else the first read creates them
             self._ensure_group(self._stream)
             self._ensure_group(self._message_stream)
+        self._closed = threading.Event()
+        threading.Thread(target=self._keep_all, name="hfao-ingest-keep", daemon=True).start()
+
+    def _keep_all(self) -> None:
+        while not self._closed.wait(_KEEP_INTERVAL_S):
+            try:
+                self._keep(self._stream, self._inflight)
+                self._keep(self._message_stream, list(self._taken))
+            except BufferUnavailableError:
+                pass  # reported already
+            except Exception:  # noqa: BLE001 — must go on with the next round
+                log.exception("cannot keep the entries being worked on; continuing")
+
+    def _keep(self, stream: str, ids: Sequence[object]) -> None:
+        """Reset the idle time of entries; skips those acknowledged meanwhile."""
+        for start in range(0, len(ids), _KEEP_IDS_PER_COMMAND):
+            part = ids[start : start + _KEEP_IDS_PER_COMMAND]
+            with self._reaching_redis():
+                self._client.xclaim(
+                    stream, self._group, self._consumer, 0, part, justid=True
+                )
 
     @contextmanager
     def _reaching_redis(self) -> Iterator[None]:
@@ -763,7 +787,8 @@ class RedisBuffer:
             self._client.xadd(self._dlq_stream, {"payload": payload})
 
     def close(self) -> None:
-        """No-op: everything is in Redis already."""
+        """Leave what is not acknowledged to the other workers."""
+        self._closed.set()
 
     @property
     def dlq_size(self) -> int:

@@ -1,19 +1,69 @@
-"""Defects found in the third review of the ingest plane (§7, §16 Q-58)."""
+"""Defects found in the third review of the ingest plane (§7, §16 Q-55, Q-58)."""
 
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
 import time
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import hfao.ingest.buffer as buffer_mod
 import hfao.ingest.server as server_mod
 import httpx
 import pytest
 from hfao.config import HFAOConfig
-from hfao.ingest.buffer import MemoryBuffer
-from hfao.ingest.server import create_app
+from hfao.ingest.buffer import MemoryBuffer, RedisBuffer
+from hfao.ingest.messages import MessageEvent
+from hfao.ingest.server import IngestWriter, create_app
+from hfao.schema.events import Observation
+from hfao.schema.scores import Score
 from hfao.storage.duckdb_backend import DuckDBBackend
+
+_T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def _obs(i: int) -> Observation:
+    return Observation(
+        project_id="p",
+        trace_id="t1",
+        observation_id=f"o{i}",
+        name="chat",
+        type="GENERATION",
+        start_time=_T0,
+        ingested_at=_T0,
+        event_version=1,
+    )
+
+
+@pytest.fixture
+def worker() -> Iterator[Callable[[], RedisBuffer]]:
+    """Makes the buffer of a worker, on streams of this test's own."""
+    url = os.environ.get("HFAO_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("HFAO_TEST_REDIS_URL not set")
+    import redis
+
+    name = f"revb3-{uuid.uuid4().hex[:12]}"
+    streams = {k: f"{name}:{k}" for k in ("stream", "message_stream", "dlq_stream")}
+    made: list[RedisBuffer] = []
+
+    def make() -> RedisBuffer:
+        made.append(RedisBuffer(url, **streams))
+        return made[-1]
+
+    yield make
+    for buf in made:
+        buf.close()
+    client: Any = redis.Redis.from_url(url)
+    client.delete(*streams.values())
+    client.close()
+
 
 # --------------------------------------------------------------------------
 # Q-58 — a Redis that answers, but slowly
@@ -76,3 +126,76 @@ def test_requests_do_not_queue_up_behind_a_slow_redis(
     # What was refused was not stored: a client that repeats it adds no copy.
     stored, _ = buffer.drain(0)
     assert len(stored) == len(answers) - len(refused) + 1
+
+
+# --------------------------------------------------------------------------
+# Q-55 — work that takes longer than the reclaim time stays with its worker
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def quick_reclaim(monkeypatch: pytest.MonkeyPatch) -> None:
+    keep, idle = buffer_mod._KEEP_INTERVAL_S, buffer_mod._CLAIM_MIN_IDLE_MS  # pyright: ignore[reportPrivateUsage]
+    assert keep * 1000 * 4 < idle  # some rounds may fail
+    monkeypatch.setattr(buffer_mod, "_KEEP_INTERVAL_S", 0.1)
+    monkeypatch.setattr(buffer_mod, "_CLAIM_MIN_IDLE_MS", 1_000)
+    monkeypatch.setattr(buffer_mod, "_CLAIM_INTERVAL_S", 0.0)
+
+
+def test_a_batch_that_takes_long_to_store_stays_with_its_worker(
+    worker: Callable[[], RedisBuffer], quick_reclaim: None
+) -> None:
+    done = threading.Event()
+    working = threading.Event()
+
+    class _Slow:
+        def get_observations(self, *_: Any, **__: Any) -> list[Observation]:
+            return []
+
+        def write_events(self, events: list[Observation]) -> None:
+            working.set()
+            done.wait(20)
+
+        def write_scores(self, scores: list[Score]) -> None: ...
+
+    first, second = worker(), worker()
+    first.put([_obs(1)], [])
+    backend: Any = _Slow()
+    writer = IngestWriter(backend=backend, buffer=first)
+    writer.start()
+    try:
+        assert working.wait(10)
+        until = time.monotonic() + 2.5
+        while time.monotonic() < until:
+            assert second.drain(0.05) == ([], [])
+    finally:
+        done.set()
+        writer.stop()
+    assert second.drain(0.05) == ([], [])
+    client = first._client  # pyright: ignore[reportPrivateUsage]
+    assert client.xlen(first._stream) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+def test_messages_being_merged_stay_with_their_worker_until_it_stops(
+    worker: Callable[[], RedisBuffer], quick_reclaim: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(buffer_mod, "_KEEP_IDS_PER_COMMAND", 2)
+    first, second = worker(), worker()
+    message = partial(
+        MessageEvent, project_id="p", trace_id="t1", name="gen_ai.user.message", timestamp=_T0
+    )
+    first.put_messages([message(observation_id=f"o{i}", message="{}") for i in range(5)])
+    taken = first.take_messages()
+    assert len(taken) == 5
+    first.ack_messages([taken[0][0]])  # finished: must not come back
+    until = time.monotonic() + 2.0
+    while time.monotonic() < until:
+        assert second.take_messages() == []
+        time.sleep(0.05)
+    first.close()
+    got: list[str] = []
+    until = time.monotonic() + 10
+    while len(got) < 4 and time.monotonic() < until:
+        got += [m.observation_id for _, m in second.take_messages()]
+        time.sleep(0.05)
+    assert sorted(got) == ["o1", "o2", "o3", "o4"]
