@@ -650,7 +650,8 @@ class MonitorEngine:
             delivered = _parse_channels(row["channels_notified"])
             errors = _parse_channels(row["delivery_errors"])
             for entry in list(errors):
-                if not entry.endswith(_UNFINISHED):
+                # Another worker may have taken it since the list was read.
+                if not entry.endswith(_UNFINISHED) or entry not in errors:
                     continue
                 age = datetime.now(timezone.utc) - _parse_iso(row["fired_at"])
                 if (stop is not None and stop.is_set()) or age >= _RESEND_MAX_AGE:
@@ -663,15 +664,32 @@ class MonitorEngine:
                 ):
                     break  # another worker has it
                 log.info("sending alert %s to a channel again", alert_id)
-                error = self._send(url, payload)
-                if error is None:
-                    delivered.append(url)
-                errors = [
-                    *marked[:at], *([] if error is None else [error]), *marked[at + 1 :]
-                ]
-                self.control.swap_alert_delivery(
-                    alert_id, was=marked, channels_notified=delivered, delivery_errors=errors
+                delivered, errors = self._record_second_try(
+                    alert_id, url, self._send(url, payload)
                 )
+
+    def _record_second_try(
+        self, alert_id: str, url: str, error: str | None
+    ) -> tuple[list[str], list[str]]:
+        """Replace the mark of a second try by its outcome; returns the new state.
+
+        Another worker may have marked or finished other channels meanwhile, so
+        this starts from the stored state, again until nobody was in between.
+        """
+        while (row := self.control.get_alert(alert_id)) is not None:
+            delivered = _parse_channels(row["channels_notified"])
+            marked = _parse_channels(row["delivery_errors"])
+            if url + _UNFINISHED_AGAIN not in marked:
+                return delivered, marked
+            at = marked.index(url + _UNFINISHED_AGAIN)
+            errors = [*marked[:at], *([] if error is None else [error]), *marked[at + 1 :]]
+            if error is None:
+                delivered.append(url)
+            if self.control.swap_alert_delivery(
+                alert_id, was=marked, channels_notified=delivered, delivery_errors=errors
+            ):
+                return delivered, errors
+        return [], []  # the project was deleted
 
     def evaluate_all_enabled(
         self, *, project_id: str

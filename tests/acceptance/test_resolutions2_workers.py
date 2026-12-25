@@ -61,11 +61,13 @@ def _clickhouse() -> ClickHouseBackend:
     """A backend on a new database of its own."""
     if not _CH_DSN:
         pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+    # Beside the database of the DSN, which another test run does not share.
+    name = f"{urlparse(_CH_DSN).path.strip('/') or 'default'}_workers2"
     admin = ClickHouseBackend(_CH_DSN)
-    _command(admin, "DROP DATABASE IF EXISTS hfao_workers2 SYNC")
-    _command(admin, "CREATE DATABASE hfao_workers2")
+    _command(admin, f"DROP DATABASE IF EXISTS {name} SYNC")
+    _command(admin, f"CREATE DATABASE {name}")
     admin.close()
-    b = ClickHouseBackend(urlparse(_CH_DSN)._replace(path="/hfao_workers2").geturl())
+    b = ClickHouseBackend(urlparse(_CH_DSN)._replace(path=f"/{name}").geturl())
     b.init_schema()
     return b
 
@@ -762,9 +764,33 @@ def test_workers_that_start_together_send_once(
     for t in threads:
         t.join()
     assert sorted(url for url, _ in receiver.got) == channels
-    assert _outcome(control) == (channels, [])
+    delivered, errors = _outcome(control)
+    assert (sorted(delivered), errors) == (channels, [])
     for cp in planes:
         cp.close()
+
+
+def test_a_worker_that_joins_during_a_second_try_loses_no_outcome(
+    duck: DuckDBBackend, control: ControlPlane, control_dsn: str
+) -> None:
+    """The first worker's channel is still being sent when the second one starts."""
+    _cut_short(duck, control, _A, _A, _B)
+    other = ControlPlane(control_dsn)
+    sent: list[str] = []
+
+    def second(url: str, _payload: dict[str, Any]) -> tuple[bool, str | None]:
+        sent.append(url)
+        return True, None
+
+    def first(url: str, _payload: dict[str, Any]) -> tuple[bool, str | None]:
+        sent.append(url)
+        MonitorEngine(duck, other, webhook=second).resend_unfinished()
+        return True, None
+
+    MonitorEngine(duck, control, webhook=first).resend_unfinished()
+    other.close()
+    assert sent == [_A, _B]
+    assert _outcome(control) == ([_B, _A], [])
 
 
 def test_a_stop_leaves_the_rest_for_the_next_start(

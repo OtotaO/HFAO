@@ -1203,6 +1203,13 @@ class ControlPlane:
             )
         return cur.rowcount == 1
 
+    def get_alert(self, alert_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT * FROM monitor_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+        return None if row is None else dict(row)
+
     def list_undelivered_alerts(
         self, *, since: datetime, project_id: str | None = None
     ) -> list[dict[str, Any]]:
