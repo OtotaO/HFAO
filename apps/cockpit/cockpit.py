@@ -16,7 +16,7 @@ Launch:
 
     python -m hfao.cli up
     # → apps.cockpit.cockpit:demo.launch(mcp_server=True, server_port=7860,
-    #                                     auth=launch_auth())
+    #                                     auth=launch_auth(), app_kwargs=app_kwargs())
 
 Every read-side handler is registered once with ``api_name="cockpit.read.*"``
 so it auto-exports as a Gradio MCP tool (named ``cockpit_read_*``) when
@@ -44,25 +44,34 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple, TypeVar, cast
+from urllib.parse import urlencode
 
 import gradio as gr
 import msgspec
-import zstandard
 from gradio.context import LocalContext
 from gradio.utils import get_space
 from hfao.auth import users
 from hfao.auth.rbac import Permission, Role, can, require_permission
 from hfao.compute.causal.pipeline import attribute_failure
 from hfao.config import HFAOConfig, with_local_paths
-from hfao.ingest.body_offload import read_body, read_body_start
+from hfao.ingest.body_offload import (
+    BODY_CUT,
+    BODY_READ_ERRORS,
+    read_back,
+    read_body,
+    stream_body,
+)
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response, StreamingResponse
+from starlette.routing import Route
 
 from apps.cockpit.components import live_tail, span_tree, trace_chat
 
@@ -72,8 +81,9 @@ COCKPIT_ACTOR = "cockpit"
 DEFAULT_WORKSPACE_SLUG = "default"
 # The HF Space shape signs in with gr.LoginButton instead of a password (§10.5).
 IN_SPACE = get_space() is not None
-# Offloaded bodies fetched for one view of a trace (§6.6).
-MAX_BODY_BYTES = 1024 * 1024
+# Where the cockpit serves offloaded bodies whole (§6.6, §16 Q-60). Under
+# Gradio's API prefix, which its SSR proxy passes on to Python.
+BODY_ROUTE = "/gradio_api/hfao/body"
 
 
 # ---- backend lifecycle ---------------------------------------------------
@@ -298,26 +308,19 @@ def cockpit_traces_table(
     ]
 
 
-def _fetch_bodies(obs_dicts: list[dict[str, Any]]) -> None:
-    """Fill in offloaded bodies in place, ``MAX_BODY_BYTES`` in all (§6.6)."""
-    left = MAX_BODY_BYTES
-    for obs in sorted(obs_dicts, key=lambda o: str(o.get("start_time", ""))):
+def _trace_dicts(observations: list[Observation]) -> list[dict[str, Any]]:
+    """The observations as shown, with offloaded bodies up to the §6.6 cap."""
+    shown: list[dict[str, Any]] = []
+    for obs in read_back(observations):
+        d = _obs_to_dict(obs)
         for field in ("input", "output"):
-            ref = obs.get(f"{field}_ref")
-            if obs.get(field) or not ref:
-                continue
-            try:
-                text, complete = read_body_start(ref, left) if left else ("", False)
-            except (OSError, ValueError, zstandard.ZstdError):
-                obs[field] = f"[This {field} is not in the database and cannot be read here]"
-                continue
-            left -= len(text.encode())
-            if not complete:
-                text += (
-                    f"\n[Cut: a trace view loads {MAX_BODY_BYTES // 1024} KiB of large bodies. "
-                    f"The whole {field} is in {ref}]"
-                )
-            obs[field] = text
+            note = d.pop(f"{field}_note", None)
+            if note == BODY_CUT:
+                note += f" Download the whole {field} from the list above the span tree."
+            if note:
+                d[field] = f"{d[field] or ''}\n[{note}]"
+        shown.append(d)
+    return shown
 
 
 def _whole_body(obs: Observation, field: str) -> str:
@@ -327,11 +330,90 @@ def _whole_body(obs: Observation, field: str) -> str:
         return text or ""
     try:
         return read_body(ref)
-    except (OSError, ValueError, zstandard.ZstdError) as e:
+    except BODY_READ_ERRORS as e:
         raise ValueError(
             f"the {field} of observation {obs.observation_id} is stored outside the "
             "database and cannot be read here"
         ) from e
+
+
+def _body_links_html(project: str, observations: list[Observation]) -> str:
+    """A download link for each offloaded body of a trace (§16 Q-60)."""
+    links: list[str] = []
+    for obs in observations:
+        for field in ("input", "output"):
+            if getattr(obs, field) or not getattr(obs, f"{field}_ref"):
+                continue
+            query = urlencode(
+                {
+                    "project": project,
+                    "trace_id": obs.trace_id,
+                    "observation_id": obs.observation_id,
+                    "field": field,
+                }
+            )
+            # Relative, so that it also works behind a proxy that adds a path.
+            href = html.escape(f"{BODY_ROUTE.lstrip('/')}?{query}")
+            links.append(
+                f'<li><a href="{href}" download>Download {field}</a> of '
+                f"{html.escape(obs.name)} <code>{html.escape(obs.observation_id)}</code></li>"
+            )
+    if not links:
+        return ""
+    return (
+        "<strong>Large bodies</strong>"
+        f'<ul style="max-height:240px;overflow-y:auto">{"".join(links)}</ul>'
+    )
+
+
+def _body_response(params: Mapping[str, str]) -> Response:
+    """One offloaded body, whole. The caller names the observation, never a file."""
+
+    def refuse(status: int, message: str) -> Response:
+        return PlainTextResponse(message, status, headers=headers)
+
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    field = params.get("field", "")
+    observation_id = params.get("observation_id", "")
+    if field not in ("input", "output"):
+        return refuse(400, "field must be input or output")
+    try:
+        project = _authorize(params.get("project", ""))
+    except CockpitAuthError as exc:
+        return refuse(403 if _request_username() else 401, str(exc))
+    with _open_backend() as backend:
+        observations = backend.get_trace(project, params.get("trace_id", ""))
+    obs = next((o for o in observations if o.observation_id == observation_id), None)
+    ref = None if obs is None or getattr(obs, field) else getattr(obs, f"{field}_ref")
+    if not ref:
+        return refuse(404, "no such large body")
+    try:
+        size, chunks = stream_body(ref)
+    except BODY_READ_ERRORS:
+        return refuse(404, f"this {field} is not in the database and cannot be read here")
+    if size is not None:  # makes the browser notice a download that breaks off
+        headers["Content-Length"] = str(size)
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", observation_id)[:64]
+    headers["Content-Disposition"] = f'attachment; filename="{name}.{field}.txt"'
+    return StreamingResponse(chunks, media_type="text/plain", headers=headers)
+
+
+async def _download_body(request: Request) -> Response:
+    """Serve :data:`BODY_ROUTE` to whoever is signed in to Gradio."""
+    app = request.app
+    username = None
+    for cookie in ("access-token", "access-token-unsecure"):
+        username = username or app.tokens.get(request.cookies.get(f"{cookie}-{app.cookie_id}"))
+    # _authorize reads the user from here, as in every Gradio handler. The
+    # context, and so this value, is this HTTP request's own.
+    LocalContext.request.set(gr.Request(request=request, username=username))
+    # Storage and files would block the event loop.
+    return await asyncio.to_thread(_body_response, request.query_params)
+
+
+def app_kwargs() -> dict[str, Any]:
+    """``app_kwargs=`` for ``demo.launch()``: the routes beside Gradio's own."""
+    return {"routes": [Route(BODY_ROUTE, _download_body, methods=["GET"])]}
 
 
 def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
@@ -343,8 +425,7 @@ def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
         observations = backend.get_trace(project, trace_id)
         scores = backend.get_scores(project, trace_id)
         edges = backend.get_causal_edges(project, trace_id)
-    obs_dicts = [_obs_to_dict(o) for o in observations]
-    _fetch_bodies(obs_dicts)
+    obs_dicts = _trace_dicts(observations)
     return {
         "tree_html": span_tree.render(obs_dicts),
         "chat_messages": trace_chat.build_messages(obs_dicts),
@@ -364,6 +445,7 @@ def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
             for e in edges
         ],
         "summary": _trace_summary(obs_dicts),
+        "bodies_html": _body_links_html(project, observations),
     }
 
 
@@ -1295,6 +1377,7 @@ def _empty_trace_payload() -> dict[str, Any]:
         "scores_table": [],
         "edges_table": [],
         "summary": "no trace selected",
+        "bodies_html": "",
     }
 
 
@@ -1787,7 +1870,7 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
     def _load(p: str, tid: str) -> tuple[str, list[trace_chat.ChatTurn], str, list[Any], list[Any]]:
         payload = cockpit_trace_detail(p, (tid or "").strip())
         return (
-            payload["tree_html"],
+            payload["bodies_html"] + payload["tree_html"],
             payload["chat_messages"],
             payload["summary"],
             payload["scores_table"],
@@ -1812,8 +1895,9 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
     fn = _exported(
         _load,
         "cockpit.read.trace_detail",
-        "Trace detail: span tree HTML, trace-as-chat messages, summary, scores "
-        "and causal edges (hypotheses unless replay-verified) for one trace.",
+        "Trace detail: span tree HTML (after download links for large bodies, if "
+        "any), trace-as-chat messages, summary, scores and causal edges "
+        "(hypotheses unless replay-verified) for one trace.",
     )
     load_btn.click(
         fn,
@@ -2356,4 +2440,5 @@ if __name__ == "__main__":
         server_port=7860,
         theme=theme,
         auth=launch_auth(),
+        app_kwargs=app_kwargs(),
     )

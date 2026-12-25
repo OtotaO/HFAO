@@ -36,6 +36,7 @@ from hfao.compute.causal.judge import (
     stage3_judge,
 )
 from hfao.compute.causal.static import stage1_static
+from hfao.ingest.body_offload import read_back
 
 if TYPE_CHECKING:
     from hfao.config import HFAOConfig
@@ -131,6 +132,9 @@ def attribute_failure(
             judge_edge_count=0,
             skipped_judge=True,
         )
+
+    # Large bodies are evidence too (§6.6, §16 Q-60).
+    observations = read_back(observations)
 
     # §8.1 order: Stage 1 → (PHASE >= 2) Stage 2 on the static edges →
     # Stage 3 with static + replay-verified edges as hints.

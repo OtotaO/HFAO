@@ -70,7 +70,8 @@ def test_trace_detail_caps_what_it_loads(cockpit: Any, tmp_path: Path) -> None:
     _store(tmp_path, input_text="hi", output_text="b" * (3 * 1024 * 1024) + "ENDOUT")
     chat = _chat(cockpit)
     assert "ENDOUT" not in chat
-    assert "The whole output is in" in chat
+    assert "Download the whole output" in chat
+    assert "file:" not in chat
     assert len(chat) < 1024 * 1024 + 10_000
 
 

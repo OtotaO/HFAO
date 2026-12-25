@@ -415,18 +415,13 @@ def _match_views(text: str, min_len: int = MIN_LEN) -> list[str]:
     match never spans two leaves. Decoding never lengthens a string, so the
     raw-length pre-checks stay valid.
     """
-    views = [text]
+    leaves: list[str] = []
     if text[:1] in ("{", "[", '"'):
         try:
-            decoded: object = json.loads(text)
-        except ValueError:
-            return views
-        leaves: list[str] = []
-        _json_string_leaves(decoded, leaves)
-        for leaf in leaves:
-            if len(leaf) >= min_len and leaf not in views:
-                views.append(leaf)
-    return views
+            _json_string_leaves(json.loads(text), leaves)
+        except (ValueError, RecursionError):  # not JSON, or nested too deeply
+            return [text]
+    return list(dict.fromkeys([text, *(leaf for leaf in leaves if len(leaf) >= min_len)]))
 
 
 def _block_len(min_len: int) -> int:
@@ -459,7 +454,9 @@ def _match_indexed(
     k-gram of the needle — so no match is missed by probing aligned blocks
     only. For each hit block at offset ``p`` the ``min_len`` haystack windows
     containing it (start in ``[p + k - min_len, p]``) are tested for
-    membership in the needle, which rules out false positives.
+    membership in the needle, which rules out false positives. That test scans
+    the needle, so it is kept for windows whose first and last ``k`` chars are
+    k-grams of the needle too.
     """
     k = _block_len(min_len)
     hits = hay_blocks.keys() & needle_grams
@@ -472,6 +469,8 @@ def _match_indexed(
             hi = min(p, len(haystack) - min_len)
             for s in range(lo, hi + 1):
                 window = haystack[s : s + min_len]
+                if window[:k] not in needle_grams or window[-k:] not in needle_grams:
+                    continue
                 if window in checked:
                     continue
                 checked.add(window)

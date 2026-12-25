@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from hfao.compute.causal.replay_support import framework_of, is_replay_supported
+from hfao.ingest.body_offload import ReadBackObservation
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
@@ -484,6 +485,13 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
     """One trajectory step. ``limit`` bounds input/output/argument excerpts;
     at ``limit == 0`` bodies are dropped and labels cut to a short prefix."""
     label = max(limit, _MIN_FIELD_CHARS)
+    notes: dict[str, object] = {}
+    if isinstance(o, ReadBackObservation):
+        notes = {
+            k: v
+            for k, v in (("input_note", o.input_note), ("output_note", o.output_note))
+            if v is not None
+        }
     return {
         "observation_id": o.observation_id,
         "parent": o.parent_observation_id,
@@ -496,6 +504,7 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
         "model": o.model,
         "input": _excerpt(o.input, limit) if limit else None,
         "output": _excerpt(o.output, limit) if limit else None,
+        **notes,
         "tool_calls": [
             {"name": _excerpt(t.name, label), "arguments": _excerpt(t.arguments, limit)}
             for t in o.tool_calls
@@ -510,9 +519,9 @@ def _render_trace(
     """Compact JSON view of the top-k candidate trajectories (§8.1 Stage 3).
 
     One trajectory per candidate: its ancestor chain from the root down to
-    the candidate, each step with truncated ``status_message`` / inline
-    ``input`` / ``output`` / tool-call arguments (offloaded ``*_ref`` bodies
-    are not dereferenced — compute does no storage I/O). The result is kept
+    the candidate, each step with truncated ``status_message`` / ``input`` /
+    ``output`` / tool-call arguments, and a note on each offloaded body that
+    the pipeline could not read back whole (§16 Q-60). The result is kept
     under ``_MAX_PROMPT_CHARS``: ancestors farthest from each candidate are
     elided first (counted in ``elided``), then excerpts shrink. The
     candidates themselves always survive.

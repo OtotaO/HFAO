@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -28,6 +28,18 @@ if sys.platform != "win32":
     import fcntl
 
 _KEY_SEP = "/"
+
+# Offloaded bodies read back for one trace, in all (§6.6, §16 Q-60).
+MAX_READ_BACK_BYTES = 1024 * 1024
+BODY_CUT = (
+    f"Cut by HFAO, which reads back {MAX_READ_BACK_BYTES // 1024} KiB of large bodies per trace."
+)
+BODY_UNREADABLE = "Not shown by HFAO: this body is not in the database and cannot be read here."
+# What reading a missing or damaged body raises.
+BODY_READ_ERRORS = (OSError, ValueError, zstandard.ZstdError)
+
+_FRAME_HEADER_BYTES = 18  # the longest zstd frame header
+_CHUNK_BYTES = 256 * 1024
 
 # Called with the stored body, or ``None`` if there is none.
 MayReplace = Callable[[str | None], None]
@@ -140,10 +152,97 @@ def read_body_start(uri: str, max_bytes: int) -> tuple[str, bool]:
         while len(data) <= max_bytes:
             chunk = reader.read(max_bytes + 1 - len(data))
             if not chunk:
+                # The decompressor takes a truncated file for a short body.
+                if (size := _body_size(path)) is not None and size != len(data):
+                    raise ValueError(f"stored body is truncated: {uri}")
                 return data.decode("utf-8"), True
             data += chunk
     # The cut can fall inside a character.
     return data[:max_bytes].decode("utf-8", errors="ignore"), False
+
+
+def stream_body(uri: str) -> tuple[int | None, Iterator[bytes]]:
+    """The size of a stored body, if known, and its UTF-8 bytes in chunks.
+
+    Raises one of :data:`BODY_READ_ERRORS` at once if there is no body there.
+    """
+    path = _local_path(uri)
+    size = _body_size(path)
+    f = path.open("rb")
+
+    def chunks() -> Iterator[bytes]:
+        with f, zstandard.ZstdDecompressor().stream_reader(f) as reader:
+            while chunk := reader.read(_CHUNK_BYTES):
+                yield chunk
+
+    return size, chunks()
+
+
+class ReadBackObservation(Observation, kw_only=True):
+    """An observation with a body that :func:`read_back` could not fill whole.
+
+    The notes are HFAO's words, kept apart from the body so that nobody takes
+    them for something the agent said.
+    """
+
+    input_note: str | None = None
+    output_note: str | None = None
+
+
+def read_back(
+    observations: Sequence[Observation], max_bytes: int = MAX_READ_BACK_BYTES
+) -> list[Observation]:
+    """The observations of one trace with their offloaded bodies filled in.
+
+    Reads at most ``max_bytes`` of them (§6.6). The smallest go first and none
+    takes more than an equal share of what is left, so that a huge body is cut
+    before it crowds out the others. An observation with a body that was cut
+    or cannot be read becomes a :class:`ReadBackObservation`. The copies are
+    for reading: never store them.
+    """
+    filled: dict[int, dict[str, str]] = {}
+    found: list[tuple[int, int, str, str]] = []
+    for i, obs in enumerate(observations):
+        for field, body, ref in (
+            ("input", obs.input, obs.input_ref),
+            ("output", obs.output, obs.output_ref),
+        ):
+            if body or not ref:
+                continue
+            try:
+                size = _body_size(_local_path(ref))
+            except BODY_READ_ERRORS:
+                filled.setdefault(i, {})[f"{field}_note"] = BODY_UNREADABLE
+                continue
+            found.append((sys.maxsize if size is None else size, i, field, ref))
+    found.sort()
+    left = max_bytes
+    for n, (_, i, field, ref) in enumerate(found):
+        changes = filled.setdefault(i, {})
+        try:
+            text, complete = read_body_start(ref, left // (len(found) - n))
+        except BODY_READ_ERRORS:
+            changes[f"{field}_note"] = BODY_UNREADABLE
+            continue
+        left -= len(text.encode("utf-8"))
+        changes[field] = text
+        if not complete:
+            changes[f"{field}_note"] = BODY_CUT
+    return [_with(obs, filled[i]) if i in filled else obs for i, obs in enumerate(observations)]
+
+
+def _with(obs: Observation, changes: dict[str, str]) -> Observation:
+    if not changes.keys() & {"input_note", "output_note"}:
+        return msgspec.structs.replace(obs, **changes)
+    fields: dict[str, Any] = {**msgspec.structs.asdict(obs), **changes}
+    return ReadBackObservation(**fields)
+
+
+def _body_size(path: Path) -> int | None:
+    """The size of a stored body once decompressed, from the start of its file."""
+    with path.open("rb") as f:
+        size = zstandard.get_frame_parameters(f.read(_FRAME_HEADER_BYTES)).content_size
+    return None if size == zstandard.CONTENTSIZE_UNKNOWN else size
 
 
 def _local_path(uri: str) -> Path:
@@ -238,12 +337,19 @@ _ = _KEY_SEP  # reserved for S3-style stores
 
 
 __all__ = [
+    "BODY_CUT",
+    "BODY_READ_ERRORS",
+    "BODY_UNREADABLE",
+    "MAX_READ_BACK_BYTES",
     "BodyOffloader",
     "BodyStore",
     "LocalBodyStore",
     "MayReplace",
+    "ReadBackObservation",
     "legacy_safe_component",
+    "read_back",
     "read_body",
     "read_body_start",
     "safe_component",
+    "stream_body",
 ]

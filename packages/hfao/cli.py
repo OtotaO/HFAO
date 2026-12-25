@@ -448,7 +448,7 @@ def up(
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
     try:
-        from apps.cockpit.cockpit import IN_SPACE, demo, launch_auth, share_backend
+        from apps.cockpit.cockpit import IN_SPACE, app_kwargs, demo, launch_auth, share_backend
     except ModuleNotFoundError as exc:
         if exc.name is None or not exc.name.startswith("apps"):
             raise
@@ -492,6 +492,7 @@ def up(
                 share=share,
                 theme=theme,
                 auth=auth,
+                app_kwargs=app_kwargs(),
                 prevent_thread_lock=True,
             )
         except BaseException:
