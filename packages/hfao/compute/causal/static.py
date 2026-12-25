@@ -439,25 +439,51 @@ def _aligned_blocks(text: str, k: int) -> dict[str, list[int]]:
     return blocks
 
 
+class _Needle:
+    """The texts that windows of ``min_len`` chars are looked up in."""
+
+    # A search reads the whole text, an index costs about 500 searches. Most
+    # needles need a few searches or none, and lists of the same ids in another
+    # order need one for nearly every window.
+    _SEARCHES = 64
+
+    __slots__ = ("_min_len", "_searches", "_views", "_windows", "grams")
+
+    def __init__(self, views: Sequence[str], min_len: int) -> None:
+        self._views = views
+        self._min_len = min_len
+        self._searches = 0
+        self._windows: set[str] | None = None
+        self.grams = _all_grams(views, _block_len(min_len))
+
+    def __contains__(self, window: str) -> bool:
+        if self._windows is None:
+            if self._searches < self._SEARCHES:
+                self._searches += 1
+                return any(window in v for v in self._views)
+            self._windows = _all_grams(self._views, self._min_len)
+        return window in self._windows
+
+
 def _match_indexed(
     haystack: str,
     hay_blocks: dict[str, list[int]],
-    needle_views: Sequence[str],
-    needle_grams: set[str],
+    needle: _Needle,
     min_len: int,
 ) -> bool:
     """Exact test: does ``haystack`` share a ``min_len``-char substring with
-    any of ``needle_views``?
+    any text of ``needle``?
 
     With ``k = min_len // 2`` any shared run of ``≥ min_len`` chars contains a
     whole haystack block aligned at a multiple of ``k``, and that block is a
     k-gram of the needle — so no match is missed by probing aligned blocks
     only. For each hit block at offset ``p`` the ``min_len`` haystack windows
     containing it (start in ``[p + k - min_len, p]``) are tested for
-    membership in the needle, which rules out false positives. That test scans
-    the needle, so it is kept for windows whose first and last ``k`` chars are
-    k-grams of the needle too.
+    membership in the needle, which rules out false positives. That test is
+    kept for windows whose first and last ``k`` chars are k-grams of the needle
+    too.
     """
+    needle_grams = needle.grams
     k = _block_len(min_len)
     hits = hay_blocks.keys() & needle_grams
     if not hits:
@@ -474,7 +500,7 @@ def _match_indexed(
                 if window in checked:
                     continue
                 checked.add(window)
-                if any(window in v for v in needle_views):
+                if window in needle:
                     return True
     return False
 
@@ -488,12 +514,12 @@ class _Body:
     on block hits — instead of an ``O(len(needle) * len(haystack))`` scan.
     """
 
-    __slots__ = ("_blocks", "_grams", "_views", "raw")
+    __slots__ = ("_blocks", "_needle", "_views", "raw")
 
     def __init__(self, raw: str) -> None:
         self.raw = raw
         self._views: list[str] | None = None
-        self._grams: set[str] | None = None
+        self._needle: _Needle | None = None
         self._blocks: list[tuple[str, dict[str, list[int]]]] | None = None
 
     @property
@@ -503,10 +529,10 @@ class _Body:
         return self._views
 
     @property
-    def grams(self) -> set[str]:
-        if self._grams is None:
-            self._grams = _all_grams(self.views, _block_len(MIN_LEN))
-        return self._grams
+    def needle(self) -> _Needle:
+        if self._needle is None:
+            self._needle = _Needle(self.views, MIN_LEN)
+        return self._needle
 
     @property
     def blocks(self) -> list[tuple[str, dict[str, list[int]]]]:
@@ -522,7 +548,7 @@ def _shares_body(haystack: _Body, needle: _Body) -> bool:
     if len(haystack.raw) < MIN_LEN or len(needle.raw) < MIN_LEN:
         return False
     return any(
-        _match_indexed(hv, hb, needle.views, needle.grams, MIN_LEN)
+        _match_indexed(hv, hb, needle.needle, MIN_LEN)
         for hv, hb in haystack.blocks
     )
 
@@ -540,8 +566,7 @@ def shares_substring(haystack: str, needle: str, min_len: int) -> bool:
     return _match_indexed(
         haystack,
         _aligned_blocks(haystack, k),
-        [needle],
-        _all_grams([needle], k),
+        _Needle([needle], min_len),
         min_len,
     )
 

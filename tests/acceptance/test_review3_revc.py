@@ -8,15 +8,18 @@ ClickHouse tests need ``HFAO_TEST_CLICKHOUSE_DSN``.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import sqlite3
+import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hfao.compute.causal.static import shares_substring, stage1_static
 from hfao.compute.worker import ProjectRegistrar
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.storage.control_plane import ControlPlane
@@ -113,3 +116,37 @@ def test_a_restarted_postgres_delays_registration_only(
                 control.ensure_project(bad)
         control.close()
         admin.execute("DROP SCHEMA review3_revc CASCADE")
+
+
+# --------------------------------------------------------------------------- #
+# §14.3, Q-60: Stage 1 on large bodies that nearly match
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("prefix", ["", "Sort these: "])
+def test_stage_1_is_fast_on_the_same_ids_in_another_order(prefix: str) -> None:
+    rng = random.Random(1)
+    ids = [f"ORD-{rng.randrange(10**12):012d}" for _ in range(25_000)]
+    shuffled = rng.sample(ids, len(ids))
+    spans = [
+        _obs("0", type="RETRIEVAL", output=json.dumps(ids)),
+        _obs("1", _hour(1), input=prefix + json.dumps(shuffled)),
+    ]
+    t = time.process_time()
+    stage1_static(spans)
+    # Below 0.5 s; one search per window took 3 s and more.
+    assert time.process_time() - t < 2
+
+
+def test_matches_are_found_among_many_near_matches() -> None:
+    """Past the point where the needle gets an index."""
+    rng = random.Random(2)
+    ids = [f"{rng.getrandbits(64):016x}" for _ in range(500)]
+    a, b = "|".join(ids), "|".join(rng.sample(ids, len(ids)))
+    assert not shares_substring(a, b, 36)
+    longest = max(
+        n for n in range(16, 36) if any(a[i : i + n] in b for i in range(len(a) - n + 1))
+    )
+    for n in range(longest - 1, longest + 2):
+        assert shares_substring(a, b, n) is (n <= longest)
+    assert shares_substring(a, b + a[-40:], 36)
