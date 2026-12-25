@@ -21,10 +21,45 @@ caused the failure (SPEC §8.1). The output is a list of
 
 ## Running the pipeline
 
-`attribute_failure` is a library call. In the current tree nothing invokes it
-automatically — not the ingest server, the cockpit or the MCP server — so
-causal edges exist only for traces you have run it on. The MCP tool
-`get_causal_attribution` and the cockpit's trace view *read* stored edges.
+Attribution runs in three ways:
+
+- [automatically](#automatic-attribution) on recent failing traces;
+- from the [button](../cockpit.md#re-running-causal-attribution) in the cockpit's
+  Trace detail, on any trace;
+- from Python, with `attribute_failure`, as below.
+
+The MCP tool `get_causal_attribution` only *reads* stored edges.
+
+### Automatic attribution
+
+The [background workers](../storage.md#background-workers) look for failing
+traces every 60 seconds, in every project. They take a trace that
+
+- has a span with status `error`, or a `success` score below 0.5;
+- started in the last 24 hours;
+- has no causal edges yet;
+- has received nothing new for 60 seconds. If a parent span is still missing,
+  they wait up to 10 minutes for it.
+
+So edges appear one to two minutes after a trace ends. At most 10 traces a
+minute are done, over all projects. A failure that is not reached within 24
+hours is left alone; use the button.
+
+!!! warning "It can call a paid model"
+    If a [judge](#judges) is usable, each of these traces may cost one judge call:
+    up to 10 a minute, or 14,400 a day. There is no daily limit (SPEC §16 Q-52,
+    open). To avoid the calls, do not give the process a provider key. `hfao up`
+    and `hfao worker` name the judge in their start-up log:
+
+    ```text
+    background workers ready: cost rollup, monitors, anomaly, retention, causal attribution (judge: none usable, static edges only)
+    ```
+
+Traces that yield no edges are remembered in memory only, so after a restart
+those of the last 24 hours are tried, and possibly billed, once more. A judge
+call that fails is not repeated automatically.
+
+### From Python
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -153,8 +188,9 @@ A hypothesis naming an observation id that is not in the trace is dropped.
 | `HFJudge` | `huggingface_hub.InferenceClient().chat_completion` | the Hugging Face token the hub client finds |
 | `DeterministicJudge` | nothing — picks the latest error candidate, confidence 0.6 | none |
 
-`HFAO_API_KEY` is not a model credential. None of `anthropic`, `openai` is a
-dependency of `hfao`; install the one you use.
+`HFAO_API_KEY` is not a model credential. Neither `anthropic` nor `openai` is a
+dependency of `hfao`; install the one you use. The container images do not
+include them (SPEC §16 Q-51, open).
 
 !!! warning "Check `skipped_judge`"
     HFAO tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
@@ -257,8 +293,8 @@ target_observation_id, method)` (SPEC §4.2). What `attribute_failure` returns i
 what is stored.
 
 Running it again on a trace replaces the stored edges of the stages that ran. A
-skipped judge keeps the earlier `LLM_JUDGE` edges, and a Stage 2 that completed
-no replay keeps the earlier `COUNTERFACTUAL_REPLAY` edges. On ClickHouse the
+skipped judge keeps the earlier `LLM_JUDGE` edges. A candidate whose replay did
+not complete keeps its earlier `COUNTERFACTUAL_REPLAY` edge. On ClickHouse the
 replacement is a delete followed by an insert, so a reader can briefly see none.
 
 ## Using your own judge model

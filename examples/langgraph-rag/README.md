@@ -25,8 +25,11 @@ and `langgraph_extra.using_thread(thread_id)`.
 is set. If nothing is listening the example still runs; the OpenTelemetry
 exporter logs export errors.
 
-To receive the spans, start `python -m hfao.ingest.server` in another terminal
-(set `HFAO_DUCKDB_PATH` to a file you can write to).
+To receive the spans, start HFAO in another terminal, from the repository root:
+
+```bash
+HFAO_PROJECT=langgraph-rag PYTHONPATH=. uv run hfao up
+```
 
 ## Verified
 

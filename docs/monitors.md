@@ -125,8 +125,10 @@ https://hooks.example.com/hfao 0.3
 
 The webhook payload has the keys `monitor_id`, `monitor_name`, `project_id`,
 `actual_value`, `threshold`, `operator`, `window`, `message` and
-`nl_description`. The built-in sender `http_webhook` POSTs it with a 5-second
-timeout and treats any status other than 2xx, redirects included, as a failure.
+`nl_description`. The built-in sender `http_webhook` POSTs it
+and treats any status other than 2xx, redirects included, as a failure. A
+delivery is cut off after 10 seconds in total, or after 5 seconds without
+progress; the response body is not read.
 It does not use `HTTP_PROXY` or `HTTPS_PROXY`, so it needs a direct connection to
 the receiver. A failed delivery is recorded on the alert; it is not retried.
 
@@ -154,17 +156,18 @@ a monitor that stays breached alerts about once per window.
 
 ## Scheduling
 
-`MonitorWorker(engine, project_id=…, interval_s=60)` wakes every `interval_s`
-seconds and calls `MonitorEngine.evaluate_due(project_id=…)`. That evaluates
-only the enabled monitors whose `window` has elapsed since their
-`last_evaluated_at`, plus any never evaluated, so a 24h monitor runs about
-once a day, not every minute. `evaluate_all_enabled(project_id=…)` evaluates
-every enabled monitor at once, ignoring the window.
+The [background workers](storage.md#background-workers) evaluate monitors:
+`hfao up` runs them with DuckDB, `hfao worker` with ClickHouse. Every 60 seconds
+they go through all projects and evaluate the enabled monitors whose `window`
+has elapsed since their `last_evaluated_at`, plus any never evaluated. A 24h
+monitor therefore runs about once a day, not every minute.
 
-**No shipped entrypoint starts the worker** — the cockpit does not, and there
-is no `hfao` subcommand for it (SPEC §16 Q-28, pending). Until one exists, run
-the worker in a process of your own, or call `evaluate_due` from a
-scheduler.
+Run one worker set per deployment. A second one sends every alert twice, and
+nothing in the code prevents it.
+
+To drive monitors yourself, call `MonitorEngine.evaluate_due(project_id=…)`,
+which applies the same rule, or `evaluate_all_enabled(project_id=…)`, which
+ignores the window.
 
 ## Managing monitors
 

@@ -5,10 +5,9 @@ OTLP round-trip through the SDK, the cockpit, and a gated eval run. No API keys
 are needed.
 
 !!! note "What was run"
-    Every command and script on this page was executed from an existing
-    checkout with `uv run`, on Linux with Python 3.13, and the output shown is
-    what came back. The `git clone` and first `uv sync` were not re-run for
-    this page.
+    Every command and script on this page was executed in a fresh clone (of a
+    local copy of the repository) with `uv run`, on Linux with Python 3.10, and
+    the output shown is what came back.
 
 ## Install from source
 
@@ -36,9 +35,9 @@ has been tagged or published.
 ## Choose where data lives
 
 The defaults in [Configuration](reference/configuration.md) point at `/data`,
-which normally needs root, and the CLI and cockpit each fall back differently
-when a default is left in place. Set the three paths explicitly and every
-command agrees on where things are:
+which normally needs root. `hfao` commands then use the working directory
+instead. Set the three paths and the data stays in one place, wherever you start
+a command:
 
 ```bash
 export HFAO_HOME="$PWD/.hfao"
@@ -54,58 +53,31 @@ export HFAO_BODIES_PATH="$HFAO_HOME/bodies"
 datasets, prompts, monitors, …). `HFAO_BODIES_PATH` receives request/response
 bodies larger than 64 KiB.
 
-## Create the schemas
+## Start HFAO
 
 ```console
-$ uv run hfao migrate
-✓ hot-tier schema initialised — backend=duckdb path=/…/.hfao/hfao.duckdb
-✓ control plane schema initialised — dsn=sqlite:////…/.hfao/control.db
+$ PYTHONPATH=. uv run hfao up
+  cockpit  http://127.0.0.1:7860
+  MCP      http://127.0.0.1:4319/mcp
+  OTLP     http://127.0.0.1:4318
+HFAO is ready. Stop it with Ctrl-C.
 ```
 
-`migrate` is idempotent. Most commands also create the schema on first use, so
-this step is mainly a check that the paths are writable.
+(Log lines before these are left out.) `PYTHONPATH=.` is needed because the
+cockpit lives in `apps/`, outside the installed package; run the command from the
+repository root. It creates the schemas on first use.
 
-## Put some traces in
+This one process serves the cockpit, the OTLP endpoint and the
+[HFAO MCP server](mcp.md), and runs the
+[background workers](storage.md#background-workers). DuckDB allows only one
+process per file, which is why they are together. All of it listens on this
+machine only.
 
-The quickest way to see data is the built-in synthetic generator. It builds
-OTel GenAI spans and pushes them through the same normalize → redact →
-body-offload pipeline the OTLP endpoint uses, writing straight to DuckDB with
-no server involved:
+## Send spans over OTLP
 
-```console
-$ uv run hfao ingest send --count 3 --vary --seed 7
-ingested trace_id=02f5e1531f9458b10019ca889c432cb0
-ingested trace_id=4403f73c34c400fa343dbd871900bf66
-ingested trace_id=8d9bef7264a170f89ba76bd5aaba9629
-
-$ uv run hfao query 3
-                                hfao query — last 3 traces (demo)
-╭───────────────────┬──────────────┬───────┬─────────┬────────┬─────────┬────────┬───────────────╮
-│ trace_id          │ op           │ spans │ latency │ tokens │    cost │ status │ session       │
-├───────────────────┼──────────────┼───────┼─────────┼────────┼─────────┼────────┼───────────────┤
-│ 4403f73c34c400fa… │ invoke_agent │     1 │  273 ms │    513 │ $0.0512 │ error  │ conv-a8267a6e │
-│ 8d9bef7264a170f8… │ chat         │     1 │ 1034 ms │    677 │ $0.0064 │   ok   │ conv-57099bbc │
-│ 02f5e1531f9458b1… │ invoke_agent │     1 │ 1737 ms │    398 │ $0.0074 │   ok   │ conv-837f6cab │
-╰───────────────────┴──────────────┴───────┴─────────┴────────┴─────────┴────────┴───────────────╯
-```
-
-Trace ids are random, so yours will differ. The cost column on these rows is a
-random number the generator attaches. Real calls get a cost from a price file you
-supply (see [Cost](cost.md)). `uv run hfao dashboard` renders a one-shot
-summary of the same database, and `uv run hfao seed --count 25` adds a larger
-batch.
-
-## Send real spans over OTLP
-
-To exercise the actual wire path you need the ingest app listening on `:4318`.
-
-`python -m hfao.ingest.server` serves the OTLP/HTTP app under Granian,
-reading the `HFAO_*` variables set above (`HFAO_INGEST_HOST` /
-`HFAO_INGEST_PORT` default to `0.0.0.0:4318`). `hfao up` does not start it;
-it is a separate process.
+In a second terminal, with the same variables set:
 
 ```console
-$ uv run python -m hfao.ingest.server &
 $ curl -s http://localhost:4318/health
 {"status":"ok"}
 ```
@@ -149,23 +121,39 @@ are installed in a bare checkout. `True` means that MCP tool calls carry trace
 context ([Ingest](ingest.md#mcp-and-a2a-context)). `force_flush()` makes the batch exporter send
 before the process exits.
 
-DuckDB allows one writing process per file, so **stop the ingest server before
-running CLI commands against the same file**:
+## Look at it
+
+Open <http://localhost:7860>. The trace is in the Traces tab a few seconds after
+it was sent; click it for the span tree, the scores and the
+[causal edges](causal/index.md). The [Cockpit](cockpit.md) page describes the
+tabs.
+
+The cockpit is open until you create a user, and by default it also publishes its
+handlers, including the ones that write, as Gradio MCP tools; `--no-mcp-server`
+turns that off. `hfao up` refuses any `--host` other than loopback until
+`hfao user add NAME --role owner` has created a user.
+
+To query the same data from an agent, [issue a key](mcp.md#issuing-a-key) and
+connect an [MCP client](mcp.md#calling-it).
+
+## Use the command line
+
+The remaining commands open the DuckDB file themselves, so **stop `hfao up` with
+Ctrl-C first**. While it runs they fail with "DuckDB file … is locked by another
+process".
 
 ```console
-$ kill %1
 $ uv run hfao query 2
-                                hfao query — last 2 traces (demo)
-╭───────────────────┬──────────────┬───────┬─────────┬────────┬─────────┬────────┬───────────────╮
-│ trace_id          │ op           │ spans │ latency │ tokens │    cost │ status │ session       │
-├───────────────────┼──────────────┼───────┼─────────┼────────┼─────────┼────────┼───────────────┤
-│ 5797abd8e48cdebc… │ hfao.session │     3 │    0 ms │      0 │ $0.0000 │   ok   │ sess-1        │
-│ 4403f73c34c400fa… │ invoke_agent │     1 │  273 ms │    513 │ $0.0512 │ error  │ conv-a8267a6e │
-╰───────────────────┴──────────────┴───────┴─────────┴────────┴─────────┴────────┴───────────────╯
+                             hfao query — last 2 traces (demo)
+╭───────────────────┬──────────────┬───────┬─────────┬────────┬─────────┬────────┬─────────╮
+│ trace_id          │ op           │ spans │ latency │ tokens │    cost │ status │ session │
+├───────────────────┼──────────────┼───────┼─────────┼────────┼─────────┼────────┼─────────┤
+│ a13810078c38da0c… │ hfao.session │     3 │    0 ms │      0 │ $0.0000 │   ok   │ sess-1  │
+╰───────────────────┴──────────────┴───────┴─────────┴────────┴─────────┴────────┴─────────╯
 ```
 
 What that trace stored, read back with `DuckDBBackend.get_trace` and
-`get_scores` after stopping the server (columns: name, type, session, user,
+`get_scores` (columns: name, type, session, user,
 prompt name, version, label, output):
 
 ```text
@@ -180,34 +168,32 @@ score helpfulness 0.9 EXTERNAL looks right
 - `hfao.score(...)` arrived with its value, comment and `source="EXTERNAL"`.
 - The e-mail address in the outputs was stored as `[REDACTED:email]`.
 
-## Open the cockpit
-
-The cockpit module lives at `apps/cockpit/cockpit.py`, outside the installed
-package, and the `hfao` console script does not put the working directory on
-the import path. From the repository root:
+The built-in generator adds synthetic traces. It pushes them through the same
+normalize → redact → body-offload steps as the OTLP endpoint and writes straight
+to DuckDB:
 
 ```console
-$ PYTHONPATH=. uv run hfao up --host 127.0.0.1
-* Running on local URL:  http://127.0.0.1:7860
-...
-* Streamable HTTP URL: http://127.0.0.1:7860/gradio_api/mcp/
+$ uv run hfao ingest send --count 3 --vary --seed 7
+ingested trace_id=c5f9d2245e04359b2d8d360583cc1151
+ingested trace_id=a67bc757c904717b9211d391cd63b5a2
+ingested trace_id=0de1f3dc590fe6744bf4aca53b66b52f
+
+$ uv run hfao query 4
+                                hfao query — last 4 traces (demo)
+╭───────────────────┬──────────────┬───────┬─────────┬────────┬─────────┬────────┬───────────────╮
+│ trace_id          │ op           │ spans │ latency │ tokens │    cost │ status │ session       │
+├───────────────────┼──────────────┼───────┼─────────┼────────┼─────────┼────────┼───────────────┤
+│ a67bc757c904717b… │ invoke_agent │     1 │  273 ms │    513 │ $0.0512 │ error  │ conv-56341576 │
+│ 0de1f3dc590fe674… │ chat         │     1 │ 1034 ms │    677 │ $0.0064 │   ok   │ conv-01d52fd1 │
+│ c5f9d2245e04359b… │ invoke_agent │     1 │ 1737 ms │    398 │ $0.0074 │   ok   │ conv-96aecaf7 │
+│ a13810078c38da0c… │ hfao.session │     3 │    0 ms │      0 │ $0.0000 │   ok   │ sess-1        │
+╰───────────────────┴──────────────┴───────┴─────────┴────────┴─────────┴────────┴───────────────╯
 ```
 
-(Output abridged.)
-
-Without `PYTHONPATH=.` the command exits with "the cockpit package
-(apps.cockpit) is not importable from this environment"; run
-`PYTHONPATH=. uv run hfao up` from the repository root. In the run above the page
-answered HTTP 200 five seconds after launch.
-
-`hfao up` starts **only the cockpit**. It does not start the OTLP endpoint on
-`:4318` or the HFAO MCP server on `:4319`; those are separate processes
-(`python -m hfao.ingest.server` above, and [MCP server](mcp.md)). The cockpit is open
-until you create a user, and by default it also publishes its handlers —
-including the ones that write — as Gradio MCP tools. It listens on `127.0.0.1`
-unless you say otherwise, and refuses other addresses until
-`hfao user add NAME --role owner` has created a user. Pass `--no-mcp-server`
-unless you want that export. See [Cockpit](cockpit.md).
+Trace ids are random, so yours will differ. The cost on the synthetic rows is a
+random number. Real calls get a cost from the client or from a price file you
+supply (see [Cost](cost.md)). `uv run hfao dashboard` prints a summary of the same
+database, and `uv run hfao seed --count 25` adds a larger batch.
 
 ## Run a gated eval
 
@@ -217,11 +203,11 @@ built-in echo runtime (output = input), so the gate passes without any model:
 
 ```console
 $ uv run python scripts/demo_seed_eval.py
-dataset 'goldens' ready: id=ds_74b47ec5112f4418b6318cef project=demo items=5
+dataset 'goldens' ready: id=ds_233cb1461dfe4a5a932df5d8 project=demo items=5
 
 $ uv run hfao eval run goldens --evaluators exact_match,levenshtein_ratio --gate "exact_match>=0.9"
            Eval run
- er_9175bcc5567d4b3da27e7ded
+ er_53bd580f8af3439c871c6bc8
 ┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┓
 ┃ metric            ┃   mean ┃
 ┡━━━━━━━━━━━━━━━━━━━╇━━━━━━━━┩
@@ -236,9 +222,8 @@ The command exits 0 when the gate passes and 1 when it fails; see
 
 ## The scripted version
 
-`scripts/demo.sh` runs migrate → cockpit → `ingest send` → `query` → seed →
-gated eval in a throwaway directory. It was not re-run for this page; the
-individual steps above are the same commands.
+`scripts/demo.sh` runs migrate → `ingest send` → `query` → seed → gated eval →
+`hfao up` in a throwaway directory, checks that the cockpit answers, and stops.
 
 ## Next
 

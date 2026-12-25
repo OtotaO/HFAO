@@ -18,11 +18,9 @@ source checkout.
 
 !!! warning "Status: source checkout only, with known gaps"
     HFAO is not published to PyPI and no version has been tagged or released.
-    Several pieces the design calls for are not wired up yet, including the
-    background workers, the MCP server's startup and the worker image's
-    entry point.
-    [Known limitations](known-limitations.md) lists each gap with the command
-    that shows it. Read that page before planning a deployment.
+    The container images and the Helm chart have not been run for these docs.
+    [Known limitations](known-limitations.md) lists the gaps, and the design
+    questions that are still open. Read that page before planning a deployment.
 
 ## The three pillars
 
@@ -74,6 +72,7 @@ pillars, not pillars themselves. Causal attribution in particular produces
 | Cost rollups | `hfao.compute.cost` | [Cost](cost.md) |
 | Monitors and alerts | `hfao.compute.monitor` | [Monitors](monitors.md) |
 | Anomaly detection and routing | `hfao.compute.anomaly`, `hfao.compute.routing` | [Insights & routing](insights.md) |
+| `hfao up` and `hfao worker` | `hfao.services`, `hfao.compute.worker` | [Storage & deployment shapes](storage.md#deployment-shapes) |
 | Retention and Parquet export | `hfao.compute.retention`, `hfao parquet export` | [Retention & warm tier](retention.md) |
 | MCP server | `hfao.mcp_server` | [MCP server](mcp.md) |
 | Gradio cockpit | `apps/cockpit/cockpit.py` | [Cockpit](cockpit.md) |

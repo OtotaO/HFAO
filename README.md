@@ -25,20 +25,13 @@ Every span HFAO ingests speaks **OpenTelemetry GenAI** ([experimental semconv](h
 
 ### 2. MCP-native queryability
 
-Every observability primitive HFAO stores — traces, observations, scores, causal edges, costs, prompts, datasets — is queryable by any [MCP](https://modelcontextprotocol.io/) client. Boot up `claude_desktop_config.json`:
+Every observability primitive HFAO stores — traces, observations, scores, causal edges, costs, prompts, insights — is queryable by any [MCP](https://modelcontextprotocol.io/) client. `hfao up` serves them at `http://localhost:4319/mcp`; the client sends an API key ([Quickstart](#quickstart)):
 
-```json
-{
-  "mcpServers": {
-    "hfao": {
-      "url": "http://localhost:4319/mcp",
-      "headers": { "Authorization": "Bearer hfao_pat_..." }
-    }
-  }
-}
+```bash
+claude mcp add --transport http hfao http://localhost:4319/mcp --header "Authorization: Bearer $HFAO_API_KEY"
 ```
 
-…and Claude can now ask `list_decisive_errors`, `get_causal_attribution`, `compare_runs`, `run_eval`, `get_cost_by` over your live traces. Your agent can debug yesterday's failure the same way you can. The MCP surface is documented in [SPEC §9.2](SPEC.md).
+Claude can then call `list_decisive_errors`, `get_causal_attribution`, `compare_runs`, `run_eval`, `get_cost_by` on your traces. Your agent can debug yesterday's failure the same way you can. The MCP surface is documented in [SPEC §9.2](SPEC.md).
 
 ### 3. Closed eval-trace loop
 
@@ -52,82 +45,148 @@ Traces → dataset items → evaluator inputs → scores → monitor triggers �
 
 | Surface | What it produces | Lives in |
 |---|---|---|
-| **Causal attribution** ([§8.1](SPEC.md)) | Ranked decisive-error hypotheses per failing trace with confidence + evidence + per-edge `replay_supported` flag. *Hypotheses, not verdicts.* | `hfao.compute.causal` |
+| **Causal attribution** ([§8.1](SPEC.md)) | Ranked decisive-error hypotheses per failing trace, computed about two minutes after it arrives, with confidence + evidence + per-edge `replay_supported` flag. *Hypotheses, not verdicts.* | `hfao.compute.causal` |
 | **Eval engine** ([§8.2](SPEC.md)) | 8 built-in evaluators (`exact_match`, `regex_match`, `json_schema_match`, `levenshtein_ratio`, `llm_judge`, `latency_p95`, `cost_per_call`, `tool_use_correct`) + CI gates + judge calibration | `hfao.compute.eval` |
-| **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot (the 60s refresh worker is not started by any entrypoint yet, §16 Q-28). A call's cost is the one the client sends, or is computed from [your own price file](docs/cost.md#price-file); HFAO ships no prices | `hfao.compute.cost` |
+| **Cost rollups** ([§8.3](SPEC.md)) | Daily cost-per-(user, agent, model, prompt) pivot, refreshed every 60 s. A call's cost is the one the client sends, or is computed from [your own price file](docs/cost.md#price-file); HFAO ships no prices | `hfao.compute.cost` |
 | **NL→SQL monitors** ([§8.4](SPEC.md)) | "Alert when error rate > 5% over 1h" → frozen SQL → threshold breach → webhook | `hfao.compute.monitor` |
 | **Cockpit** ([§10](SPEC.md)) | Single-file Gradio UI: Home, Traces, Trace detail, Live tail, Datasets, Prompts, Evals, Annotations, Monitors, Costs, Insights, Settings, Ask HFAO | `apps/cockpit/cockpit.py` |
-| **MCP server** ([§9](SPEC.md)) | FastMCP Streamable HTTP at `:4319/mcp` — read tools plus role-gated write tools; started separately ([docs/mcp.md](docs/mcp.md)) | `hfao.mcp_server` |
-| **Retention** ([§6.4](SPEC.md)) | Per-project hot-tier + body purge, run with `hfao retention run` (the worker is not started by any entrypoint yet, §16 Q-28) | `hfao.compute.retention` |
+| **MCP server** ([§9](SPEC.md)) | FastMCP Streamable HTTP at `:4319/mcp` — read tools plus role-gated write tools ([docs/mcp.md](docs/mcp.md)) | `hfao.mcp_server` |
+| **Retention** ([§6.4](SPEC.md)) | Per-project hot-tier + body purge, at start and then daily, for projects with a stored policy | `hfao.compute.retention` |
 
 ### Deployment shapes
 
 One codebase. Three shapes per [SPEC §6.1](SPEC.md):
 
-| Shape | Hot tier | Control plane | Warm tier |
+| Shape | Processes | Hot tier | Control plane |
 |---|---|---|---|
-| **Single-file** — `PYTHONPATH=. uv run hfao up` from a source checkout ([Quickstart](#quickstart)) | DuckDB embedded | SQLite | manual Parquet export |
-| **Docker Compose, DuckDB** — `docker compose up` | DuckDB embedded | SQLite | manual Parquet export |
-| **Docker Compose, ClickHouse** — `docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up` | ClickHouse | Postgres | manual Parquet export |
-| **Kubernetes** (Helm chart; no published images yet) | ClickHouse Cloud | managed Postgres | manual Parquet export |
+| **Single process** — `PYTHONPATH=. uv run hfao up` from a source checkout ([Quickstart](#quickstart)) | one | DuckDB embedded | SQLite |
+| **Docker Compose, DuckDB** — `docker compose up` | one container, the same `hfao up` | DuckDB embedded | SQLite |
+| **Docker Compose, ClickHouse** — `docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up` | cockpit + MCP, ingest, worker, and the three stores | ClickHouse | Postgres |
+| **Kubernetes** (Helm chart; no published images yet) | cockpit + MCP, ingest, worker; or one pod with `hot.backend=duckdb` | your ClickHouse, or DuckDB on a volume | your Postgres, or SQLite on the volume |
+
+In all of them the warm tier is a manual Parquet export; the DuckLake catalog and automatic sync arrive in v1.1 (§16 Q-13).
+
+The cockpit container listens on all interfaces, so it exits and restarts until the first user exists (§16 Q-49, open); in the DuckDB shape that includes ingest. Create it before the first start:
+
+```bash
+docker compose run --rm cockpit user add admin --role owner
+docker compose up
+```
+
+[docs/storage.md](docs/storage.md#deployment-shapes) has the ClickHouse and Helm variants. The images were never built or started for these docs: there was no Docker daemon or `helm` to do it with.
 
 A Postgres control plane needs the extra `hfao[postgres]` (`uv sync --extra postgres`).
-
-The DuckLake catalog and automatic warm-tier sync arrive in v1.1 (§16 Q-13). Neither Compose shape has been run end to end. In the DuckDB shape the cockpit does not read the ingest container's database: it swaps the default `/data/hfao.duckdb` for `/app/hfao.duckdb` inside its own container, so it shows an empty, non-persistent store (§16 Q-25). See [docs/known-limitations.md](docs/known-limitations.md).
 
 ---
 
 ## Quickstart
 
-> **Current state:** not published to PyPI, and the wheel does not include the cockpit (`apps/`), so run HFAO from a source checkout.
+HFAO is not on PyPI, and the wheel does not include the cockpit, so run it from a source checkout. You need [uv](https://docs.astral.sh/uv/) and Python 3.10 or newer.
+
+**1. Install and start**
 
 ```bash
 git clone https://github.com/OtotaO/HFAO.git && cd HFAO && uv sync
-export HFAO_HOME="$PWD/.hfao" && mkdir -p "$HFAO_HOME"
-export HFAO_PROJECT=my-agent                         # the cockpit's project; match hfao.init below
-export HFAO_DUCKDB_PATH="$HFAO_HOME/hfao.duckdb"      # the /data defaults need root
-export HFAO_CONTROL_PLANE_DSN="sqlite:///$HFAO_HOME/control.db"
-export HFAO_BODIES_PATH="$HFAO_HOME/bodies"
-uv run hfao migrate
-uv run python -m hfao.ingest.server &       # OTLP/HTTP at :4318, a separate process
+export HFAO_PROJECT=my-agent
+PYTHONPATH=. uv run hfao up
 ```
 
-`hfao up` starts only the cockpit. OTLP ingest is its own process, and the HFAO MCP server (`:4319/mcp`) is started from Python as shown in [docs/mcp.md](docs/mcp.md). Whether one command should boot all three is pending (SPEC §16 Q-25, Q-28).
+After about ten seconds it prints:
 
-Set the paths explicitly: with the Appendix A default (`/data/hfao.duckdb`) ingest fails to open the file on a normal machine, and the cockpit silently swaps that default for `./hfao.duckdb`, so the two would not read the same data.
+```text
+  cockpit  http://127.0.0.1:7860
+  MCP      http://127.0.0.1:4319/mcp
+  OTLP     http://127.0.0.1:4318
+HFAO is ready. Stop it with Ctrl-C.
+```
 
-Then in your agent code:
+This one process runs the cockpit, OTLP ingest, the MCP server and the background workers. Data goes to `./hfao.duckdb`, `./hfao-bodies` and `./data/control.db`; [set the paths](docs/getting-started.md#choose-where-data-lives) to keep it elsewhere.
+
+**2. Send a trace** from a second terminal in the same directory. Save this as `agent.py`:
 
 ```python
 import hfao
-hfao.init(project="my-agent")
 
-# Your existing agent code — LangGraph, OpenAI Agents SDK, Claude Agent SDK,
-# smolagents, CrewAI, AutoGen, DSPy, LlamaIndex, Haystack, raw openai / anthropic.
-# Every span auto-flows through the OpenInference / OTel GenAI instrumentor
-# already installed for your framework.
+hfao.init(project="my-agent")   # sends to http://localhost:4318
+
+
+@hfao.observe(type="TOOL")
+def lookup(city: str) -> str:
+    raise TimeoutError(f"weather service did not answer for {city}")
+
+
+@hfao.observe(name="weather-agent", type="AGENT")
+def answer(question: str) -> str:
+    return lookup("Paris")
+
+
+with hfao.session(session_id="demo-1"):
+    try:
+        answer("weather in Paris?")
+    except TimeoutError as exc:
+        print("failed:", exc)
 ```
 
-With the DuckDB backend only one process can hold the database file, and the ingest server holds it for as long as it runs. The cockpit and CLI commands open it per call and fail on the lock while ingest is up, so stop ingest before you look at the traces:
-
-```bash
-kill %1                                     # stop ingest; it holds the DuckDB lock
-PYTHONPATH=. uv run hfao up --host 127.0.0.1   # cockpit at :7860 (Gradio; includes Gradio's MCP export)
+```console
+$ uv run python agent.py
+failed: weather service did not answer for Paris
 ```
+
+With a framework you need only the `hfao.init()` line: it activates the OpenInference instrumentors that are installed ([docs/integrations](docs/integrations/index.md)).
+
+**3. Open the cockpit** at <http://localhost:7860>. The trace is in the Traces tab a few seconds later. After about two minutes Trace detail also shows its causal edges, or press "Re-run causal attribution" to get them at once.
+
+**4. Connect an MCP client.** It needs an API key. Save this as `issue_key.py`:
+
+```python
+from hfao.auth import api_keys
+from hfao.config import HFAOConfig
+from hfao.storage.control_plane import ControlPlane
+
+control = ControlPlane(HFAOConfig.from_env().control_plane_dsn)
+control.init_schema()
+workspace = control.get_workspace_by_slug("default") or control.create_workspace(
+    slug="default", name="Default"
+)
+key = api_keys.issue(
+    control,
+    actor_role="owner",
+    actor_key_id=None,
+    workspace_id=workspace["id"],
+    role="member",
+    name="quickstart",
+)
+print(key.raw)
+```
+
+```console
+$ export HFAO_API_KEY=$(uv run python issue_key.py)
+$ claude mcp add --transport http hfao http://localhost:4319/mcp --header "Authorization: Bearer $HFAO_API_KEY"
+$ claude mcp list
+hfao: http://localhost:4319/mcp (HTTP) - √ Connected
+```
+
+That is Claude Code; any client that speaks Streamable HTTP and can send the header should do. [docs/mcp.md](docs/mcp.md#calling-it) shows the same from Python.
+
+From the first key on, ingest wants one too: keep `HFAO_API_KEY` set where your agents run.
+
+While `hfao up` runs it owns the DuckDB file, so commands that open it (`hfao query`, `hfao ingest send`, `hfao eval run`, …) fail with "locked by another process". Stop it first. [docs/getting-started.md](docs/getting-started.md) goes on from here.
 
 ### Before you expose it
 
-A fresh install is open: ingest accepts unauthenticated writes, and the cockpit has no login. `hfao up` listens on `127.0.0.1` and refuses any other `--host` until a user exists; ingest listens on `0.0.0.0`.
+A fresh install is open: the cockpit has no login, and ingest accepts unauthenticated writes. `hfao up` therefore listens on `127.0.0.1`, for all three ports, and refuses any other `--host` until a user exists:
 
 ```bash
 uv run hfao user add alice --role owner     # asks for a password; restart `hfao up` afterwards
 ```
 
-Ingest requires a key as soon as one API key has been issued. There is no command for that yet: [docs/mcp.md](docs/mcp.md#starting-it) shows how to issue one from Python. Set it as `HFAO_API_KEY` for your agents. Both use plain HTTP, so put TLS in front. See [docs/auth.md](docs/auth.md).
+A user does not close ingest, and `--host` opens it together with the cockpit. Issue an API key first, as in step 4. `hfao up --share` is not refused without a user and publishes an open cockpit (§16 Q-49, open).
+
+Everything is plain HTTP, so put TLS in front. See [docs/auth.md](docs/auth.md).
+
+With a model provider's key and SDK installed, automatic attribution calls the judge model for up to 10 failing traces a minute, over all projects. There is no daily limit yet (§16 Q-52, open): [Causal attribution](docs/causal/index.md#automatic-attribution).
 
 What is redacted before storage is chosen with `HFAO_REDACTION_PROFILE` ([docs/ingest.md](docs/ingest.md#redaction)). `hfao.init()` also sends the session id and project name to every MCP server your agent calls; `patch_mcp=False` turns that off ([docs/ingest.md](docs/ingest.md#mcp-and-a2a-context)).
-
-End-to-end latency has not been benchmarked (SPEC §7.2 sets a 2s max batch age for the SDK exporter). [docs/getting-started.md](docs/getting-started.md) walks through the same steps with expected output.
 
 ### CI integration
 
@@ -150,7 +209,7 @@ Shards are written locally as plain hive-partitioned Parquet under `<OUT>/projec
 
 ```bash
 hfao retention set my-agent --hot-days 30 --bodies-days 90
-hfao retention run                  # one-shot pass (no daemon entrypoint yet, §16 Q-28)
+hfao retention run                  # one pass now; hfao up / hfao worker also run it daily
 ```
 
 ---
@@ -170,7 +229,7 @@ Tier 2 frameworks land via a [shared harness](tests/acceptance/test_ac_12_tier2_
 ## Architecture
 
 ```
-agent code              ─OTLP/HTTP→  Granian server (:4318)  ─→  normalize  ─→  buffer (in-memory, or Redis Streams)
+agent code              ─OTLP/HTTP→  ingest server (:4318)   ─→  normalize  ─→  buffer (in-memory, or Redis Streams)
                                                                                     │
                                                                                     ▼
 DuckDB (single-binary) / ClickHouse (Docker / K8s)      ←──── batched writer
@@ -202,7 +261,7 @@ This repository is built against [SPEC.md](SPEC.md) v1.0.0:
 |---|---|---|
 | **M1 — Walking skeleton** | `v0.1.0` | ✅ OTLP ingest, DuckDB hot tier, cockpit, MCP `list_traces`/`get_trace`, single-binary deploy |
 | **M2 — Phase 1 feature parity + Experiment primitive** | `v0.5.0` | ✅ Causal attribution · eval engine · cost rollups · monitors · retention · Parquet export · experiment runner with paired statistics. The closed eval-trace loop is operational end-to-end. |
-| **M3 — Phase 2 differentiation** | `v1.0.0` | ✅ Counterfactual replay (Stage 2), Helm chart, Compose shapes, examples · ⏳ deployment shapes not yet runnable end to end (§16 Q-25, Q-28) |
+| **M3 — Phase 2 differentiation** | `v1.0.0` | ✅ Counterfactual replay (Stage 2), Helm chart, Compose shapes, examples, background workers |
 
 ✅ = implemented on `main`. No version has been tagged, released or published yet. Known gaps between the code and SPEC.md are listed in [docs/known-limitations.md](docs/known-limitations.md).
 

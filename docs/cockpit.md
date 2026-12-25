@@ -3,12 +3,12 @@
 The cockpit is a single-file Gradio app (`apps/cockpit/cockpit.py`, SPEC §10)
 for browsing traces and managing datasets, prompts and monitors. It reads the
 hot tier and the control plane directly; it does not go through the ingest or
-MCP servers.
+MCP servers that `hfao up` runs beside it.
 
 !!! note "What was run"
-    The cockpit was launched with `hfao up --host 127.0.0.1 --port 7911` and
-    answered HTTP 200 on its root URL, and its Gradio MCP endpoint was listed
-    with a FastMCP client. The tab descriptions
+    The cockpit was launched with `hfao up` and answered HTTP 200 on its root
+    URL. Its Gradio MCP endpoint was listed with a FastMCP client, and the
+    causal re-run was called through its API. The tab descriptions
     on this page come from reading `cockpit.py`; the UI was not driven in a
     browser for these docs.
 
@@ -18,24 +18,35 @@ The cockpit lives outside the installed `hfao` package, so run it from the
 repository root with the root on the import path:
 
 ```console
-$ PYTHONPATH=. uv run hfao up --host 127.0.0.1
+$ PYTHONPATH=. uv run hfao up
 ```
 
 Without `PYTHONPATH=.` the command exits with "the cockpit package
 (apps.cockpit) is not importable from this environment"; run
 `PYTHONPATH=. uv run hfao up` from the repository root. Options (`--host`, `--port`,
-`--mcp-server/--no-mcp-server`, `--share`) are in the
+`--mcp-port`, `--mcp-server/--no-mcp-server`, `--share`) are in the
 [CLI reference](reference/cli.md#hfao-up).
 
-`hfao up` starts the cockpit only — not the OTLP endpoint and not the
-[HFAO MCP server](mcp.md).
+`hfao up` serves more than the cockpit:
+
+| | Port | DuckDB | ClickHouse |
+| :-- | :-- | :-- | :-- |
+| Cockpit | 7860 (`--port`) | yes | yes |
+| [HFAO MCP server](mcp.md) | 4319 (`--mcp-port`) | yes | yes |
+| [OTLP ingest](ingest.md) | 4318 (`HFAO_INGEST_PORT`) | yes | no, run `python -m hfao.ingest.server` |
+| [Background workers](storage.md#background-workers) | — | yes | no, run `hfao worker` |
+
+If a port is taken or a part fails to start, it prints one message and exits
+with code 1, leaving nothing running. Ctrl-C or SIGTERM stops the servers and
+writes the spans already accepted before it exits.
 
 !!! danger "Open until you create a user"
     With no users there is no login: anyone who can reach the port can read
     every project, create datasets, prompts, annotation queues and monitors, and
     launch eval runs. `hfao up` therefore listens on `127.0.0.1` by default and
     refuses any address other than loopback. `--share` is not refused: it
-    publishes the open cockpit through a public Gradio tunnel.
+    publishes the open cockpit through a public Gradio tunnel (SPEC §16 Q-49,
+    open).
 
     Create a user, then restart `hfao up`:
 
@@ -46,16 +57,17 @@ Without `PYTHONPATH=.` the command exits with "the cockpit package
 
     From then on the cockpit asks for a login, and applies the user's workspace
     and role to every read and write
-    ([Auth](auth.md#cockpit-users)). It serves plain HTTP; put TLS in front of
-    it. OIDC header forwarding (SPEC §10.5) is not implemented.
+    ([Auth](auth.md#cockpit-users)). `--host` applies to ingest and MCP too, and
+    ingest stays open until an [API key](mcp.md#issuing-a-key) exists. Set
+    `HFAO_INGEST_HOST` to give ingest an address of its own. All of it is plain HTTP; put TLS in front of it. OIDC header forwarding (SPEC §10.5) is not implemented.
 
 ## Storage
 
 The cockpit opens the backend named by `HFAO_BACKEND` (DuckDB by default, the
 ClickHouse backend when set to `clickhouse`) and the control plane from
-`HFAO_CONTROL_PLANE_DSN`. With DuckDB it opens the file for each request and
-closes it again; another process holding the file open for writing can make a
-request fail.
+`HFAO_CONTROL_PLANE_DSN`. With DuckDB it shares one connection with ingest, MCP
+and the workers of the same process, and no other process can open the file
+meanwhile ([Storage](storage.md#hot-tier-duckdb)).
 
 A workspace selector, a project selector and a Refresh button sit above the tabs.
 
@@ -65,7 +77,7 @@ A workspace selector, a project selector and a Refresh button sit above the tabs
 | :-- | :-- |
 | **Home** | Last-24-hour counts (traces, spans, error rate, total cost) over at most 5000 recent traces; recent activity. |
 | **Traces** | Table of traces with an optional SQL `WHERE` filter and a row limit (≤ 5000). The filter selects traces in which some span matches; each row covers the whole trace. Clicking a row opens it in Trace detail. |
-| **Trace detail** | Paste a trace id (or click one in Traces): span tree, the trace rendered as a chat, a Scores table, a Causal edges table (source, target, edge type, confidence, method, replay supported), and an "Add to dataset" accordion that adds the root span (or a chosen observation) to a dataset as an item. |
+| **Trace detail** | Paste a trace id (or click one in Traces): span tree, the trace rendered as a chat, a Scores table, a Causal edges table (source, target, edge type, confidence, method, replay supported), and an "Add to dataset" accordion that adds the root span (or a chosen observation) to a dataset as an item. "Re-run causal attribution" is described [below](#re-running-causal-attribution). |
 | **Live tail** | Polls the latest traces once a second. |
 | **Datasets** | List and create datasets; select one to see its items. |
 | **Prompts** | List prompts; create a version (text or chat) with an optional label; move a label to a version. |
@@ -78,9 +90,8 @@ A workspace selector, a project selector and a Refresh button sit above the tabs
 | **Ask HFAO** | A keyword-routed chat box; see below. |
 
 Compared with SPEC §10.2, the following are not in the UI: an annotation
-review mode, a prompt diff view, forms for retention, redaction, judge model
-or API-key management, and the Trace detail "Re-run causal attribution"
-button. Eval runs launched from the cockpit use the echo runtime; a runtime
+review mode, a prompt diff view, and forms for retention, redaction, judge model
+or API-key management. Eval runs launched from the cockpit use the echo runtime; a runtime
 URL is only accepted by `hfao eval run --runtime` and the MCP `run_eval`
 tool.
 Use the [CLI](reference/cli.md), the [MCP tools](reference/mcp-tools.md) or the
@@ -92,12 +103,25 @@ Things worth knowing when reading the tabs:
   but not `evidence`, and it does not relabel `LLM_JUDGE` rows. Read every
   `LLM_JUDGE` row as a hypothesis, not a cause
   ([Causal attribution](causal/index.md)).
-- **Costs** reads the daily rollup, which on DuckDB is empty until something
-  [refreshes it](cost.md#the-daily-rollup). The cockpit does not refresh it.
-- **Monitors** created here are stored but not evaluated by the cockpit; see
+- **Costs** reads the [daily rollup](cost.md#the-daily-rollup), which on DuckDB
+  is refreshed every 60 seconds.
+- **Monitors** created here are evaluated by the background workers; see
   [Monitors → Scheduling](monitors.md#scheduling).
 - **Settings** is a read-only view. The values come from the process
   environment; nothing on the tab changes them.
+
+### Re-running causal attribution
+
+The button in Trace detail runs [attribution](causal/index.md) on the trace
+shown, whether it failed or not, and reloads the edges. It then says what ran:
+
+```text
+Attribution re-run: 2 static edges, 0 replay-verified. The LLM judge did not run (no usable provider, or its call failed; see the log), so earlier judge hypotheses are kept.
+```
+
+It replaces the edges of the stages that ran and keeps the others. If a judge is
+configured it is called, and the provider may bill you. With a login it needs
+the `member` role. Each use is written to the audit log.
 
 ### Ask HFAO
 
@@ -119,12 +143,12 @@ With `--mcp-server` (the default), Gradio publishes the app's event handlers
 as MCP tools at `/gradio_api/mcp/` on the cockpit's port. Only listeners with
 an explicit `cockpit.read.*` or `cockpit.write.*` `api_name` are exported;
 every other listener is registered with `api_visibility="private"`. Listing
-the endpoint on a running cockpit returned 25 tools:
+the endpoint on a running cockpit returned 26 tools:
 
 - 18 `cockpit_read_*` tools;
-- 7 `cockpit_write_*` tools: add dataset item from trace, create dataset,
-  create prompt, move prompt label, launch eval, create annotation queue,
-  create monitor.
+- 8 `cockpit_write_*` tools: add dataset item from trace, rerun attribution,
+  create dataset, create prompt, move prompt label, launch eval, create
+  annotation queue, create monitor.
 
 The export uses the cockpit's login. With no users it is open. With users it
 needs the cookie of a signed-in browser session, which most MCP clients cannot

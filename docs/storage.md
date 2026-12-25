@@ -11,9 +11,10 @@ HFAO keeps data in three places (SPEC §6):
 !!! note "What was run"
     Everything on this page that concerns DuckDB, SQLite and the local body
     store was exercised. The acceptance tests also ran against ClickHouse 24.8,
-    Postgres 16 and Redis 7. The Compose stacks and the Helm chart were **not**
-    run: no Docker daemon or `helm` binary was available. `docker compose
-    config` was used to check that both Compose files parse.
+    Postgres 16 and Redis 7, with `hfao up`, `hfao worker` and the ingest server
+    as separate processes. The images, the Compose stacks and the Helm chart were
+    **not** run: no Docker daemon or `helm` binary was available. `docker compose
+    config` accepts both Compose files.
 
 ## The backend boundary
 
@@ -59,16 +60,13 @@ One file (`HFAO_DUCKDB_PATH`) or `":memory:"`. Tables `events`, `scores`,
 highest `event_version` per observation
 ([Data model](concepts/data-model.md#versioning-and-dedup)).
 
-DuckDB allows one writing process per file. The ingest app holds its
-connection for as long as it runs, and the cockpit and CLI open the file per
-call, so with one shared path the cockpit fails to take the lock while ingest
-is up; on a single machine run them one at a time. When `HFAO_DUCKDB_PATH` is
-left at its default `/data/hfao.duckdb` the cockpit swaps it for
-`./hfao.duckdb` and ingest does not, so the two read different files. That is
-what happens in the base Compose file: ingest writes the volume's
-`/data/hfao.duckdb` and the cockpit reads `/app/hfao.duckdb` in its own
-container (see [Known limitations](known-limitations.md); SPEC §16 Q-25,
-pending).
+DuckDB allows one process per file. `hfao up` is that process: it runs the
+cockpit, OTLP ingest, the MCP server and the background workers on one shared
+connection. While it runs, every other command that opens the file fails with
+"DuckDB file … is locked by another process": `migrate`, `query`, `dashboard`,
+`seed`, `ingest send`, `ingest replay-dlq`, `eval run`, `retention run` and
+`parquet export`. Stop it first. Commands that only touch the control plane, such
+as `hfao user add` and `hfao retention set`, can run beside it.
 
 ## Hot tier: ClickHouse
 
@@ -117,7 +115,13 @@ export HFAO_CONTROL_PLANE_DSN=postgresql://hfao:secret@db.example.com:5432/hfao_
 ```
 
 Both use the same tables, created by `hfao migrate` or on first use. There is no
-command to copy a SQLite control plane into Postgres.
+command to copy a SQLite control plane into Postgres. Two differences:
+
+- A Postgres statement that gets no answer for 5 seconds, a lock wait included, is
+  an error, and the connection is dropped. A read is tried again on a new one.
+- Postgres text cannot hold a NUL character. A write that contains one is refused
+  with an error that says so; a trace with a NUL in its input cannot become a
+  dataset item, for example. SQLite stores it.
 
 SQLite DSNs follow the SQLAlchemy convention: three slashes is a relative
 path, four is absolute.
@@ -142,52 +146,125 @@ At ingest, an `input` or `output` whose UTF-8 encoding is larger than
 2. replaced in the row by an empty string, with `input_ref` / `output_ref` set to the
    `file://` URI of that file.
 
-`LocalBodyStore.get(uri)` reads a body back. Only local paths are implemented:
+`LocalBodyStore.get(uri)` reads a body back; the cockpit and the MCP tools do not
+call it, and show such a body as empty. Only local paths are implemented:
 passing `s3://hfao-bodies` creates a local directory literally named `s3:`.
 There is no S3, MinIO or HF Bucket body store, and no per-project encryption
 of offloaded bodies (SPEC §13.5).
+
+## Background workers
+
+| Worker | Every | Does |
+| :-- | :-- | :-- |
+| Cost rollup | 60 s | [refreshes the daily costs](cost.md#the-daily-rollup) (on DuckDB; ClickHouse needs none) |
+| Monitors | 60 s | [evaluates each monitor that is due](monitors.md#scheduling) |
+| Anomaly detection | 5 min | [looks for insights](insights.md#scheduling) |
+| Retention | 24 h, first at start | [purges per stored policy](retention.md) |
+| Causal attribution | 60 s | [explains recent failing traces](causal/index.md#automatic-attribution) |
+
+With DuckDB `hfao up` runs them. With ClickHouse they are a process of their own,
+`hfao worker`, which refuses to start on DuckDB:
+
+```console
+$ HFAO_BACKEND=duckdb uv run hfao worker
+hfao worker: with DuckDB one process owns the file, and `hfao up` already runs the workers in it.
+Set HFAO_BACKEND=clickhouse to run them separately.
+```
+
+Run exactly one `hfao worker` per deployment. A second sends every alert twice,
+and nothing stops you from starting one.
+
+They cover every project in the control plane, and read that list again on each
+pass. The configured `HFAO_PROJECT` is registered in the `default` workspace at
+start. A project that exists only in events, because a client wrote to it while
+ingest was open, is not covered until something registers it, such as a first
+write in the cockpit (SPEC §16 Q-57, open).
 
 ## Deployment shapes
 
 ### Single process (verified)
 
-DuckDB + SQLite + local bodies on one machine. This is the shape
-[Getting started](getting-started.md) walks through and the only one that was
-run end to end.
+`hfao up` with DuckDB, SQLite and local bodies on one machine. This is the shape
+[Getting started](getting-started.md) walks through.
+
+### Separate processes on ClickHouse
+
+Three processes with the same `HFAO_*` variables; ClickHouse, Postgres and Redis
+are yours to run:
+
+```bash
+uv sync --extra postgres
+export HFAO_BACKEND=clickhouse
+export HFAO_CLICKHOUSE_DSN=clickhouse://hfao:hfao@localhost:8123/hfao
+export HFAO_CONTROL_PLANE_DSN=postgresql://hfao:hfao@localhost:5432/hfao_control
+export HFAO_REDIS_URL=redis://localhost:6379/0
+export HFAO_BODIES_PATH=/srv/hfao/bodies
+
+PYTHONPATH=. uv run hfao up              # cockpit :7860 and MCP :4319
+uv run python -m hfao.ingest.server      # OTLP :4318
+uv run hfao worker                       # background workers
+```
+
+These three commands were run against live servers, and a trace sent to the
+ingest server came back from `hfao query`. Without `HFAO_REDIS_URL`, ingest
+buffers in memory and runs one process. Ingest and the worker must see the same
+`HFAO_BODIES_PATH`, or old bodies are never deleted.
 
 ### Docker Compose (not run)
 
-Two files in the repository root:
-
 | File | Services |
 | :-- | :-- |
-| `docker-compose.yml` | `cockpit` (ports 7860 and 4319), `ingest` (port 4318); one named volume `hfao-data` mounted at `/data` in both; DuckDB + SQLite |
-| `docker-compose.clickhouse.yml` (overlay) | adds `clickhouse` (24.8), `postgres` (16) and `redis` (7), and points both HFAO services at them |
+| `docker-compose.yml` | one service, `cockpit`, which runs `hfao up` with DuckDB and SQLite; ports 7860, 4318 and 4319; everything on the volume `hfao-data` |
+| `docker-compose.clickhouse.yml` (overlay) | `cockpit` (7860, 4319), `ingest` (4318), `worker`, `clickhouse` (24.8), `postgres` (16), `redis` (7) |
+
+The cockpit container exits and is restarted until a user exists (SPEC §16 Q-49,
+open), so create one first. In the DuckDB shape ingest is in the same container
+and is down until then too.
 
 ```bash
-docker compose up -d                                                   # DuckDB shape
+docker compose run --rm cockpit user add admin --role owner
+docker compose up -d
+```
+
+With ClickHouse, give both files to both commands:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml run --rm cockpit user add admin --role owner
 docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up -d
 ```
 
-Both commands are quoted from the Compose files' own headers. They were not
-executed. From reading the images' entrypoints against checks that *were* run,
-expect these problems:
-
-- In the base file, the cockpit does not read the DuckDB file ingest writes:
-  it swaps the default `/data/hfao.duckdb` for `/app/hfao.duckdb` in its own
-  container and shows an empty store
-  ([details](known-limitations.md#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces)).
-- Port 4319 is published, but no shipped entrypoint starts the MCP server
-  ([details](known-limitations.md#nothing-starts-the-mcp-server)).
-- The `worker` image's command, `hfao worker`, does not exist
-  ([details](known-limitations.md#container-entrypoints)).
+- The overlay needs Docker Compose 2.24.4 or later, for `!override`.
+- All ports are published on every interface of the host, and in the overlay so
+  are ClickHouse, Postgres and Redis, with the development passwords in the file.
+- The user protects the cockpit only. Ingest takes unauthenticated writes until
+  the first [API key](mcp.md#issuing-a-key) exists (§16 Q-22).
+- `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `HF_TOKEN` are passed through, but the
+  images contain neither the Anthropic nor the OpenAI SDK, so only the Hugging
+  Face [judge](causal/index.md#judges) can work, with `HFAO_JUDGE_MODEL` set to one
+  of its models (§16 Q-51, open).
 
 ### Kubernetes / Helm (not run)
 
-`helm/hfao` (chart version 0.5.0, appVersion 1.0.0) templates a cockpit
-Deployment and Service, an ingest Deployment and Service, an optional Ingress
-and a ServiceAccount. It does not install ClickHouse, Postgres or Redis; you
-supply their addresses.
+`helm/hfao` does not install ClickHouse, Postgres or Redis; you supply their
+addresses. What it renders depends on `hot.backend`:
+
+| `hot.backend` | Deployments |
+| :-- | :-- |
+| `clickhouse` (default) | cockpit (with MCP), ingest, and one worker pod |
+| `duckdb` | one cockpit pod that runs everything, on a persistent volume (`persistence.size`, `persistence.storageClass`). SQLite and the bodies are on it too, unless you set `control.dsn` or `bodies.path`. An upgrade stops the old pod before it starts the new one, so senders must retry. |
+
+No images are published: build and push them yourself and set repository and tag
+of `image`, `imageIngest` and `imageWorker` (`duckdb` needs `image` only).
+
+The cockpit pod exits and is restarted until a user exists. The chart's notes
+print the `kubectl` commands that create one, for either backend; for an external
+control plane:
+
+```bash
+kubectl run hfao-user-add --rm -it --restart=Never \
+    --image=<cockpit image> \
+    --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
+```
 
 | Value | Maps to |
 | :-- | :-- |
@@ -198,11 +275,14 @@ supply their addresses.
 | `bodies.path` | `HFAO_BODIES_PATH` |
 | `hfBucket` | `HFAO_HF_BUCKET` |
 | `judge.provider`, `judge.model` | `HFAO_JUDGE_PROVIDER`, `HFAO_JUDGE_MODEL` |
+| `apiKeysSecretRef` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HF_TOKEN` |
 | `oidc.issuerUrl`, `oidc.clientId`, `oidc.clientSecretRef` | `HFAO_OIDC_*` |
 | `mcp.readOnly` | `HFAO_MCP_READ_ONLY` |
-| `cockpit.*`, `ingest.*`, `ingress.*` | replica counts, Service ports, resources, scheduling, ingress hosts |
+| `cockpit.*`, `ingest.*`, `worker.*`, `ingress.*` | replica counts, Service ports, resources, scheduling, ingress hosts |
 
-The chart was not rendered or installed. The container caveats listed for
-Compose apply to it as well, since it runs the same images, and the example
-value for `bodies.path` (`s3://`) names a body store that the code does not
-implement.
+There is no value for the other variables, such as `HFAO_REDACTION_PROFILE`.
+
+On ClickHouse the chart mounts no volume for offloaded bodies. Each ingest pod
+then writes them to its own disk: they are lost with the pod, and the worker
+cannot delete old ones. Add a volume shared by ingest and the worker, and set
+`bodies.path`.

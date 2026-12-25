@@ -21,8 +21,24 @@ section covers the work on this branch since `main`.
   as `unsupported channel` (§16 Q-33, Q-34).
 - **`hfao up` listens on `127.0.0.1`** instead of `0.0.0.0`, and exits for any
   other `--host` until `hfao user add NAME --role owner` has created a user. The
-  cockpit image's entrypoint is now `hfao`: `docker run IMAGE --port N` becomes
+  cockpit container therefore restarts until one exists. Its entrypoint is now
+  `hfao`: `docker run IMAGE --port N` becomes
   `docker run IMAGE up --host 0.0.0.0 --port N` (Q-39).
+- **`hfao up` runs everything on DuckDB**: the cockpit, OTLP ingest (`:4318`), the
+  MCP server (`:4319/mcp`) and the background workers. Do not start
+  `python -m hfao.ingest.server` beside it. Commands that open the DuckDB file,
+  such as `hfao query`, fail while it runs (Q-25).
+- **On ClickHouse, start `hfao worker`** next to `hfao up` and ingest, exactly
+  once. Without it nothing evaluates monitors or purges old data (Q-28).
+- **Automatic attribution can call your judge.** With a provider key and its SDK
+  installed, up to 10 failing traces a minute are sent to the judge model. There
+  is no daily limit yet (Q-28; Q-52 is open).
+- **Compose** — the base file has one service, `cockpit`, with all three ports;
+  the `ingest` service moved to the ClickHouse overlay, which needs Docker Compose
+  2.24.4 or later. An explicit `HFAO_DUCKDB_PATH=/data/hfao.duckdb` is now used as
+  it is; the cockpit used to replace it (Q-25).
+- **Helm** — the ClickHouse shape has a third Deployment, `worker`, with its own
+  image (`imageWorker`). `hot.backend=duckdb` renders one pod with a volume.
 - **Ingest requires an API key once one exists.** If you have issued keys, for
   the MCP server for example, exporters without one now get 401. Set
   `HFAO_API_KEY` to a key of role `member` or above. The project must exist in
@@ -69,6 +85,13 @@ section covers the work on this branch since `main`.
   reranker spans are marked in `metadata` (Q-45).
 - **MCP trace context** — sent and received in `_meta` when
   `openinference-instrumentation-mcp` is not installed (Q-40).
+- **One process on DuckDB** — `hfao up` serves cockpit, ingest and MCP and runs the
+  workers. New option `--mcp-port`. A taken port or a failed start ends it with
+  one message and exit code 1; SIGTERM writes the accepted spans first (Q-25).
+- **`hfao worker`** — cost rollup, monitors, anomaly detection, retention and the
+  new automatic causal attribution, for every project in the control plane (Q-28).
+- **"Re-run causal attribution"** in the cockpit's Trace detail, also exported as
+  `cockpit.write.rerun_attribution` (§10.2, Q-31).
 - **Replay metadata** — ingest records the framework of a span, and the LangGraph,
   OpenAI Agents and Claude Agent helpers send the key a replay resumes from.
   For OpenAI Agents this is opt-in: `using_run_state(...)` (Q-42).
@@ -79,7 +102,8 @@ section covers the work on this branch since `main`.
   attribution across three framework span shapes, with Stage 2 replay) and
   `experiment-prompt-bake-off` (a two-variant experiment with paired
   statistics). The other five need their framework package and a model key;
-  without them they exit 1 with an install or key message.
+  without them they exit 1 with an install or key message. The smolagents one
+  uses `InferenceClientModel` (Q-38).
 - **Perf gates** — the three SPEC §14.3 gates in `tests/perf` (`make perf`),
   outside the acceptance suite and CI. Workload choices follow the proposed
   default of §16 Q-37. The ingest sender parses the protobuf
@@ -159,7 +183,7 @@ its SPEC section in the commit body. By area:
   `where` is held to an allow-listed grammar; unknown and foreign projects get
   the same denial; tool errors stop leaking internals.
 - **Cockpit (§10)** — only `cockpit.read.*` / `cockpit.write.*` handlers are
-  exported over Gradio MCP (25 tools); Add to dataset, alert history, cost
+  exported over Gradio MCP; Add to dataset, alert history, cost
   chart and subscriptions are wired; input validation; Ask HFAO routing;
   safe span tree; escaped chat content.
 - **Auth (§13)** — API-key issue and revoke are scoped to the actor's
@@ -172,8 +196,7 @@ its SPEC section in the commit body. By area:
 - **SDK and instrumentations (§12)** — HFAO-owned tracers, safe generator
   spans, no session baggage leak; OpenAI Agents processor fixes.
 - **Deploy and packaging (§6.1)** — runtime imports declared in
-  `pyproject.toml`; buildable Python images with real entrypoints (except
-  the worker image, Q-28); ClickHouse HTTP port; honest Helm defaults; CI runs
+  `pyproject.toml`; buildable Python images with real entrypoints; ClickHouse HTTP port; honest Helm defaults; CI runs
   the §14.1 coverage gate and builds the images.
 - **Docs** — README, the docs site and the example READMEs were re-checked
   against this tree; statements that the fixes made false were removed.
@@ -185,7 +208,26 @@ its SPEC section in the commit body. By area:
   `HANDOFF` edges (Q-48).
 - **Costs and scores (Q-27)** — ClickHouse no longer counts an event twice when it
   is written again, and keeps scores that differ only in time. On both backends
-  daily costs outlive the events retention deletes.
+  daily costs outlive the events retention deletes. Repeated or simultaneous
+  purges on ClickHouse no longer change them.
+- **Message events (Q-23)** — messages merged into a span survive when the client
+  sends the span again, when two workers merge at once and when the server stops
+  with a backlog. Messages that wait for their span have a limit of their own,
+  which closes `/v1/logs` only.
+- **Ingest under failure** — an overloaded ClickHouse no longer causes a batch to be
+  split row by row; `hfao ingest replay-dlq` can run twice at once; a shared
+  compressor no longer crashes the server; body files are written atomically.
+- **Postgres control plane** — a connection that goes silent fails after 5 seconds
+  instead of blocking ingest and the cockpit. Lookups with a NUL character find
+  nothing; writes with one are refused with a readable error (Q-26).
+- **SQLite control plane** — processes that start together no longer fail with
+  "database is locked"; prompt owners are matched case-sensitively.
+- **Webhooks (§8.4)** — a delivery ends after 10 seconds and its response body is
+  not read, so one slow receiver no longer stops the others. httpx no longer logs
+  the webhook URL.
+- **Redaction** — a card number beside other digits is found (Q-46).
+- **Causal re-run** — a verified replay edge is kept when only its own replay fails
+  (Q-31). On ClickHouse `list_traces` reports the session and user id (Q-41).
 
 ### Resolved §16 questions
 
@@ -194,9 +236,10 @@ its SPEC section in the commit body. By area:
 - **Q-19** (2026-06-04) — insight routing intelligence.
 
 - **Q-22 … Q-48** (2026-12-25) — twenty-seven gaps found by two audits, resolved
-  as proposed. Implemented under this heading, except Q-25 and Q-28 (which
-  process owns DuckDB, where workers run) and Q-35 (MCP SSO, deferred to after
-  v1.0.0).
+  as proposed. Implemented under this heading, except Q-35 (MCP SSO, deferred to
+  after v1.0.0).
+
+Q-49 to Q-58 were filed on 2026-12-25 and are open.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

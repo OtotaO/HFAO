@@ -7,35 +7,31 @@ all others were reproduced by running something.
 
 This page describes; it does not decide. Where the code and the specification
 disagree, which of them should change is a question for SPEC §16. The
-[last section](#spec-16-questions-without-an-implementation) lists the resolved
-questions that are not implemented yet.
+[last section](#open-spec-16-questions) lists the questions that are still open,
+with today's behaviour.
 
 ## Running the services
 
-### Ingest server is a separate process
+### With DuckDB, everything is one process
 
-`python -m hfao.ingest.server` serves OTLP/HTTP on `:4318`. `hfao up` does not
-start it, nor does any other CLI command; run it as its own process. Whether
-`hfao up` should host ingest in-process is SPEC §16 Q-25 (pending).
+DuckDB lets one process open the file. `hfao up` is that process, and while it
+runs `hfao query`, `hfao ingest send`, `hfao eval run` and every other command
+that opens the file fail with a traceback that ends in "locked by another
+process". Stop `hfao up` first, or read the data through the cockpit or the
+[MCP server](mcp.md). There is no such limit on ClickHouse.
 
-It runs one worker per CPU only when both Redis and ClickHouse are configured,
-and one worker otherwise. No multi-worker server was run for these docs.
+On DuckDB `hfao up` serves ingest with uvicorn, not with Granian as SPEC §7.1
+says; the standalone ingest server uses Granian.
 
-### Nothing starts the MCP server
+### Run one worker set
 
-No CLI command, Dockerfile, Compose service or Helm template runs
-`hfao.mcp_server.serve`. `docker-compose.yml` and the Helm chart expose port
-4319 on the cockpit container, whose entrypoint is the cockpit only. Start the
-server yourself: [MCP server](mcp.md#starting-it).
+A second `hfao worker` on the same stores sends every alert twice. Nothing
+prevents it. *(read)*
 
-### Container entrypoints
+### Containers need a user first
 
-`docker/worker.Dockerfile` runs `hfao worker`, which does not exist
-([CLI reference](reference/cli.md)); the container exits with
-"No such command". Where workers run is SPEC §16 Q-28 (pending). *(read)*
-
-The images were not built or run here (no Docker daemon). CI builds them;
-see `.github/workflows/test.yml`.
+A container that serves the cockpit exits and is restarted until a user exists
+([Storage](storage.md#docker-compose-not-run)); SPEC §16 Q-49, open.
 
 ### `hfao up` needs the repository root on the import path
 
@@ -50,38 +46,14 @@ directory on the import path).
 
 The command in the message works.
 
-### Background workers are never started
+### Automatic attribution has limits
 
-Covered by SPEC §16 Q-28 (pending).
-
-`CostRollupWorker`, `MonitorWorker`, `AnomalyWorker` and `RetentionWorker`
-exist as classes, and no shipped entrypoint instantiates them. *(read)*
-Consequences: on DuckDB the cost rollup stays empty until
-`cost.refresh(backend)` is called; monitors and anomaly detection run only
-when you call their engines; retention runs only via `hfao retention run`.
-
-### The causal pipeline is never triggered
-
-Nothing calls `attribute_failure` when a failing trace arrives (SPEC §16 Q-28,
-pending). *(read)* Causal edges exist only for traces you ran it on.
+It covers failing traces of the last 24 hours, at most 10 a minute over all
+projects. Which traces were already tried without a result is kept in memory
+only, so a restart tries them, and may bill a judge call for them, once more. See
+[Causal attribution](causal/index.md#automatic-attribution). *(read)*
 
 ## Storage and deployment
-
-### The DuckDB Compose shape: the cockpit does not see ingested traces
-
-`docker-compose.yml` sets `HFAO_DUCKDB_PATH=/data/hfao.duckdb` (the Appendix A
-default) for both the cockpit and ingest containers, but the cockpit swaps
-that exact value for `./hfao.duckdb` (`apps/cockpit/cockpit.py`,
-`_resolved_duckdb_path`). In the container that is `/app/hfao.duckdb`, on the
-container's own filesystem rather than the shared volume. Ingest writes to
-`/data/hfao.duckdb`; the cockpit shows an empty store, and anything written
-through it is lost when the container is recreated. There is no lock error to
-point at the problem.
-
-Pointing both at one file does not fix it: DuckDB allows one process per
-file, ingest holds its connection for as long as it runs, and the cockpit's
-per-call connect then fails on the lock. Which process owns the file is
-SPEC §16 Q-25 (pending). *(read)*
 
 ### Body store is local filesystem only
 
@@ -89,6 +61,14 @@ SPEC §16 Q-25 (pending). *(read)*
 a URI root is not rejected.
 There is no S3, MinIO or HF Bucket store, and no per-project body encryption
 (SPEC §6.6, §13.5).
+
+The cockpit and the MCP tools do not read offloaded bodies back: an input or
+output over 64 KiB shows as empty, with the file's address in `input_ref` or
+`output_ref`. *(read)* Raise `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` to keep larger
+bodies in the database.
+
+On Helm with ClickHouse no shared volume is mounted for them
+([Storage](storage.md#kubernetes-helm-not-run)).
 
 ### ClickHouse
 
@@ -100,6 +80,12 @@ There is no S3, MinIO or HF Bucket store, and no per-project body encryption
 - Costs of days that an older version already purged may be too high, because
   they count every version of an event that was written again. A day the older
   version had half purged is too low. *(read)*
+
+### Postgres control plane
+
+A statement without an answer for 5 seconds is an error, also when a healthy
+server is only slow. Text with a NUL character is refused, where SQLite stores it
+([Storage](storage.md#control-plane)).
 
 ### Warm tier is manual
 
@@ -116,8 +102,9 @@ repo_type="dataset")`), not to an HF Bucket, and prints
 
 ### Unverified deployment shapes
 
-Docker Compose and Helm were not run for these docs. The acceptance tests ran
-against ClickHouse 24.8, Postgres 16 and Redis 7.
+No image was built and neither Docker Compose nor Helm was run for these docs;
+CI builds the images. The acceptance tests ran against ClickHouse 24.8, Postgres
+16 and Redis 7, with `hfao up`, `hfao worker` and ingest as separate processes.
 No images are published; the Helm chart's default image tags will not pull
 until you build and push your own.
 
@@ -126,9 +113,11 @@ until you build and push your own.
 ### Ingest is open until the first API key
 
 `/v1/traces` and `/v1/logs` accept unauthenticated writes while no live API key
-exists, and again after the last one is revoked. If ingest is pointed at a
+exists, and again after the last one is revoked. `hfao up` prints no warning
+about it, also when `--host` opens ingest to the network. If ingest is pointed at a
 SQLite control-plane file that does not exist, it stays open even when another
-process has issued keys. There is no command to issue a key.
+process has issued keys. There is no command to issue a key
+([script](mcp.md#issuing-a-key)).
 [Ingest](ingest.md#authentication) has the details.
 
 ### OTLP/gRPC is not implemented
@@ -151,14 +140,17 @@ addresses are recognised, and only in `strict`. There is no per-project setting.
 ### Other gaps
 
 - `/metrics` is unauthenticated, and each worker process counts for itself.
-- Log messages merged into a span are lost if the client sends the span again.
-  `gen_ai.system.message` is not stored. *(read)*
+- If a span that had an offloaded input is sent again without one, large log
+  messages for it end in the dead letters, not in the span. *(read)*
+- `hfao ingest replay-dlq` beside a running ingest server on ClickHouse without
+  Redis can lose merged messages; stop ingest first. *(read)*
 - When a parentless span of an MCP server is moved into its caller's trace, its
   children stay in the old trace. The HFAO SDK avoids this; it affects servers
   that only record `mcp._meta.traceparent`. *(read)*
 - A database error that affects every row, such as a missing table, makes the
   writer try each row on its own, which is slow. Clients get 429 once the buffer
-  is nearly full. *(read)*
+  is nearly full. Overload errors of ClickHouse are recognised and not split.
+  *(read)*
 - `OTEL_SEMCONV_STABILITY_OPT_IN` is not read. *(read)*
 - CI does not post the acceptance report as a PR comment (SPEC §14.2); the
   result is in the workflow log.
@@ -195,16 +187,17 @@ channels. It needs the `member` role and is refused in read-only mode.
   belongs to one workspace. Login attempts are not limited.
 - Users added while the cockpit runs without a login lock it until it is
   restarted.
-- `hfao up --share` publishes a cockpit without a login if there are no users.
+- `hfao up --share` publishes a cockpit without a login if there are no users
+  (SPEC §16 Q-49, open).
 - With a login, members of the `default` workspace can read projects that exist
   in the trace store but not in the control plane.
-- Sign-in on a Hugging Face Space was not tested, and needs `gradio[oauth]`,
-  which HFAO does not install. *(read)*
+- On a Hugging Face Space `hfao up` fails to start without `gradio[oauth]`, which
+  HFAO does not install (SPEC §16 Q-50, open). Sign-in there was not tested.
 
 ### Cockpit features in SPEC §10.2 that are absent
 
 Annotation review mode, prompt diff, settings forms (retention, redaction,
-judge model), API-key management and the "Re-run causal attribution" button.
+judge model) and API-key management.
 Evals launched from the cockpit use the echo runtime only. *(read)* The
 Causal edges table does not show `evidence` or mark `LLM_JUDGE` rows as
 hypotheses. *(read)*
@@ -226,7 +219,8 @@ audited. Writes made directly through the Python API or the CLI are not.
 Channels are http(s) only, and
 [addresses are restricted](monitors.md#channels). Webhooks do not use a proxy
 from the environment, so a host that reaches the internet only through one
-cannot deliver them. Failed deliveries are not retried, and those of
+cannot deliver them. A delivery is cut off after 10 seconds; only the name
+lookup before it is not limited. Failed deliveries are not retried, and those of
 [subscriptions](insights.md#routing) started by a monitor are not recorded
 anywhere. *(read)*
 
@@ -239,12 +233,8 @@ none of them is in that list. `instrumentations/autogen_extra.py` does not
 exist, and `adk_extra.py` and `strands_extra.py` are empty files. *(read)*
 Replay drivers are not registered by `hfao.init()`. *(read)*
 
-The smolagents example still uses `HfApiModel`, which SPEC §12.3 has since
-replaced (§16 Q-38), and pins an older smolagents for it. For that release the
-current OpenInference instrumentor does not load: its traces hold no model or
-tool spans.
-
-No framework integration was run for these docs.
+The smolagents example was run with smolagents 1.26.2 and a stubbed model call.
+No framework was run against a real model for these docs.
 
 ## Performance gates
 
@@ -253,27 +243,37 @@ workload choices recorded in §16 Q-37. They
 are not part of `uv run pytest tests/acceptance` or CI.
 
 The ingest sender parses the protobuf `ExportTraceServiceResponse` that
-`/v1/traces` returns (SPEC §5.1). An earlier revision of this page said the
-gate failed because `tests/perf/test_perf_ingest.py` still read a JSON
-`{"accepted": N}` body; that reader is gone. At the spec's full 60 seconds on a 4-CPU container, the
+`/v1/traces` returns (SPEC §5.1). At the spec's full 60 seconds on a 4-CPU container, the
 ingest gate passed four runs out of four with p99 between 54.6 and 57.8 ms and
 300,000/300,000 spans persisted each time; Causal Stage 1 took 0.079 s at worst
 and Trace detail 68 ms. The load generator shares the machine with the server,
-so the numbers move with the hardware.
+so the numbers move with the hardware. Later changes to ingest are not in them: run
+`make perf` on your own machine.
 
 ## Not published
 
 `hfao` is not on PyPI; install from source
 ([Getting started](getting-started.md#install-from-source)).
 
-## SPEC §16 questions without an implementation
+## Open SPEC §16 questions
 
 Q-22 to Q-48 are resolved in
-[SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md). These have no
-implementation yet:
+[SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md) and implemented,
+except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
+([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-| Question | Topic | Section above |
-| :-- | :-- | :-- |
-| Q-25 | Compose shape and DuckDB ownership | [DuckDB Compose shape](#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces) |
-| Q-28 | Where background workers run | [Background workers](#background-workers-are-never-started), [Container entrypoints](#container-entrypoints) |
-| Q-35 | MCP SSO modes, membership model; deferred to after v1.0.0 | [MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired) |
+Q-49 to Q-58 are open. SPEC §16 holds a proposed answer for each; none is decided
+or implemented. Until then:
+
+| Question | Topic | Today | Workaround |
+| :-- | :-- | :-- | :-- |
+| Q-49 | First login in containers, and `--share` | The cockpit container exits and restarts until a user exists; on DuckDB ingest is in it and is down too. `--share` publishes an open cockpit when there are no users. | [Create the user](storage.md#docker-compose-not-run) before the first start, and before you use `--share`. |
+| Q-50 | Login on Hugging Face Spaces | `hfao up` fails at start there: `gradio[oauth]` is not installed. An account needs an HFAO user of the same name. | Add `gradio[oauth]` to the Space, and create the users with `hfao user add`. Not tested. |
+| Q-51 | Judge SDKs | Neither `anthropic` nor `openai` is installed, also not in the images. Without them their judges are skipped, even with a key set. | Install the SDK next to HFAO, or use the [Hugging Face judge](causal/index.md#judges). |
+| Q-52 | Spending limit for automatic attribution | With a usable judge, up to 10 calls a minute, 14,400 a day, over all projects. | Give `hfao up` or `hfao worker` no provider key. On ClickHouse the cockpit is another process and can keep one for its re-run button. |
+| Q-53 | Costs of events that arrive for a purged date | They are ignored while they are fewer than the calls already counted, and then replace the date's total. | None. Avoid importing old events into a date that retention has purged. |
+| Q-54 | Cached tokens reported outside the prompt count | Pricing takes cached tokens to be part of the prompt tokens. A client that reports them separately is charged too little, unless they outnumber the prompt tokens. | Send the cost from the client ([Cost](cost.md#where-cost-lives)). |
+| Q-55 | Time limit for splitting a refused batch | None. On DuckDB a few bad rows can hold the writer for minutes, and clients get 429. Nothing is lost. | None needed for OTLP exporters that retry on 429. |
+| Q-56 | Message events | `gen_ai.system.message` is dropped with a warning. The JSON shape of merged messages, about four minutes of retries, and a limit that closes `/v1/logs` only are not specified and may change. | Send the messages as the span attribute `gen_ai.input.messages`. |
+| Q-57 | Projects that exist only in events | They get no monitors, insights, retention or automatic attribution. `HFAO_PROJECT` is covered. | Create the project, for example by a first write in the cockpit. |
+| Q-58 | Ingest when Redis does not answer | Requests hang, because the Redis client has no timeout. *(read)* | None. Watch Redis itself; `/health` does not check it. |

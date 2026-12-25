@@ -15,18 +15,12 @@ stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-g
     executed end to end (no Claude Code session was routed into HFAO for these
     docs). Checks that were run against the tree bear on these steps:
 
-    - **`docker compose up` does not give a working stack** (not run here):
-      the cockpit reads `/app/hfao.duckdb` in its own container, not the
-      file ingest writes on the volume
-      ([Known limitations](known-limitations.md#the-duckdb-compose-shape-the-cockpit-does-not-see-ingested-traces)).
-      Use the "Without Docker" path; `python -m hfao.ingest.server` serves
-      OTLP on `:4318` as its own process.
-    - **Nothing listens on `:4319`** after `hfao up`, which is also what the
-      `cockpit` container runs. Start the MCP server yourself:
-      [MCP server](mcp.md#starting-it).
+    - **`docker compose up` needs a cockpit user first**, or the container exits
+      and restarts ([Storage](storage.md#docker-compose-not-run)). The Compose
+      stack was not run here; `hfao up` from a source checkout was.
     - **The cockpit's Settings tab cannot create a workspace, project or API
       key.** It only lists keys. Issue a key from Python, as in
-      [MCP server](mcp.md#starting-it).
+      [MCP server](mcp.md#issuing-a-key).
 
     Also: HFAO ships no prices, and Claude Code's spans do not carry a cost HFAO
     reads, so their cost stays zero ([Cost](cost.md)).
@@ -35,12 +29,12 @@ stated explicitly rather than glossed (see [Known mapping gaps](#known-mapping-g
 
 ## TL;DR
 
-1. `docker compose up` — intended to boot OTLP ingest on `:4318` and the cockpit on `:7860` (see the warning above; the MCP server on `:4319/mcp` must be started separately)
-   (`docker-compose.yml`).
+1. `HFAO_PROJECT=claude-code PYTHONPATH=. uv run hfao up` from a source checkout, or
+   `docker compose up` — OTLP ingest on `:4318`, the cockpit on `:7860` and the MCP server on
+   `:4319/mcp`.
 2. In Claude Code's `settings.json`, set the `env` block below — enable telemetry and point
    the **OTLP traces** exporter at `http://localhost:4318/v1/traces`.
-3. Run `claude`. Open the cockpit at `http://localhost:7860` or run `hfao query` to see your
-   own sessions.
+3. Run `claude`. Open the cockpit at `http://localhost:7860` to see your own sessions.
 
 Use the **Traces (beta)** signal, not metrics or logs. Reasoning in
 [Which Claude Code signal to send](#which-claude-code-signal-to-send).
@@ -49,7 +43,7 @@ Use the **Traces (beta)** signal, not metrics or logs. Reasoning in
 
 ## What HFAO's ingest plane accepts
 
-HFAO exposes a Granian OTLP/HTTP server (`packages/hfao/ingest/server.py`):
+HFAO exposes an OTLP/HTTP server (`packages/hfao/ingest/server.py`):
 
 - `POST /v1/traces` — OTLP protobuf **or** JSON. Parsed by
   `parse_traces` in `packages/hfao/ingest/otlp_http.py`, normalized by
@@ -124,41 +118,34 @@ below sets both `CLAUDE_CODE_ENABLE_TELEMETRY=1` and `CLAUDE_CODE_ENHANCED_TELEM
 
 ## Step 1 — run HFAO's OTLP ingest locally
 
-The single-binary Docker shape (`docker-compose.yml`) is the least-friction path. DuckDB
-hot tier, SQLite control plane, in-memory ingest buffer, local body offload:
+From a source checkout, one process serves everything (DuckDB hot tier, SQLite control plane,
+in-memory ingest buffer, local body offload):
 
 ```bash
-docker compose up
-# ingest  → http://localhost:4318/v1/traces   (OTLP/HTTP, §5.1)
-# cockpit → http://localhost:7860             (Gradio UI)
-# mcp     → http://localhost:4319/mcp         (Streamable HTTP, §9.1) — published, but not
-#           started by the cockpit container; see mcp.md "Starting it"
+export HFAO_PROJECT=claude-code
+PYTHONPATH=. uv run hfao up
+# cockpit → http://127.0.0.1:7860
+# MCP     → http://127.0.0.1:4319/mcp         (Streamable HTTP, §9.1)
+# OTLP    → http://127.0.0.1:4318/v1/traces   (OTLP/HTTP, §5.1)
 ```
 
-To land Claude Code traces in a dedicated project, set `HFAO_PROJECT=claude-code` for the
-`ingest` service (env block in `docker-compose.yml`), or stamp `hfao.project_id` per-trace
-via `OTEL_RESOURCE_ATTRIBUTES` (Step 2). Smoke-test the endpoint is up:
+`HFAO_PROJECT` is the project of spans that do not name one. You can also stamp
+`hfao.project_id` per trace via `OTEL_RESOURCE_ATTRIBUTES` (Step 2). Smoke-test the endpoint is up:
 
 ```bash
 curl -fsS http://localhost:4318/health    # → {"status":"ok"}
 ```
 
-### Without Docker
+### With Docker
 
-The ingest server is a plain ASGI/Granian module:
+The same process in a container. It listens on all interfaces, so it needs a user first (it asks for
+a password):
 
 ```bash
-# DuckDB hot tier + SQLite control plane (defaults from Appendix A)
-export HFAO_BACKEND=duckdb
-export HFAO_DUCKDB_PATH="$PWD/hfao.duckdb"
 export HFAO_PROJECT=claude-code
-export HFAO_INGEST_PORT=4318
-hfao migrate                       # init schema (idempotent)
-python -m hfao.ingest.server       # boots Granian on :4318 (server.py `_main`)
+docker compose run --rm cockpit user add admin --role owner
+docker compose up
 ```
-
-`hfao migrate` and `python -m hfao.ingest.server` are defined in `packages/hfao/cli.py`
-and `packages/hfao/ingest/server.py` respectively.
 
 ---
 
@@ -239,12 +226,14 @@ Drive a couple of Claude Code turns, then inspect what landed. The exporter batc
 `OTEL_TRACES_EXPORT_INTERVAL` (1s above), and HFAO's writer drains every ~2s
 (`server.py` `_BATCH_MAX_AGE_S`), so allow a few seconds.
 
-### Surfaces that read DuckDB directly
+### Cockpit and command line
+
+Open <http://localhost:7860>: the Traces and Live tail tabs show the sessions as they arrive. The
+commands below open the DuckDB file themselves, so stop `hfao up` first:
 
 ```bash
-HFAO_PROJECT=claude-code hfao query 20     # last 20 traces as a table (cli.py `query`)
-HFAO_PROJECT=claude-code hfao dashboard    # one-shot storage + ingest health
-open http://localhost:7860                 # cockpit: Traces / Live tail tabs
+HFAO_PROJECT=claude-code uv run hfao query 20     # last 20 traces as a table (cli.py `query`)
+HFAO_PROJECT=claude-code uv run hfao dashboard    # one-shot storage + ingest health
 ```
 
 `hfao query` shows trace id, op name (the span name, e.g. `claude_code.interaction`), span
@@ -266,7 +255,7 @@ read tools — the ones relevant here:
 workspace, and every tool enforces workspace→project isolation
 (`packages/hfao/mcp_server/auth.py`, `authorize_project`). There is no CLI command to
 mint a PAT in v1.0.0, and the cockpit's Settings tab only lists keys — issue one from Python
-as in [MCP server](mcp.md#starting-it), start the MCP server the same way, then register
+as in [MCP server](mcp.md#issuing-a-key), then register
 HFAO as an MCP server in your client. Example for a
 second Claude Code instance acting as the "analyst" (remember that the first key you issue also
 closes ingest to exporters without one):

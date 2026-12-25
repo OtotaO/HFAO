@@ -50,9 +50,14 @@ none; without `--project` every enabled policy is processed.
 
 ### Scheduling
 
-`RetentionWorker` wraps `run_once` in a daemon thread with a 24-hour default
-interval. No shipped entrypoint starts it. Until one does, schedule
-`hfao retention run` yourself (cron, a Kubernetes CronJob, …).
+The [background workers](storage.md#background-workers) run a pass when they
+start and then every 24 hours, for all projects with an enabled policy. That is
+safe to repeat: a pass only deletes what is already past its period.
+`hfao retention run` does one pass now. With DuckDB, stop `hfao up` first.
+
+On ClickHouse the worker prunes offloaded bodies only if it sees the directory
+ingest writes to. The Compose overlay shares a volume for that; the Helm chart
+does not ([Storage](storage.md#kubernetes-helm-not-run)).
 
 ## Warm tier
 

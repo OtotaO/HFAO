@@ -82,7 +82,8 @@ The numbers are examples, not anyone's prices. Of the 10,000 input tokens, 8,000
 came from the cache and are charged at the cache rate, the other 2,000 at the
 input rate. Without a cache rate, cached tokens are charged at the input rate.
 If a client reports more cached than input tokens, the two are taken as separate
-counts.
+counts. A client that always counts them separately, as the Anthropic API does,
+is otherwise charged too little (SPEC §16 Q-54, open).
 
 The ingest server reads the file once, at start-up, and does not start if the
 file is missing, is not valid JSON, has an unknown field or a negative rate:
@@ -111,14 +112,13 @@ values are stored as empty strings.
 
 Daily totals are kept when [retention](retention.md) deletes the events. A date
 that is only partly deleted keeps its complete total; events that arrive for it
-later are not added until they outnumber the calls already counted.
+later are not added while they are fewer than the calls already counted, and
+replace the total from then on (SPEC §16 Q-53, open).
 
-!!! warning "On DuckDB the rollup is only as fresh as your last refresh"
-    `hfao.compute.cost.CostRollupWorker` refreshes every 60 seconds, but no
-    shipped entrypoint starts it. Until you call `cost.refresh(backend)` (or
-    run the worker yourself), `cost_daily` is empty, and everything that reads
-    it — `backend.cost_rollup`, the MCP tool `get_cost_by`, the cockpit's
-    Costs tab — returns nothing.
+On DuckDB the [background workers](storage.md#background-workers) in `hfao up`
+refresh the rollup every 60 seconds, so `backend.cost_rollup`, the MCP tool
+`get_cost_by` and the cockpit's Costs tab can be a minute behind. In your own
+scripts call `cost.refresh(backend)`.
 
 ## Example
 

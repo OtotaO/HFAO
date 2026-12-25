@@ -84,7 +84,7 @@ PermissionDeniedError role 'member' lacks permission 'api_key:issue'
   (`HFAO_API_KEY`, role `member` or above) at the same time.
 - To rotate, issue a new key and revoke the old one.
 - There is no CLI command for keys. Issue them from Python, as in
-  [`serve_mcp.py`](mcp.md#starting-it). The cockpit's Settings tab lists keys
+  [`issue_key.py`](mcp.md#issuing-a-key). The cockpit's Settings tab lists keys
   but cannot create or revoke them.
 
 `actor_role` is an argument supplied by the caller. With `actor_key_id` set,
@@ -118,6 +118,12 @@ part of the `default` workspace.
 
 There is no command to change a password or a role, or to list or remove users,
 and login attempts are not limited.
+
+### The first user in a container
+
+A container that serves the cockpit listens on `0.0.0.0`, so it exits and is
+restarted until a user exists. Create the user against the same control plane
+([Storage](storage.md#deployment-shapes) has the Compose and Helm commands).
 
 ## Roles and permissions
 
@@ -161,8 +167,8 @@ The role matrix is a library. Whether it applies depends on the surface:
 
 A fresh install has no keys and no users, so ingest and the cockpit are open.
 Before you expose them, create a cockpit user, issue an API key, and use TLS in
-front of both: HFAO serves plain HTTP. Ingest binds `0.0.0.0` by default, the
-cockpit `127.0.0.1`.
+front of both: HFAO serves plain HTTP. `hfao up` binds `127.0.0.1`, ingest
+included; the standalone `python -m hfao.ingest.server` binds `0.0.0.0`.
 
 Project-level isolation inside the storage layer does hold: read-only SQL is
 rewritten so that a query for one project cannot read another's rows
@@ -181,9 +187,9 @@ Entries are written by:
 - the MCP write tools `score_observation`, `create_subscription` and
   `run_eval`;
 - the cockpit's write functions (create dataset, add a dataset item from a
-  trace, create prompt, move prompt label, launch eval, create annotation
-  queue, create monitor). The actor is the signed-in user, or `cockpit` while
-  login is off;
+  trace, re-run attribution, create prompt, move prompt label, launch eval,
+  create annotation queue, create monitor). The actor is the signed-in user, or
+  `cockpit` while login is off;
 - `hfao user add` (actor `cli`).
 
 SPEC §13.5 asks for "every write" to be audited. Writes made directly through
@@ -209,6 +215,7 @@ organisations.
 On a Hugging Face Space the cockpit shows Gradio's own Hugging Face sign-in
 button instead of the password form. The Hub user name must already exist as an
 HFAO user. This was not tested on a real Space, and it needs `gradio[oauth]`,
-which HFAO does not install.
+which HFAO does not install: without it `hfao up` fails to start there (SPEC §16
+Q-50, open).
 
 SAML is out of scope for v1 (SPEC §13.3).

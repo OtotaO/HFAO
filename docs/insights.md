@@ -150,14 +150,15 @@ logs the "agent dispatcher is not configured" warning to stderr.
 `hfao.compute.anomaly.DEFAULT_PROBES` defines two hourly series over the last
 14 days: `error_rate_per_hour` and `cost_per_hour`. They group by
 `date_trunc('hour', start_time)` and leave out the current hour, which is still
-filling. They run on DuckDB; they were not run on a live ClickHouse. The cost
-series stays at zero for spans ingested over OTLP ([Cost](cost.md)).
+filling. The cost
+series stays at zero while calls are [unpriced](cost.md#where-cost-lives).
 
 ### Scheduling
 
-`AnomalyWorker` runs the engine every 5 minutes by default (minimum 60
-seconds). No shipped entrypoint starts it. As with monitors, run it in your
-own process or call `engine.evaluate` from a scheduler.
+The [background workers](storage.md#background-workers) run the engine every 5
+minutes over all projects, with the default probes and detectors and with
+routing. To add probes of your own, call `engine.evaluate` from a process of
+yours.
 
 ## Routing
 
@@ -193,13 +194,13 @@ Things that are easy to misread:
   service; a `role:` or `user:` id is a label attached to a webhook list, and
   is not checked against the workspace's users or roles.
 - `auto:prompt_owner:<name>` resolves to the actor of the latest
-  `create_prompt_version` audit entry for that prompt, and needs the engine or
-  router call to carry a `workspace_id`. If it cannot be resolved the
-  subscription is skipped.
+  `create_prompt_version` audit entry for that prompt. The engines look up the
+  project's workspace themselves; a direct `route_insight` call must pass
+  `workspace_id`. If it cannot be resolved the subscription is skipped.
 - Failed webhook deliveries are reported, not retried.
 
-Both engines call the router only if you construct them with one
-(`AnomalyEngine(router=…)`, `MonitorEngine(router=…)`).
+The background workers give both engines a router. An engine you construct
+yourself needs one (`AnomalyEngine(router=…)`, `MonitorEngine(router=…)`).
 
 ## Reading and managing
 

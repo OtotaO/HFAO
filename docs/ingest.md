@@ -19,8 +19,8 @@ storage backend.
 !!! note "What was run"
     The mapping examples on this page were executed. The OTLP/HTTP endpoint was
     exercised with the OpenTelemetry SDK's protobuf exporter and with a
-    hand-written JSON request, served by uvicorn as described in
-    [Getting started](getting-started.md#send-real-spans-over-otlp). The
+    hand-written JSON request, against the servers described in
+    [Getting started](getting-started.md#send-spans-over-otlp). The
     acceptance tests also ran against ClickHouse, Postgres and Redis. Presidio was
     not run.
 
@@ -74,11 +74,12 @@ works. With another exporter, set
 | No key, or an invalid or revoked one | 401. A `Bearer hfao_pat_…` value is checked even before keys are required. |
 | Key with the `viewer` role | 403 |
 | Every span is for a project that is unknown or in another workspace | 403. If only some are, the others are stored and `partialSuccess` reports the refused ones. |
-| Control plane unreachable | 503 with `Retry-After: 1` |
+| Control plane unreachable, or silent for 5 seconds | 503 with `Retry-After: 1` |
 
 With a key, the project must already exist in the control plane, and
-`hfao.project_id` must be its **id**, not its slug. `HFAO_PROJECT=default` is
-refused until a project with the id `default` exists.
+`hfao.project_id` must be its **id**, not its slug. The background workers register the
+configured `HFAO_PROJECT` when they start; create others from Python
+(`ControlPlane.create_project_with_id`).
 
 Answers are cached for 5 seconds, so a revoked key works for up to that long.
 Revoking the last live key makes ingest open again. Ingest reads the keys from
@@ -109,8 +110,13 @@ it is retried for about four minutes and then
 [dead-lettered](#buffering-batching-and-backpressure). Records without a trace
 id and span id are reported as rejected.
 
-If a client sends a span again after its messages were merged, the new copy
-replaces the row and the messages are lost.
+If a client sends a span again after its messages were merged, the messages are
+copied to the new version, unless it carries an `input` or `output` of its own.
+
+Messages that wait for their span have a limit of their own. When it is 80% full,
+`/v1/logs` answers 429 and `/v1/traces` goes on. In memory the limit is 100,000
+messages or 256 MiB, with Redis a number of messages. One client's messages
+without a span can thus close `/v1/logs` for everyone for up to four minutes.
 
 ## Which mapping applies
 
@@ -354,7 +360,7 @@ start-up.
 | `aws_key` | `AKIA` + 16 characters | yes |
 | `email` | e-mail addresses | yes |
 | `ssn` | `ddd-dd-dddd` | yes |
-| `cc` | 13–19 digit runs that pass a Luhn check | yes |
+| `cc` | 13–19 digit runs that pass a Luhn check, also next to other numbers | yes |
 | `phone` | E.164 numbers starting with `+` | yes |
 | `ip` | dotted IPv4 | **no** |
 
@@ -412,8 +418,8 @@ unset and a `RedisBuffer` (Redis Streams, stream `hfao:ingest`, consumer group
 - writes events and scores to the backend, retrying after **0.1 s, 0.5 s and
   2 s** on failure;
 - after the last retry, splits the batch and dead-letters only the rows the
-  backend refuses. If the backend cannot be reached, the batch is dead-lettered
-  whole.
+  backend refuses. If the backend cannot be reached, or ClickHouse reports that it
+  is overloaded, read-only or out of space, the batch is dead-lettered whole.
 
 Dead letters are msgpack files under `dead-letter/` next to the DuckDB file for
 `MemoryBuffer`, or the Redis stream `hfao:dlq` for `RedisBuffer`. Once the cause
@@ -425,12 +431,17 @@ $ hfao ingest replay-dlq
 replayed 3 row(s); 0 row(s) and 0 unreadable batch(es) stay dead-lettered
 ```
 
-Rows that fail again stay dead-lettered, and the command then exits 1. With
-DuckDB, stop the ingest server first, and run the command with the same
-`HFAO_DUCKDB_PATH`.
+Rows that fail again stay dead-lettered, and the command then exits 1. Two
+replays at once do no harm. Run it with the same `HFAO_DUCKDB_PATH` and
+`HFAO_REDIS_URL` as ingest. With DuckDB, stop `hfao up` first. With ClickHouse
+and Redis it can run beside ingest; without Redis, stop ingest first, or merged
+messages can be lost.
+
+Splitting a batch has no time limit. On DuckDB a few bad rows can hold the writer
+for minutes, during which clients get 429 (SPEC §16 Q-55, open).
 
 `/v1/traces` and `/v1/logs` return **HTTP 429 with `Retry-After: 1`** when the
-buffer is at least 80% full. `GET /metrics` counts those answers:
+buffer is at least 80% full (in memory: 80,000 of 100,000 rows). `GET /metrics` counts those answers:
 
 ```console
 $ curl -s http://localhost:4318/metrics
@@ -444,8 +455,12 @@ request. The route needs no key, so it shows that name to anyone who can reach
 the port. Each worker process has its own counter: with several, a scrape
 reaches one of them and the value can go down.
 
+On SIGTERM the server stops accepting requests and writes what it has accepted;
+what it cannot write in time is dead-lettered, or stays in Redis for another
+worker. Allow it 40 seconds, as the Compose file and the chart do.
+
 With the in-memory buffer a batch that has been accepted (HTTP 200) but not yet
-flushed is lost if the process dies. With `RedisBuffer` a drained batch is
+flushed is lost if the process is killed. With `RedisBuffer` a drained batch is
 acknowledged only after it has been written or dead-lettered; if the writer
 dies first, the entries stay pending and another writer reclaims them after
 they have been idle for 5 minutes. Delivery is at-least-once, and a re-written
@@ -454,11 +469,17 @@ up to about two seconds after they are accepted.
 
 ## Running the endpoint
 
-`python -m hfao.ingest.server` boots Granian on `HFAO_INGEST_HOST` /
-`HFAO_INGEST_PORT` (default `0.0.0.0:4318`) and builds the backend, buffer and
-writer inside its worker process. It runs one worker per CPU when both
-`HFAO_REDIS_URL` and ClickHouse are configured, and one worker otherwise.
-It runs as a process of its own; `hfao up`
-does not start it ([Known limitations](known-limitations.md#ingest-server-is-a-separate-process)).
-See [Getting started](getting-started.md#send-real-spans-over-otlp) for a
+With DuckDB, `hfao up` serves the endpoint in its own process, because one
+process must own the file. It listens on the cockpit's `--host` (`127.0.0.1` by
+default) and `HFAO_INGEST_PORT`; `HFAO_INGEST_HOST`, if set, takes precedence
+over `--host`.
+
+With ClickHouse, run `python -m hfao.ingest.server`. It boots Granian on
+`HFAO_INGEST_HOST` / `HFAO_INGEST_PORT` (default `0.0.0.0:4318`) and builds the
+backend, buffer and writer inside its worker process. It runs one worker per CPU
+when both `HFAO_REDIS_URL` and ClickHouse are configured, and one worker
+otherwise. It also works alone with DuckDB, but then nothing else can read the
+file while it runs.
+
+See [Getting started](getting-started.md#send-spans-over-otlp) for a
 walkthrough.

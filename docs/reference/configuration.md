@@ -49,23 +49,25 @@ names. The code follows Appendix A.
 
 | Variable | Default | Meaning |
 | :-- | :-- | :-- |
-| `HFAO_INGEST_HOST` | `0.0.0.0` | bind address of the ingest server entry point |
-| `HFAO_INGEST_PORT` | `4318` | port of the ingest server entry point |
+| `HFAO_INGEST_HOST` | `0.0.0.0` | bind address of `python -m hfao.ingest.server`. `hfao up` uses its `--host` for ingest unless this is set. |
+| `HFAO_INGEST_PORT` | `4318` | ingest port, for `python -m hfao.ingest.server` and `hfao up` |
 | `HFAO_INGEST_MAX_BODY_BYTES` | `4194304` (4 MiB) | larger request bodies get HTTP 413 |
 | `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` | `65536` (64 KiB) | `input` / `output` larger than this is [offloaded](../storage.md#body-offload) |
 
-The first two are the bind address of `python -m hfao.ingest.server`.
+The cockpit and MCP ports are options of [`hfao up`](cli.md#hfao-up).
 
 ## Path defaults and fallbacks
 
 The Appendix A defaults point at `/data`, which is right for the container
-images and usually not writable elsewhere. Different entry points react
-differently when a default is left unchanged:
+images and usually not writable elsewhere. When a variable is **not set**,
+`hfao` commands therefore use the working directory. A value you set is always
+used as it is, `/data/…` included.
 
-| Setting left at its default | `hfao` CLI | Cockpit | Ingest app, your own scripts |
-| :-- | :-- | :-- | :-- |
-| `HFAO_DUCKDB_PATH=/data/hfao.duckdb` | uses `./hfao.duckdb` | uses `./hfao.duckdb` | uses `/data/hfao.duckdb` |
-| `HFAO_CONTROL_PLANE_DSN=sqlite:///data/control.db` | uses the DSN as given (all commands, including `hfao migrate`) | uses the DSN as given | uses the DSN as given |
+| Variable not set | `hfao` commands, `hfao up` included | `python -m hfao.ingest.server`, your own scripts |
+| :-- | :-- | :-- |
+| `HFAO_DUCKDB_PATH` | `./hfao.duckdb` | `/data/hfao.duckdb` |
+| `HFAO_BODIES_PATH` | `./hfao-bodies` | `/data/bodies` |
+| `HFAO_CONTROL_PLANE_DSN` | `sqlite:///data/control.db`, that is `./data/control.db` | the same |
 
 In an empty directory with both variables unset, `hfao migrate` printed
 
@@ -77,16 +79,13 @@ path=<cwd>/hfao.duckdb
 
 and created `./hfao.duckdb` and `./data/control.db`.
 
-"The DSN as given" is itself surprising: `sqlite:///data/control.db` has three
-slashes, which means a path **relative to the working directory**
-(`./data/control.db`), not `/data/control.db`. SPEC §6.1 gives the intended
+Note the control plane: `sqlite:///data/control.db` has three slashes, which means
+a path **relative to the working directory**, not `/data/control.db`. SPEC §6.1 gives the intended
 location as `/data/control.db`, and the Compose file uses the four-slash form
 `sqlite:////data/control.db`.
 
-The upshot is that with defaults the CLI and the cockpit share
-`./data/control.db` relative to the working directory, while the container
-images use `/data/control.db`. Avoid the whole question by setting the
-three paths explicitly, as
+To keep the data in one place wherever you start a command, set the three paths,
+as
 [Getting started](../getting-started.md#choose-where-data-lives) does:
 
 ```bash
@@ -108,7 +107,7 @@ this purpose). No judge was run against a real provider for these docs.
   `hfao.ingest.server.create_app`.
 - Batch size, flush interval, retry schedule and the backpressure threshold of
   the ingest writer: constants in `hfao/ingest/server.py`.
-- Worker intervals (cost rollup, monitors, anomalies, retention): constructor
-  arguments of the worker classes.
+- Intervals and limits of the [background workers](../storage.md#background-workers),
+  such as the 10 traces a minute of automatic attribution: constants in the code.
 - Retention periods: per-project policies in the control plane
   ([Retention](../retention.md)).

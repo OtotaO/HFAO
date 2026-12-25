@@ -433,36 +433,37 @@ def _readme_section(heading: str) -> str:
     return text[start : end if end != -1 else len(text)]
 
 
-def test_readme_quickstart_does_not_run_ingest_and_cockpit_on_one_duckdb_at_once() -> None:
-    """The Quickstart ran `hfao up` and `python -m hfao.ingest.server` side by
-    side with no HFAO_DUCKDB_PATH: ingest opened /data/hfao.duckdb (absent on a
-    dev machine), the cockpit fell back to ./hfao.duckdb, and with one shared
-    path the cockpit's per-call connect hits the lock ingest holds. SPEC §6.1,
-    Appendix A; ownership is SPEC §16 Q-25 (pending)."""
-    section = _readme_section("Quickstart")
-    quick = section.split("\n### ", 1)[0]
-    lines = [
-        line.split("#", 1)[0].strip()
-        for block in _code_blocks(quick)
-        for line in block.splitlines()
-    ]
-    lines = [ln for ln in lines if ln]
-    ingest_at = [i for i, ln in enumerate(lines) if "hfao.ingest.server" in ln]
-    up_at = [i for i, ln in enumerate(lines) if re.search(r"\bhfao up\b", ln)]
-    if ingest_at:
-        export_at = [
-            i for i, ln in enumerate(lines) if re.match(r"(export\s+)?HFAO_DUCKDB_PATH=", ln)
+def test_readme_quickstart_starts_one_process() -> None:
+    """§16 Q-25: `hfao up` owns the DuckDB file and serves ingest and MCP too, so
+    the quickstart may start neither beside it."""
+    quick = _readme_section("Quickstart").split("\n### ", 1)[0]
+    code = "\n".join(_code_blocks(quick))
+    assert len(re.findall(r"\bhfao up\b", code)) == 1
+    assert "hfao.ingest.server" not in code
+    assert "serve_mcp" not in code
+
+
+def test_readme_quickstart_programs_compile() -> None:
+    quick = _readme_section("Quickstart")
+    programs = re.findall(r"```python\n(.*?)```", quick, re.DOTALL)
+    assert len(programs) == 2
+    for program in programs:
+        compile(program, "README.md", "exec")
+
+
+def test_container_docs_create_the_first_user_before_compose_up() -> None:
+    """§16 Q-39: without a user the container exits, ingest included."""
+    for page in (README, REPO / "docs" / "storage.md", REPO / "docs" / "DOGFOOD_CLAUDE_CODE.md"):
+        blocks = [
+            b
+            for b in _code_blocks(page.read_text())
+            if re.search(r"^docker compose .*\bup\b", b, re.MULTILINE)
         ]
-        assert export_at and export_at[0] < ingest_at[0], (
-            "README Quickstart starts ingest on the /data default DuckDB path"
-        )
-    if ingest_at and up_at:
-        assert up_at[0] > ingest_at[0], "README Quickstart opens the cockpit while ingest runs"
-        stops = [i for i, ln in enumerate(lines) if re.match(r"kill\b", ln)]
-        assert any(ingest_at[0] < s < up_at[0] for s in stops), (
-            "README Quickstart does not stop ingest before opening the cockpit"
-        )
-    assert "appear in the cockpit within a couple of seconds" not in quick
+        assert blocks, page.name
+        for block in blocks:
+            up_at = re.search(r"^docker compose .*\bup\b", block, re.MULTILINE)
+            assert up_at is not None
+            assert "run --rm cockpit user add" in block[: up_at.start()], page.name
 
 
 def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> str:

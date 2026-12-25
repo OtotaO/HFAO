@@ -11,7 +11,7 @@ model. A few frameworks get a small HFAO helper module on top.
     had none of the framework packages or OpenInference instrumentors
     installed and no model API keys. What was run: `hfao.init()` in that bare
     environment (below), the SDK's own spans end to end
-    ([Getting started](../getting-started.md#send-real-spans-over-otlp)), and
+    ([Getting started](../getting-started.md#send-spans-over-otlp)), and
     the offline example `examples/multi-framework-a2a/app.py`, which simulates
     three frameworks' span shapes without importing them. Everything else on
     this page is a description of the code.
@@ -100,7 +100,7 @@ Quickstarts:
 
     - They assume an OTLP endpoint is already listening on `:4318`. Start one
       as shown in
-      [Getting started](../getting-started.md#send-real-spans-over-otlp).
+      [Getting started](../getting-started.md#send-spans-over-otlp).
     - The Claude Agent SDK and smolagents pages refer to a "replay button" in
       the cockpit. The cockpit has no replay button. Replay is a library
       feature that needs a registered driver.
