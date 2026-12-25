@@ -8,7 +8,8 @@ subset of those into OTel spans; this module layers HFAO-specific
 handling on top so:
 
 - ``HandoffSpan`` → OTel span named ``handoff`` with
-  ``openinference.span.kind=AGENT``, ``agent.name`` = ``from_agent`` and
+  ``openinference.span.kind=AGENT``, ``agent.name`` = ``agent.id`` =
+  ``from_agent`` and
   ``openinference.handoff.target`` = ``to_agent`` → canonical ``AGENT``
   observation with ``handoff_target_agent_id`` set (§4.1, §5.3), which
   Stage-1 static handoff edges read.
@@ -330,11 +331,15 @@ def _iter_attr_fields(
     """
     if variant == "handoff":
         yield ("agent.name", _attr("from_agent"))
+        yield ("agent.id", _attr("from_agent"))
         # §5.3: the OpenInference mapper lifts this attribute into
         # Observation.handoff_target_agent_id.
         yield ("openinference.handoff.target", _first_attr("to_agent", "target_agent"))
     elif kind == "AGENT":
+        # The SDK identifies agents by name only, and Stage 1 resolves a
+        # handoff target by agent id (Q-48).
         yield ("agent.name", _attr("name"))
+        yield ("agent.id", _attr("name"))
     elif variant == "mcp_list_tools":
         yield ("tool.name", _const("mcp.list_tools"))
         yield ("mcp.server", _attr("server"))
