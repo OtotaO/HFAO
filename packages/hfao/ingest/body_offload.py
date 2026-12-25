@@ -61,15 +61,7 @@ class LocalBodyStore:
         field: str,
         body: str,
     ) -> str:
-        safe_project = safe_component(project_id)
-        safe_trace = safe_component(trace_id)
-        safe_obs = safe_component(observation_id)
-        path = (
-            self._root
-            / safe_project
-            / safe_trace
-            / f"{safe_obs}.{field}.json.zst"
-        )
+        path = self._path(project_id, trace_id, observation_id, field)
         path.parent.mkdir(parents=True, exist_ok=True)
         # A codec per call: zstandard objects crash the process when two threads
         # share one, and the event loop and the message merger share this store.
@@ -84,11 +76,27 @@ class LocalBodyStore:
             raise
         return f"file://{path.resolve().as_posix()}"
 
+    def _path(self, project_id: str, trace_id: str, observation_id: str, field: str) -> Path:
+        return (
+            self._root
+            / safe_component(project_id)
+            / safe_component(trace_id)
+            / f"{safe_component(observation_id)}.{field}.json.zst"
+        )
+
     def get(self, uri: str) -> str:
-        if not uri.startswith("file://"):
-            raise ValueError(f"LocalBodyStore cannot read non-file URI: {uri}")
-        path = Path(uri.removeprefix("file://"))
-        return zstandard.ZstdDecompressor().decompress(path.read_bytes()).decode("utf-8")
+        return read_body(uri)
+
+
+def read_body(uri: str) -> str:
+    """The body at a ``file://`` URI that :class:`LocalBodyStore` returned."""
+    if not uri.startswith("file://"):
+        raise ValueError(f"LocalBodyStore cannot read non-file URI: {uri}")
+    return _read(Path(uri.removeprefix("file://")))
+
+
+def _read(path: Path) -> str:
+    return zstandard.ZstdDecompressor().decompress(path.read_bytes()).decode("utf-8")
 
 
 def safe_component(component: str) -> str:
@@ -114,13 +122,16 @@ class BodyOffloader:
         """Read back a body that :meth:`offload` stored."""
         return self._store.get(ref)
 
+    def exceeds(self, body: str) -> bool:
+        return len(body.encode("utf-8")) > self._threshold
+
     def offload(self, obs: Observation) -> Observation:
         input_val = obs.input
         output_val = obs.output
         input_ref = obs.input_ref
         output_ref = obs.output_ref
 
-        if input_val and len(input_val.encode("utf-8")) > self._threshold:
+        if input_val and self.exceeds(input_val):
             input_ref = self._store.put(
                 project_id=obs.project_id,
                 trace_id=obs.trace_id,
@@ -130,7 +141,7 @@ class BodyOffloader:
             )
             input_val = ""
 
-        if output_val and len(output_val.encode("utf-8")) > self._threshold:
+        if output_val and self.exceeds(output_val):
             output_ref = self._store.put(
                 project_id=obs.project_id,
                 trace_id=obs.trace_id,
@@ -153,4 +164,4 @@ _ = Any  # retained for plugin-store subclasses that may widen types
 _ = _KEY_SEP  # reserved for S3-style stores
 
 
-__all__ = ["BodyStore", "LocalBodyStore", "BodyOffloader", "safe_component"]
+__all__ = ["BodyStore", "LocalBodyStore", "BodyOffloader", "read_body", "safe_component"]

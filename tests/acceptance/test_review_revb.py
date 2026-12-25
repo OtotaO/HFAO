@@ -31,7 +31,7 @@ from hfao.ingest.buffer import (
 from hfao.ingest.flush import is_connection_error
 from hfao.ingest.messages import MessageEvent, MessageMerger
 from hfao.ingest.redact import Redactor
-from hfao.ingest.server import IngestWriter, create_app
+from hfao.ingest.server import IngestWriter, create_app, store_batch
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
 from hfao.storage.duckdb_backend import DuckDBBackend
@@ -493,6 +493,43 @@ def test_shutdown_with_a_message_backlog_loses_none(
     }
     assert merged and dead
     assert merged | dead == {f"t{i}" for i in range(200)}
+
+
+@pytest.mark.parametrize("size", [10, 5_000])
+def test_a_span_sent_again_keeps_its_merged_messages(
+    backend: StorageBackend, tmp_path: Path, project: str, quick: None, size: int
+) -> None:
+    text = "x" * size  # inline, or offloaded
+    with _Stack(backend, MemoryBuffer(), tmp_path) as s:
+        s.writer.start()
+        s.post("/v1/traces", _traces(project))
+        s.post("/v1/logs", _logs(project, text))
+        s.post("/v1/logs", _logs(project, "bye", event="gen_ai.choice"))
+        _wait(lambda: s.contents(project) == [text] and s.contents(project, "output") == ["bye"])
+        time.sleep(0.3)  # confirmed and forgotten
+        s.post("/v1/traces", _traces(project, **{"gen_ai.request.model": "second"}))
+        _wait(lambda: (row := s.row(project)) is not None and row.model == "second")
+        assert (s.contents(project), s.contents(project, "output")) == ([text], ["bye"])
+        # What the newer copy carries itself still wins, field by field.
+        own = json.dumps([{"role": "user", "content": "own"}])
+        s.post("/v1/traces", _traces(project, **{"gen_ai.input.messages": own}))
+        _wait(lambda: s.contents(project) == ["own"])
+        assert s.contents(project, "output") == ["bye"]
+
+
+def test_a_replayed_span_keeps_the_merged_messages(
+    backend: StorageBackend, tmp_path: Path, project: str
+) -> None:
+    offloader = BodyOffloader(LocalBodyStore(tmp_path), threshold_bytes=65_536)
+    v1 = _obs(1, project=project, event_version=16)
+    backend.write_events([v1])
+    none = store_batch(backend, offloader, ([], [], [_message(project, "t1")]))
+    assert none == ([], [], [])
+    v2 = msgspec.structs.replace(v1, event_version=32, model="second")
+    assert store_batch(backend, offloader, ([v2], [], [])) == ([], [], [])
+    [row] = backend.get_trace(project, "t1")
+    assert row.model == "second"
+    assert json.loads(row.input or "")[0]["content"] == "hi"
 
 
 def test_messages_without_a_parent_do_not_hold_up_spans(

@@ -6,8 +6,9 @@ its ``output``. Records and spans arrive in separate requests, in any order and
 possibly in different processes, so :class:`MessageMerger` works on stored rows:
 it reads the parent, adds the messages the row lacks and writes it back, under a
 lock that all workers share. A message is finished only when a later read finds
-it in the stored row; until then the merge is repeated, which also repairs a lost
-race against a newer copy of the span.
+it in the stored row; until then the merge is repeated. A newer copy of the span
+that arrives afterwards takes the merged messages over
+(:func:`write_observations`).
 
 The merged body is a JSON list of messages. Each one names the log event it came
 from (``event_name``, ``timestamp``), which tells a body built here, which may be
@@ -27,8 +28,9 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
+import zstandard
 
-from hfao.ingest.body_offload import BodyOffloader
+from hfao.ingest.body_offload import BodyOffloader, read_body
 from hfao.ingest.flush import store_rows
 from hfao.ingest.normalize import rewrite_version
 from hfao.schema.events import Observation
@@ -183,6 +185,59 @@ def _merge_group(
         if id(obs) not in refused:
             for i in idxs:
                 results[i] = "written"
+
+
+def write_observations(
+    backend: StorageBackend, merge_lock: MergeLock, observations: list[Observation]
+) -> None:
+    """Store span copies as received, keeping the messages merged into older ones.
+
+    A client that sends a span again does not send its messages again, and the
+    copy hides the row that has them. Copies of stored spans are written under
+    the merge lock, so that no merge gets between the lookup and the write.
+    """
+    bare = [o for o in observations if not _has(o, "input") or not _has(o, "output")]
+    known = {_key(o) for o in _lookup(backend, bare)}
+    again = [o for o in observations if _key(o) in known]
+    fresh = [o for o in observations if _key(o) not in known] if again else observations
+    if fresh:
+        backend.write_events(fresh)
+    if not again:
+        return
+    with merge_lock():
+        stored = {_key(o): o for o in _lookup(backend, again)}
+        backend.write_events([_with_messages_of(o, stored.get(_key(o))) for o in again])
+
+
+def _lookup(backend: StorageBackend, observations: list[Observation]) -> list[Observation]:
+    if not observations:
+        return []
+    starts = [_utc(o.start_time) for o in observations]
+    return backend.get_observations(
+        {_key(o) for o in observations}, started=(min(starts), max(starts))
+    )
+
+
+def _with_messages_of(obs: Observation, older: Observation | None) -> Observation:
+    if older is None or older.event_version >= obs.event_version:
+        return obs
+    kept: dict[str, Any] = {}
+    for field in ("input", "output"):
+        if _has(obs, field):
+            continue
+        text, ref = getattr(older, field), getattr(older, f"{field}_ref")
+        try:
+            body = text or (read_body(ref) if ref else "")
+        except (OSError, ValueError, zstandard.ZstdError) as e:
+            log.warning("cannot read %s to keep its messages: %s", ref, e)
+            continue
+        if _parse_merged(body) is not None:
+            kept.update({field: text, f"{field}_ref": ref})
+    return msgspec.structs.replace(obs, **kept) if kept else obs
+
+
+def _has(obs: Observation, field: str) -> bool:
+    return bool(getattr(obs, field) or getattr(obs, f"{field}_ref"))
 
 
 def _key(obs: Observation) -> tuple[str, str, str]:
@@ -381,4 +436,5 @@ __all__ = [
     "merge_events",
     "message_body",
     "store_messages",
+    "write_observations",
 ]

@@ -30,6 +30,7 @@ import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,7 @@ from hfao.ingest.messages import (
     MessageMerger,
     message_body,
     store_messages,
+    write_observations,
 )
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_log_spans, parse_traces
@@ -80,6 +82,7 @@ class IngestWriter:
     def __init__(self, backend: StorageBackend, buffer: IngestBuffer) -> None:
         self._backend = backend
         self._buffer = buffer
+        self._write_events = partial(write_observations, backend, buffer.merge_lock)
         self._stop = threading.Event()
         # Set by stop(): from then on batches are dead-lettered as they are, not
         # split or stored, so that the thread is not abandoned mid-write.
@@ -148,7 +151,7 @@ class IngestWriter:
                 time.sleep(delay)
             try:
                 if observations:
-                    self._backend.write_events(observations)
+                    self._write_events(observations)
                     observations = []
                 if scores:
                     self._backend.write_scores(scores)
@@ -179,7 +182,7 @@ class IngestWriter:
         if not observations:
             return [], bisect_rows(write_scores, scores, deadline=deadline)
         # The events failed the batch; the scores were never tried.
-        refused = bisect_rows(self._backend.write_events, observations, deadline=deadline)
+        refused = bisect_rows(self._write_events, observations, deadline=deadline)
         return refused, store_rows(write_scores, scores)
 
 
@@ -588,7 +591,7 @@ def store_batch(
     Messages go last: their parent observation may be in the same batch.
     """
     observations, scores, messages = rows
-    refused_obs = store_rows(backend.write_events, observations)
+    refused_obs = store_rows(partial(write_observations, backend, merge_lock), observations)
     refused_scores = store_rows(backend.write_scores, scores)
     unmerged: list[MessageEvent] = []
     for start in range(0, len(messages), MERGE_GROUP):
