@@ -79,6 +79,8 @@ _BATCH_MAX_AGE_S = 2.0
 _UNAVAILABLE_WAIT_S = 1.0
 _RETRY_DELAYS_S = (0.1, 0.5, 2.0)
 _STOP_DRAIN_DEADLINE_S = 10.0
+# How long a request waits for its turn at Redis: as long as for an answer.
+_REQUEST_TURN_S = 5.0
 _GC_THRESHOLD = (50_000, 20, 20)
 
 
@@ -246,6 +248,8 @@ class _RequestBuffer:
     Calls to a buffer server may wait, so they run in a thread. There is one
     thread: nothing gets between the check and the put, and requests that
     queued up while Redis was silent are refused right after the first one.
+    Behind a Redis that is merely slow, a request whose turn comes too late is
+    refused as well (§16 Q-58), before anything of it is stored.
     """
 
     def __init__(self, buffer: IngestBuffer) -> None:
@@ -271,7 +275,14 @@ class _RequestBuffer:
     async def _call(self, call: Callable[[], T]) -> T:
         if self._thread is None:
             return call()
-        return await asyncio.get_running_loop().run_in_executor(self._thread, call)
+        turn_ends = time.monotonic() + _REQUEST_TURN_S
+
+        def in_turn() -> T:
+            if time.monotonic() > turn_ends:
+                raise BufferUnavailableError("Redis answers too slowly")
+            return call()
+
+        return await asyncio.get_running_loop().run_in_executor(self._thread, in_turn)
 
     def _full(self, messages: bool) -> bool:
         return self._buffer.near_full() or (messages and self._buffer.messages_near_full())
