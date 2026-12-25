@@ -53,8 +53,10 @@ class StorageBackend(Protocol):
         quiet_since: datetime,
         stalled_since: datetime,
         limit: int,
-    ) -> list[str]:
+    ) -> dict[str, int]:
         """Recent failing traces without causal edges, newest first (§8.1, Q-28).
+
+        Each comes with its number of spans, which tells when it has grown.
 
         A trace qualifies when a span started at or after ``since``, and a
         span has status ``error`` or a ``success`` score is below 0.5. It must

@@ -276,9 +276,9 @@ class DuckDBBackend:
         quiet_since: datetime,
         stalled_since: datetime,
         limit: int,
-    ) -> list[str]:
+    ) -> dict[str, int]:
         sql = """
-        SELECT trace_id
+        SELECT trace_id, count(DISTINCT observation_id)
         FROM events
         WHERE project_id = $p AND start_time >= $since AND trace_id IN (
             SELECT trace_id FROM events
@@ -313,7 +313,7 @@ class DuckDBBackend:
             "n": limit,
         }
         with self._query():
-            return [str(r[0]) for r in self._con.execute(sql, params).fetchall()]
+            return {str(r[0]): int(r[1]) for r in self._con.execute(sql, params).fetchall()}
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         with self._query():

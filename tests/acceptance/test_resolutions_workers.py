@@ -128,13 +128,14 @@ def _family(trace: str, **kw: Any) -> list[Observation]:
 
 
 def _failures(b: StorageBackend, project: str = "p1", limit: int = 50) -> list[str]:
-    return b.unattributed_failures(
+    found = b.unattributed_failures(
         project,
         since=_NOW - timedelta(hours=24),
         quiet_since=_NOW - timedelta(seconds=60),
         stalled_since=_NOW - timedelta(minutes=10),
         limit=limit,
     )
+    return list(found)
 
 
 # --------------------------------------------------------------------------- #

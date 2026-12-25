@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import socket
 import threading
 import time
-from collections.abc import Callable
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import duckdb
+import hfao.compute.worker as worker_mod
 import hfao.ingest.buffer as buffer_mod
 import hfao.ingest.server as server_mod
 import hfao.storage.duckdb_backend as duckdb_mod
@@ -21,12 +24,15 @@ import msgspec
 import pytest
 from hfao import services
 from hfao.compute.monitor import MonitorEngine, MonitorWorker
+from hfao.compute.worker import CausalAttributionWorker
 from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import MemoryBuffer, file_dead_letters
 from hfao.ingest.messages import MessageEvent, MessageMerger
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
+from hfao.storage import StorageBackend
+from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
 from starlette.testclient import TestClient
@@ -349,7 +355,68 @@ def test_an_alert_interrupted_during_delivery_is_on_record(control_dsn: str) -> 
     assert json.loads(alert["channels_notified"]) == ["http://a/"]
     assert json.loads(alert["delivery_errors"]) == ["http://b/: HTTP 500"]
     [first] = {name for name, _ in sent}
-    evaluated = {m["name"] for m in control.list_monitors(project_id="p1") if m["last_evaluated_at"]}
+    monitors = control.list_monitors(project_id="p1")
+    evaluated = {m["name"] for m in monitors if m["last_evaluated_at"]}
     assert evaluated == {first}
     db.close()
+    control.close()
+
+
+# --------------------------------------------------------------------------- #
+# §8.1, Q-28: spans that arrive after a trace was looked at
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(params=["duckdb", "clickhouse"])
+def storage_backend(request: pytest.FixtureRequest) -> Iterator[StorageBackend]:
+    dsn = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
+    if request.param == "clickhouse":
+        if not dsn:
+            pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+        admin: Any = ClickHouseBackend(dsn)
+        admin._client.command("DROP DATABASE IF EXISTS hfao_review2 SYNC")
+        admin._client.command("CREATE DATABASE hfao_review2")
+        admin.close()
+        dsn = urlsplit(dsn)._replace(path="/hfao_review2").geturl()
+    b: StorageBackend = ClickHouseBackend(dsn) if dsn and request.param == "clickhouse" else (
+        DuckDBBackend(":memory:")
+    )
+    b.init_schema()
+    yield b
+    b.close()
+
+
+def test_a_trace_without_edges_is_tried_again_when_it_grows(
+    storage_backend: StorageBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+    control.init_schema()
+    control.ensure_project("p1")
+    calls: list[str] = []
+    real = worker_mod.attribute_failure
+
+    def spy(*a: Any, **kw: Any) -> Any:
+        calls.append(kw["trace_id"])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(worker_mod, "attribute_failure", spy)
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    worker = CausalAttributionWorker(storage_backend, control, HFAOConfig())
+    stored = _NOW - timedelta(minutes=5)
+    root = msgspec.structs.replace(_obs(), status="error", start_time=stored, ingested_at=stored)
+    storage_backend.write_events([root])
+    worker.tick()
+    # The same span again is no reason to pay for another attempt.
+    storage_backend.write_events([msgspec.structs.replace(root, event_version=2)])
+    worker.tick()
+    assert calls == ["t1"]
+    assert storage_backend.get_causal_edges("p1", "t1") == []
+
+    late = msgspec.structs.replace(root, observation_id="late", parent_observation_id="root")
+    storage_backend.write_events([late])
+    worker.tick()
+    worker.tick()
+    assert calls == ["t1", "t1"]
+    assert storage_backend.get_causal_edges("p1", "t1")
     control.close()

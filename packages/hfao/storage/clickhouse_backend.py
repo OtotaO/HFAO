@@ -242,7 +242,7 @@ class ClickHouseBackend:
         quiet_since: datetime,
         stalled_since: datetime,
         limit: int,
-    ) -> list[str]:
+    ) -> dict[str, int]:
         failed = """
             SELECT trace_id FROM events
             WHERE project_id = %(p)s AND status = 'error'
@@ -253,7 +253,7 @@ class ClickHouseBackend:
               AND timestamp >= toDateTime64(%(since)s, 3, 'UTC')
         """
         sql = f"""
-        SELECT trace_id
+        SELECT trace_id, uniqExact(observation_id)
         FROM events
         WHERE project_id = %(p)s
           AND start_time >= toDateTime64(%(since)s, 3, 'UTC')
@@ -282,7 +282,7 @@ class ClickHouseBackend:
         }
         with self._lock:
             rows = self._client.query(sql, parameters=params).result_rows
-        return [str(r[0]) for r in rows]
+        return {str(r[0]): int(r[1]) for r in rows}
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         sql = (

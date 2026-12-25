@@ -69,8 +69,9 @@ class CausalAttributionWorker(PeriodicWorker):
     """Runs §8.1 attribution on recent failing traces that have no edges.
 
     A trace may yield no edges (a single span and no judge), so which ones
-    were tried is remembered in memory: such a trace is tried again only after
-    a restart, while it is still recent. Storage errors are retried, up to
+    were tried is remembered in memory: such a trace is tried again only when
+    more of its spans have arrived, or after a restart while it is still
+    recent. Storage errors are retried, up to
     three attempts; a failed judge call is not, use the cockpit's button.
     """
 
@@ -86,7 +87,8 @@ class CausalAttributionWorker(PeriodicWorker):
         self._backend = backend
         self._control = control
         self._config = config
-        self._attempts: OrderedDict[tuple[str, str], int] = OrderedDict()
+        # Trace -> (attempts, spans it had then).
+        self._attempts: OrderedDict[tuple[str, str], tuple[int, int]] = OrderedDict()
         self._turn = 0
 
     def tick(self) -> None:
@@ -98,16 +100,16 @@ class CausalAttributionWorker(PeriodicWorker):
         self._turn += CAUSAL_BATCH
         tried = Counter(project_id for project_id, _ in self._attempts)
         pending = [
-            [(p, trace_id) for trace_id in self._pending(p, tried[p])]
+            [(p, trace_id, spans) for trace_id, spans in self._pending(p, tried[p])]
             for p in projects[first:] + projects[:first]
         ]
         batch = [t for t in chain.from_iterable(zip_longest(*pending)) if t is not None]
-        for project_id, trace_id in batch[:CAUSAL_BATCH]:
+        for project_id, trace_id, spans in batch[:CAUSAL_BATCH]:
             if self._stop.is_set():
                 return
-            self._attribute(project_id, trace_id)
+            self._attribute(project_id, trace_id, spans)
 
-    def _pending(self, project_id: str, tried: int) -> list[str]:
+    def _pending(self, project_id: str, tried: int) -> list[tuple[str, int]]:
         now = datetime.now(timezone.utc)
         try:
             found = self._backend.unattributed_failures(
@@ -121,11 +123,21 @@ class CausalAttributionWorker(PeriodicWorker):
         except Exception:  # noqa: BLE001 — the other projects still run
             log.exception("causal scan of project %s failed; will retry", project_id)
             return []
-        return [t for t in found if self._attempts.get((project_id, t), 0) < _MAX_ATTEMPTS]
+        return [
+            (t, spans)
+            for t, spans in found.items()
+            if self._attempts_at((project_id, t), spans) < _MAX_ATTEMPTS
+        ]
 
-    def _attribute(self, project_id: str, trace_id: str) -> None:
+    def _attempts_at(self, key: tuple[str, str], spans: int) -> int:
+        """How often the trace was tried with all of its present spans."""
+        attempts, seen = self._attempts.get(key, (0, 0))
+        return attempts if spans <= seen else 0
+
+    def _attribute(self, project_id: str, trace_id: str, spans: int) -> None:
         key = (project_id, trace_id)
-        self._attempts[key] = self._attempts.get(key, 0) + 1
+        self._attempts[key] = (self._attempts_at(key, spans) + 1, spans)
+        self._attempts.move_to_end(key)
         if len(self._attempts) > _TRIED_MAX:
             self._attempts.popitem(last=False)
         try:
@@ -135,7 +147,7 @@ class CausalAttributionWorker(PeriodicWorker):
         except Exception:  # noqa: BLE001 — the other traces still run
             log.exception("attribution of trace %s (%s) failed", trace_id, project_id)
             return
-        self._attempts[key] = _MAX_ATTEMPTS
+        self._attempts[key] = (_MAX_ATTEMPTS, spans)
         log.info("attributed trace %s (%s): %d edge(s)", trace_id, project_id, len(result.edges))
 
 
