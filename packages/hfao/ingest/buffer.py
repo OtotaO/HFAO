@@ -407,11 +407,25 @@ class RedisBuffer:
         self._ensure_group(self._message_stream)
 
     def _ensure_group(self, stream: str) -> None:
+        # From the start: whatever a stream without a group holds was accepted
+        # and never read (what was read and stored is deleted).
         try:
-            self._client.xgroup_create(stream, self._group, id="$", mkstream=True)
+            self._client.xgroup_create(stream, self._group, id="0", mkstream=True)
         except Exception as e:  # noqa: BLE001
             if "BUSYGROUP" not in str(e):
                 raise
+
+    def _group_command(self, stream: str, command: Callable[[], Any]) -> Any:
+        """Run a command that needs the group, which a Redis restarted without
+        its data no longer has (a later XADD recreates only the stream)."""
+        try:
+            return command()
+        except Exception as e:  # noqa: BLE001
+            if "NOGROUP" not in str(e):
+                raise
+        log.warning("Redis has lost the consumer group of %s; creating it again", stream)
+        self._ensure_group(stream)
+        return command()
 
     def near_full(self) -> bool:
         return self._over_limit(self._stream)
@@ -438,16 +452,20 @@ class RedisBuffer:
         for payload, _n in _encode_chunks(observations, scores):
             self._client.xadd(self._stream, {"payload": payload})
 
+    def _read_group(
+        self, stream: str, start_id: bytes | str, *, count: int, block: int | None = None
+    ) -> Any:
+        return self._group_command(
+            stream,
+            lambda: self._client.xreadgroup(
+                self._group, self._consumer, {stream: start_id}, count=count, block=block
+            ),
+        )
+
     def _read_one(
         self, start_id: bytes | str, block_ms: int | None
     ) -> tuple[bytes, Any] | None:
-        resp: Any = self._client.xreadgroup(
-            self._group,
-            self._consumer,
-            {self._stream: start_id},
-            count=1,
-            block=block_ms,
-        )
+        resp = self._read_group(self._stream, start_id, count=1, block=block_ms)
         streams: list[Any] = list(resp or [])
         for stream_entry in streams:
             entries: list[Any] = list(stream_entry[1])
@@ -542,9 +560,7 @@ class RedisBuffer:
         if now >= self._next_message_claim:
             self._next_message_claim = now + _CLAIM_INTERVAL_S
             entries.extend(self._reclaim(self._message_stream))
-        resp: Any = self._client.xreadgroup(
-            self._group, self._consumer, {self._message_stream: ">"}, count=_MESSAGES_PER_TAKE
-        )
+        resp = self._read_group(self._message_stream, ">", count=_MESSAGES_PER_TAKE)
         for stream_entry in list(resp or []):
             entries.extend(stream_entry[1])
         out: list[tuple[object, MessageEvent]] = []
@@ -596,8 +612,9 @@ class RedisBuffer:
         claimed: list[Any] = []
         start_cursor: Any = "0-0"
         cursor: Any = start_cursor
-        while True:
-            resp: Any = self._client.xautoclaim(
+
+        def claim() -> Any:
+            return self._client.xautoclaim(
                 stream,
                 self._group,
                 self._consumer,
@@ -606,6 +623,9 @@ class RedisBuffer:
                 count=100,
                 justid=False,
             )
+
+        while True:
+            resp = self._group_command(stream, claim)
             # [next_cursor, claimed_entries, deleted_ids]
             parts: list[Any] = list(resp or [])
             if not parts:

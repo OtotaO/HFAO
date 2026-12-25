@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import msgspec
 import pytest
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
+from hfao.ingest.buffer import RedisBuffer
 from hfao.ingest.messages import MessageEvent
 from hfao.ingest.server import store_batch
 from hfao.schema.events import Observation
@@ -84,6 +86,21 @@ def offloader(tmp_path: Path) -> BodyOffloader:
     return BodyOffloader(LocalBodyStore(tmp_path / "bodies"), threshold_bytes=2_000)
 
 
+@pytest.fixture
+def workers(project: str) -> Iterator[tuple[Callable[[], RedisBuffer], dict[str, str], Any]]:
+    """Makes a buffer per worker, on streams of this test's own."""
+    url = os.environ.get("HFAO_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("HFAO_TEST_REDIS_URL not set")
+    import redis
+
+    client: Any = redis.Redis.from_url(url)
+    streams = {k: f"{project}:{k}" for k in ("stream", "message_stream", "dlq_stream")}
+    yield partial(RedisBuffer, url, **streams), streams, client
+    client.delete(*client.keys(f"{project}:*"))
+    client.close()
+
+
 # --------------------------------------------------------------------------
 # §7.4, Q-23 — copies of a span that has merged messages
 # --------------------------------------------------------------------------
@@ -129,3 +146,27 @@ def test_a_batch_delivered_twice_keeps_the_merged_messages(
         assert store_batch(backend, offloader, ([copy], [], [])) == _NONE_LEFT
         [row] = backend.get_trace(project, "t1")
         assert (row.model, _contents(row)) == ("second", ["hi"])
+
+
+# --------------------------------------------------------------------------
+# §7.2 — the Redis buffer
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("restarted", ["redis", "redis and ingest"])
+def test_what_arrives_after_redis_lost_its_data_is_read(
+    workers: tuple[Callable[[], RedisBuffer], dict[str, str], Any], restarted: str
+) -> None:
+    worker, streams, client = workers
+    buf = worker()
+    client.delete(*streams.values())  # what a restart without persistence leaves
+    buf.put([_obs("p")], [])
+    buf.put_messages([_message("p")])
+    if restarted == "redis and ingest":
+        buf = worker()
+    observations, _ = buf.drain(timeout=0.05)
+    buf.commit()
+    taken = buf.take_messages()
+    buf.ack_messages([token for token, _ in taken])
+    assert (len(observations), len(taken)) == (1, 1)
+    assert [client.xlen(s) for s in streams.values()] == [0, 0, 0]
