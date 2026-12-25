@@ -448,7 +448,9 @@ hfao/
 
 │   ├── langgraph-rag/
 
-│   └── multi-framework-a2a/             \# the marquee causal-attribution demo
+│   ├── multi-framework-a2a/             \# the marquee causal-attribution demo
+
+│   └── experiment-prompt-bake-off/
 
 ├── tests/
 
@@ -1890,7 +1892,7 @@ async def get\_trace(project: str, trace\_id: str) \-\> TraceDetail:
 
 async def search\_traces(project: str, query: str, limit: int \= 25\) \-\> list\[TraceSummary\]:
 
-    """Semantic \+ keyword search over input/output bodies."""
+    """Keyword search over input/output bodies."""
 
 @mcp.tool()
 
@@ -2146,11 +2148,11 @@ hfao.init(project="my-project")   \# auto-detects installed instrumentations
 
 import hfao
 
-from smolagents import CodeAgent, HfApiModel
+from smolagents import CodeAgent, InferenceClientModel
 
 hfao.init(project="smol-demo")
 
-agent \= CodeAgent(model=HfApiModel(), tools=\[\])
+agent \= CodeAgent(model=InferenceClientModel(), tools=\[\])
 
 with hfao.session(user\_id="alice"):
 
@@ -2201,7 +2203,7 @@ Roles: `owner`, `admin`, `member`, `viewer`. Permissions: project CRUD, prompt w
 ### 13.3 SSO
 
 - HF OAuth (Spaces): always available via `gr.LoginButton`.
-- Generic OIDC: env-driven (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`).
+- Generic OIDC: env-driven (`HFAO_OIDC_ISSUER_URL`, `HFAO_OIDC_CLIENT_ID`, `HFAO_OIDC_CLIENT_SECRET`).
 - SAML: enterprise-only (Phase 2+).
 
 ### 13.4 API tokens
@@ -2478,6 +2480,33 @@ Three milestones, each ends with a tagged release.
   - **(f)** MCP gets `list_subscriptions(project)` and gated `create_subscription(project, ...)` write tools.
   - **(g)** Cockpit Settings tab gains a Subscriptions sub-section (additive — §10.1 single-file rule preserved).
   - **(h)** The Q-19 resolution itself counts as the §3 layout amendment — `compute/routing.py` and `schema/subscriptions.py` are now allowed inside the listed tree.
+- **Q-22 resolved (2026-12-25)** — Greenlight the proposed default. Ingest enforces API keys once one exists; an unknown project id in an authenticated request is rejected, per the sub-question's proposal. *Rationale:* closes cross-tenant writes without breaking a fresh local start.
+- **Q-23 resolved (2026-12-25)** — Greenlight the proposed default. Message log events are merged into their span. *Rationale:* emitters that log messages separately currently lose them.
+- **Q-24 resolved (2026-12-25)** — Greenlight the proposed default. Hand-rolled counter at `GET /metrics`; one worker unless Redis and ClickHouse are both in use. *Rationale:* no new dependency, and no second process on a single-owner store.
+- **Q-25 resolved (2026-12-25)** — Greenlight the proposed default. One process owns the DuckDB file. *Rationale:* DuckDB's lock allows nothing else.
+- **Q-26 resolved (2026-12-25)** — Greenlight the proposed default. psycopg 3 as the optional extra `hfao[postgres]`; this names the driver §15.3 rule 7 asks to justify. *Rationale:* the shipped multi-container shapes need it to start.
+- **Q-27 resolved (2026-12-25)** — Greenlight the proposed default. All three parts as proposed. *Rationale:* both backends must report the same scores and costs.
+- **Q-28 resolved (2026-12-25)** — Greenlight the proposed default. `hfao worker` and `CausalAttributionWorker` as proposed; the new command and class count as the §3 layout amendment. *Rationale:* monitors, insights and attribution never ran outside tests.
+- **Q-29 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a skipped stage is honest, a stub hypothesis is not.
+- **Q-30 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* what is returned and what is stored agree, with no migration.
+- **Q-31 resolved (2026-12-25)** — Greenlight as proposed, including the `StorageBackend` addition. *Rationale:* stale hypotheses must not sit beside new ones.
+- **Q-32 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a tool that writes scores is a write tool.
+- **Q-33 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_WEBHOOK_ALLOW_PRIVATE` (default `false`) joins Appendix A. *Rationale:* safe by default, with an opt-in for in-cluster receivers.
+- **Q-34 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* rejecting an address beats failing silently at send time.
+- **Q-35 resolved (2026-12-25)** — Greenlight the proposed default. Deferred to post-v1.0.0 as proposed; `HFAO_OIDC_*` is canonical. *Rationale:* the membership model it needs is not specified.
+- **Q-36 resolved (2026-12-25)** — Greenlight the proposed default. Keyword search only in v1; the §9.2 wording is amended with this entry. *Rationale:* no model or store is chosen.
+- **Q-37 resolved (2026-12-25)** — Greenlight the proposed default. The gates mean what `tests/perf/` implements. *Rationale:* measurable as written.
+- **Q-38 resolved (2026-12-25)** — Greenlight the proposed default. §12.3 and §3 are amended with this entry. *Rationale:* the old class no longer exists.
+- **Q-39 resolved (2026-12-25)** — Greenlight as proposed; the `users` table is a control-plane addition. *Rationale:* no new dependency, and local use stays open.
+- **Q-40 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* completes Q-16 without letting `_meta` override the authenticated project.
+- **Q-41 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a trace summary must describe the trace.
+- **Q-42 resolved (2026-12-25)** — Greenlight as proposed; `run_state` stays opt-in. *Rationale:* replay cannot run on real traffic without it.
+- **Q-43 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_PRICES_PATH` (optional, unset) joins Appendix A. *Rationale:* real costs, and never silently stale prices.
+- **Q-44 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* one bad row must not cost ten thousand good ones.
+- **Q-45 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* names the flag §5.3 already requires.
+- **Q-46 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* gives the documented variable a meaning.
+- **Q-47 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* matches what hive-partition readers decode.
+- **Q-48 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* the name is the SDK's only identifier.
 
 ### 16.2 Q-10a draft — Experiment schema proposal block
 
@@ -2671,7 +2700,11 @@ HFAO\_OIDC\_CLIENT\_ID    optional
 
 HFAO\_OIDC\_CLIENT\_SECRET optional
 
-HFAO\_REDACTION\_PROFILE default: standard
+HFAO\_REDACTION\_PROFILE default: standard                (off | standard | strict)
+
+HFAO\_WEBHOOK\_ALLOW\_PRIVATE default: false             (Q-33)
+
+HFAO\_PRICES\_PATH       optional                        (JSON price file, Q-43)
 
 OTEL\_SEMCONV\_STABILITY\_OPT\_IN  recommended: gen\_ai\_latest\_experimental
 
