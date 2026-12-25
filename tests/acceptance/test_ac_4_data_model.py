@@ -163,7 +163,7 @@ def test_clickhouse_ddl_applies_clean(ch: Any) -> None:  # noqa: ANN401
             "SELECT name FROM system.tables WHERE database = currentDatabase()"
         ).result_rows
     }
-    assert {"events", "scores", "causal_edges", "cost_daily"} <= names
+    assert {"events", "scores", "causal_edges", "cost_daily_mv"} <= names
 
 
 def test_parquet_schema_matches_struct(tmp_path: Path) -> None:
