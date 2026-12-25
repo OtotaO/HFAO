@@ -189,21 +189,29 @@ class ClickHouseBackend:
     _client: Any
 
     def __init__(self, dsn: str) -> None:
-        import clickhouse_connect  # noqa: PLC0415
-
         self._dsn = dsn
         self._lock = threading.RLock()
-        params = parse_dsn(dsn)
-        self._database: str = str(params["database"])
+        self._database: str = str(parse_dsn(dsn)["database"])
+        self._client = self._connect()
+
+    def _connect(self, **options: Any) -> Any:
+        import clickhouse_connect  # noqa: PLC0415
+
+        params = parse_dsn(self._dsn)
         # clickhouse-connect stubs leave **kwargs as Unknown; widen here.
-        self._client = clickhouse_connect.get_client(  # pyright: ignore[reportUnknownMemberType]
+        client: Any = clickhouse_connect.get_client(  # pyright: ignore[reportUnknownMemberType]
             host=params["host"],
             port=params["port"],
             username=params["username"],
             password=params["password"],
             database=params["database"],
             secure=params["secure"],
+            **options,
         )
+        # The server refuses every statement of a session while one runs, also
+        # one whose caller has given up. Nothing here needs a session.
+        client.params.pop("session_id", None)
+        return client
 
     def close(self) -> None:
         with self._lock:
@@ -665,7 +673,6 @@ class ClickHouseBackend:
         method exists to satisfy the :class:`StorageBackend` protocol and to
         let cross-backend workers call it without branching."""
         try:
-            # The client refuses concurrent queries, whoever sent them.
             with self._lock:
                 row = self._client.query("SELECT count() FROM cost_daily_mv").result_rows
             return int(row[0][0]) if row else 0

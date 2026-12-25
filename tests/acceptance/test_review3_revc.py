@@ -17,13 +17,16 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 from hfao.compute.causal.static import shares_substring, stage1_static
 from hfao.compute.worker import ProjectRegistrar
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
+from hfao.storage.clickhouse_backend import ClickHouseBackend, parse_dsn
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+from urllib3.util.timeout import Timeout
 
 _CH_DSN = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
 _PG_DSN = os.environ.get("HFAO_TEST_POSTGRES_DSN")
@@ -150,3 +153,54 @@ def test_matches_are_found_among_many_near_matches() -> None:
     for n in range(longest - 1, longest + 2):
         assert shares_substring(a, b, n) is (n <= longest)
     assert shares_substring(a, b + a[-40:], 36)
+
+
+# --------------------------------------------------------------------------- #
+# §6.4, Q-53: ClickHouse
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def ch() -> Iterator[ClickHouseBackend]:
+    if not _CH_DSN:
+        pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+    name = f"{parse_dsn(_CH_DSN)['database']}_review3_revc"
+    admin = ClickHouseBackend(_CH_DSN)
+    _run(admin, f"DROP DATABASE IF EXISTS `{name}` SYNC")
+    _run(admin, f"CREATE DATABASE `{name}`")
+    admin.close()
+    b = ClickHouseBackend(urlparse(_CH_DSN)._replace(path=f"/{name}").geturl())
+    b.init_schema()
+    yield b
+    b.close()
+
+
+def _run(b: ClickHouseBackend, sql: str) -> None:
+    client: Any = b._client  # pyright: ignore[reportPrivateUsage]
+    client.command(sql, settings={"mutations_sync": 1})
+
+
+def _apply(b: ClickHouseBackend) -> None:
+    """Wait for the deletions ``purge_old`` has started."""
+    _run(b, "ALTER TABLE events DELETE WHERE 0")
+
+
+def _day_costs(b: ClickHouseBackend, day: datetime = _DAY) -> tuple[float, int, int]:
+    rows = b.cost_rollup("p1", date_from=day, date_to=day, group_by=["date"])
+    if not rows:
+        return 0.0, 0, 0
+    [r] = rows
+    return r["total_cost_usd"], int(r["total_tokens"]), int(r["call_count"])
+
+
+def _set_timeout(b: ClickHouseBackend, seconds: float) -> None:
+    client: Any = b._client  # pyright: ignore[reportPrivateUsage]
+    client.timeout = Timeout(connect=5, read=seconds)
+
+
+def test_a_statement_that_timed_out_blocks_no_other(ch: ClickHouseBackend) -> None:
+    _set_timeout(ch, 0.3)
+    with pytest.raises(Exception, match="(?i)timed out"):
+        _run(ch, "SELECT sleep(3)")
+    _set_timeout(ch, 10)
+    assert ch.project_ids() == set()
