@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import socket
 import threading
 import time
@@ -19,12 +20,14 @@ import httpx
 import msgspec
 import pytest
 from hfao import services
+from hfao.compute.monitor import MonitorEngine, MonitorWorker
 from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import MemoryBuffer, file_dead_letters
 from hfao.ingest.messages import MessageEvent, MessageMerger
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
+from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
 from starlette.testclient import TestClient
 
@@ -298,3 +301,55 @@ def test_a_stuck_merger_is_given_up_without_losing_messages(tmp_path: Path) -> N
     db.release.set()
     merger._thread.join(5)
     assert len(_dead(tmp_path)) == 1
+
+
+# --------------------------------------------------------------------------- #
+# §8.4, §10.2, Q-28: stopping while an alert is delivered
+# --------------------------------------------------------------------------- #
+
+
+def test_an_alert_interrupted_during_delivery_is_on_record(control_dsn: str) -> None:
+    control = ControlPlane(control_dsn)
+    control.init_schema()
+    control.ensure_project("p1")
+    for name in ("s0", "s1"):
+        control.create_monitor(
+            project_id="p1", name=name, nl_description="x", sql_query="SELECT 5 AS value",
+            threshold=0, operator="gt", window="24h", channels=["http://a/", "http://b/"],
+        )
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    sending = threading.Event()
+    resume = threading.Event()
+    sent: list[tuple[str, str]] = []
+
+    def webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
+        sent.append((payload["monitor_name"], url))
+        sending.set()
+        resume.wait(10)
+        return url == "http://a/", "HTTP 500"
+
+    worker = MonitorWorker(MonitorEngine(db, control, webhook=webhook))
+    worker.start()
+    thread = worker._thread
+    assert thread is not None
+    assert sending.wait(5)
+    worker.stop(timeout=0.1)
+    # What a process that ends here leaves behind.
+    [alert] = control.list_alerts(project_id="p1")
+    assert json.loads(alert["channels_notified"]) == []
+    assert json.loads(alert["delivery_errors"]) == [
+        "http://a/: delivery not finished",
+        "http://b/: delivery not finished",
+    ]
+    # With a little more time it finishes this monitor and starts no other.
+    resume.set()
+    thread.join(5)
+    [alert] = control.list_alerts(project_id="p1")
+    assert json.loads(alert["channels_notified"]) == ["http://a/"]
+    assert json.loads(alert["delivery_errors"]) == ["http://b/: HTTP 500"]
+    [first] = {name for name, _ in sent}
+    evaluated = {m["name"] for m in control.list_monitors(project_id="p1") if m["last_evaluated_at"]}
+    assert evaluated == {first}
+    db.close()
+    control.close()

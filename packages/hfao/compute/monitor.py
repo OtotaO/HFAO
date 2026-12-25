@@ -526,11 +526,10 @@ class MonitorEngine:
                 message="no data (query returned no numeric value) → ok",
                 alert=None,
             )
-        breached = _compare(actual, operator, threshold)
-        self.control.mark_monitor_evaluated(
-            project_id=project_id, monitor_id=monitor_id
-        )
-        if not breached:
+        if not _compare(actual, operator, threshold):
+            self.control.mark_monitor_evaluated(
+                project_id=project_id, monitor_id=monitor_id
+            )
             return MonitorEvaluation(
                 monitor_id=monitor_id,
                 actual_value=actual,
@@ -540,12 +539,28 @@ class MonitorEngine:
                 ),
                 alert=None,
             )
-        # Threshold breached — deliver alerts + record.
+        # Threshold breached. The alert is recorded before anything else: the
+        # monitor is not due again for a whole window, and the process may be
+        # stopped during a delivery.
         message = (
             f"{row['name']!s}: value={actual:.4f} {operator} {threshold:.4f} "
             f"over {row['window']!s}"
         )
         channels = _parse_channels(row.get("channels"))
+        fired_at = datetime.now(timezone.utc).isoformat()
+        record = self.control.record_alert(
+            project_id=project_id,
+            monitor_id=monitor_id,
+            fired_at=fired_at,
+            actual_value=actual,
+            threshold=threshold,
+            operator=operator,
+            message=message,
+            delivery_errors=[f"{url}: delivery not finished" for url in channels],
+        )
+        self.control.mark_monitor_evaluated(
+            project_id=project_id, monitor_id=monitor_id
+        )
         delivered: list[str] = []
         errors: list[str] = []
         payload = {
@@ -568,17 +583,8 @@ class MonitorEngine:
                 delivered.append(url)
             else:
                 errors.append(f"{url}: {err or 'delivery failed'}")
-        fired_at = datetime.now(timezone.utc).isoformat()
-        record = self.control.record_alert(
-            project_id=project_id,
-            monitor_id=monitor_id,
-            fired_at=fired_at,
-            actual_value=actual,
-            threshold=threshold,
-            operator=operator,
-            message=message,
-            channels_notified=delivered,
-            delivery_errors=errors,
+        record = self.control.update_alert_delivery(
+            str(record["id"]), channels_notified=delivered, delivery_errors=errors
         )
         # Q-19: fan the alert through the subscription router. Alerts route
         # under the implicit kind "threshold_breach_implicit" so subscribers
@@ -630,7 +636,11 @@ class MonitorEngine:
         return self._evaluate_each(monitors)
 
     def evaluate_due(
-        self, *, project_id: str, now: datetime | None = None
+        self,
+        *,
+        project_id: str,
+        now: datetime | None = None,
+        stop: threading.Event | None = None,
     ) -> list[MonitorEvaluation]:
         """Evaluate the enabled monitors whose ``window`` has elapsed since
         their ``last_evaluated_at`` (or that were never evaluated).
@@ -638,6 +648,7 @@ class MonitorEngine:
         This is the :class:`MonitorWorker` cadence: the worker ticks every
         ``interval_s`` but each monitor runs at most once per its window, so
         a breached 24h monitor alerts once a day rather than every minute.
+        No further monitor is started once ``stop`` is set.
         """
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
@@ -646,13 +657,15 @@ class MonitorEngine:
             project_id=project_id, only_enabled=True
         )
         due = [m for m in monitors if _is_due(m, now)]
-        return self._evaluate_each(due)
+        return self._evaluate_each(due, stop)
 
     def _evaluate_each(
-        self, monitors: list[dict[str, Any]]
+        self, monitors: list[dict[str, Any]], stop: threading.Event | None = None
     ) -> list[MonitorEvaluation]:
         out: list[MonitorEvaluation] = []
         for m in monitors:
+            if stop is not None and stop.is_set():
+                break
             try:
                 out.append(self.evaluate(m))
             except Exception:  # noqa: BLE001 — one bad monitor must not block the rest
@@ -852,7 +865,7 @@ class MonitorWorker(ProjectWorker):
         self._engine = engine
 
     def run_project(self, project_id: str) -> None:
-        self._engine.evaluate_due(project_id=project_id)
+        self._engine.evaluate_due(project_id=project_id, stop=self._stop)
 
 
 __all__ = [

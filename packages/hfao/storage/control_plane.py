@@ -1114,6 +1114,23 @@ class ControlPlane:
         assert row is not None
         return dict(row)
 
+    def update_alert_delivery(
+        self, alert_id: str, *, channels_notified: list[str], delivery_errors: list[str]
+    ) -> dict[str, Any]:
+        """Replace the delivery outcome of a recorded alert."""
+        with self._lock:
+            self._con.execute(
+                "UPDATE monitor_alerts SET channels_notified = ?, delivery_errors = ? "
+                "WHERE id = ?",
+                (json.dumps(channels_notified), json.dumps(delivery_errors), alert_id),
+            )
+            row = self._con.execute(
+                "SELECT * FROM monitor_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(alert_id)
+        return dict(row)
+
     def list_alerts(
         self, *, project_id: str, monitor_id: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:

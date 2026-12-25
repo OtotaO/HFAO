@@ -317,7 +317,7 @@ def test_a_failing_project_stops_neither_others_nor_new_ones(
     seen: list[str] = []
 
     class Engine(MonitorEngine):
-        def evaluate_due(self, *, project_id: str, now: Any = None) -> Any:
+        def evaluate_due(self, *, project_id: str, **_: Any) -> Any:
             seen.append(project_id)
             if project_id == "a-broken":
                 raise RuntimeError("boom")
