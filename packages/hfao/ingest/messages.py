@@ -296,6 +296,7 @@ class MessageMerger:
         self._held: list[_Held] = []
         self._stop = threading.Event()
         self._deadline = math.inf  # of the last attempt, set by stop()
+        self._abandoned = False
         self._thread = threading.Thread(target=self._run, name="hfao-ingest-messages", daemon=True)
 
     def start(self) -> None:
@@ -306,12 +307,21 @@ class MessageMerger:
 
         Call it after the span writer has stopped, so parents are stored. What
         two thirds of ``timeout`` do not suffice for is dead-lettered, unless
-        the buffer keeps it for another worker.
+        the buffer keeps it for another worker. So is everything held when the
+        thread is stuck in the backend beyond ``timeout``.
         """
         self._deadline = time.monotonic() + timeout * 2 / 3
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        if self._thread.is_alive() and not self._buffer.durable:
+            self._abandoned = True
+            waiting = [h.event for h in self._held]
+            waiting += [e for _, e in self._buffer.take_messages()]
+            log.error(
+                "the storage backend does not answer; sending %d message(s) to DLQ", len(waiting)
+            )
+            self._buffer.put_dlq([], [], waiting)
 
     def _run(self) -> None:
         while not self._stop.wait(_POLL_S):
@@ -373,7 +383,7 @@ class MessageMerger:
             self._finish([], rest[start : start + _MESSAGES_PER_DEAD_LETTER], done)
 
     def _finish(self, merged: list[_Held], dead: list[_Held], done: set[int]) -> None:
-        if dead:
+        if dead and not self._abandoned:
             self._buffer.put_dlq([], [], [h.event for h in dead])
         done.update(id(h) for h in (*merged, *dead))
         self._buffer.ack_messages([h.token for h in (*merged, *dead)])

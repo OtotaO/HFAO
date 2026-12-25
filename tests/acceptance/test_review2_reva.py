@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import errno
+import socket
+import threading
+import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import hfao.ingest.buffer as buffer_mod
+import hfao.ingest.server as server_mod
+import hfao.storage.duckdb_backend as duckdb_mod
+import httpx
 import msgspec
 import pytest
+from hfao import services
 from hfao.config import HFAOConfig
+from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import MemoryBuffer, file_dead_letters
-from hfao.ingest.server import create_app
+from hfao.ingest.messages import MessageEvent, MessageMerger
+from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
 from hfao.storage.duckdb_backend import DuckDBBackend
 from starlette.testclient import TestClient
@@ -104,3 +115,186 @@ def test_stopping_ingest_makes_a_last_attempt_at_dead_letters(
         folder.unlink()
     assert len(list(folder.glob("*.msgpack"))) == 1
     db.close()
+
+
+# --------------------------------------------------------------------------- #
+# §7.2, Q-25: stopping while a query holds the database
+# --------------------------------------------------------------------------- #
+
+# Hours of work, in small steps.
+_ENDLESS = "SELECT sum(length(a.name || b.name || c.name || d.name)) AS value FROM " + ", ".join(
+    f"events_current {t}" for t in "abcd"
+)
+
+
+def _many(db: DuckDBBackend) -> None:
+    db.write_events([_obs(f"o{i}", trace="many") for i in range(1_000)])
+
+
+def _query(db: DuckDBBackend, errors: list[Exception]) -> threading.Thread:
+    def run() -> None:
+        try:
+            db.execute_readonly_sql("p1", _ENDLESS)
+        except Exception as e:  # noqa: BLE001 — handed to the test
+            errors.append(e)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def _until(check: Callable[[], object], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        time.sleep(0.01)
+
+
+def test_cancelled_queries_let_the_next_write_through() -> None:
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    _many(db)
+    errors: list[Exception] = []
+    queries = [_query(db, errors) for _ in range(3)]  # one runs, two wait
+    _until(lambda: db._running is not None)
+    time.sleep(0.2)
+    db.cancel_queries()
+    for t in queries:
+        t.join(5)
+    assert [type(e) for e in errors] == [duckdb.InterruptException] * 3
+    assert db.write_events([_obs()]) == 1
+    assert len(db.get_trace("p1", "t1")) == 1
+    db.close()
+
+
+def test_close_does_not_wait_for_a_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(duckdb_mod, "_CLOSE_WAIT_S", 0.1)
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    _many(db)
+    errors: list[Exception] = []
+    query = _query(db, errors)
+    _until(lambda: db._running is not None)
+    began = time.monotonic()
+    db.close()
+    assert time.monotonic() - began < 3
+    query.join(5)
+    assert len(errors) == 1
+
+
+def _free_ports(n: int) -> list[int]:
+    socks = [socket.create_server(("127.0.0.1", 0)) for _ in range(n)]
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+def test_up_stores_accepted_spans_although_a_query_is_running(tmp_path: Path) -> None:
+    ports = _free_ports(3)
+    config = HFAOConfig(
+        duckdb_path=str(tmp_path / "h.duckdb"),
+        bodies_path=str(tmp_path / "bodies"),
+        control_plane_dsn=f"sqlite:///{tmp_path / 'cp.db'}",
+        ingest_port=ports[1],
+        project="p1",
+    )
+    stop = threading.Event()
+    errors: list[Exception] = []
+    span = {
+        "traceId": "ab" * 16,
+        "spanId": "cd" * 8,
+        "name": "chat",
+        "startTimeUnixNano": str(time.time_ns()),
+        "endTimeUnixNano": str(time.time_ns()),
+    }
+
+    def cockpit(backend: Any) -> Callable[[], None]:
+        _many(backend)
+        _query(backend, errors)
+        _until(lambda: backend._running is not None)
+        r = httpx.post(
+            f"http://127.0.0.1:{ports[1]}/v1/traces",
+            json={"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]},
+            trust_env=False,
+        )
+        assert r.status_code == 200
+        stop.set()
+        return lambda: None
+
+    began = time.monotonic()
+    services.run_up(
+        config, host="127.0.0.1", port=ports[0], ingest_host="127.0.0.1", mcp_port=ports[2],
+        start_cockpit=cockpit, stop=stop, on_ready=lambda _: None,
+    )
+    assert time.monotonic() - began < 12
+    assert len(errors) == 1
+    db = DuckDBBackend(config.duckdb_path)
+    assert len(db.get_trace("p1", "ab" * 16)) == 1
+    db.close()
+    assert not (tmp_path / "dead-letter").exists()
+
+
+class _Stuck(DuckDBBackend):
+    """A backend whose calls do not return until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__(":memory:")
+        self.init_schema()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def get_observations(self, *_: Any, **__: Any) -> Any:
+        self.entered.set()
+        self.release.wait(20)
+        raise duckdb.ConnectionException("Connection already closed!")
+
+
+def _dead(folder: Path) -> list[dict[str, Any]]:
+    return [msgspec.msgpack.decode(d.payload) for d in file_dead_letters(folder)]
+
+
+def test_a_stuck_writer_is_given_up_without_losing_spans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", ())
+    db = _Stuck()
+    buffer = MemoryBuffer(dlq_dir=tmp_path)
+    writer = IngestWriter(db, buffer)
+    writer.start()
+    buffer.put([_obs("a")], [])
+    assert db.entered.wait(5)
+    buffer.put([_obs("b")], [])
+    writer.stop(timeout=0.1)
+    ids = [[o["observation_id"] for o in b["observations"]] for b in _dead(tmp_path)]
+    assert ids == [["a"], ["b"]]
+    # The thread comes back later: nothing is parked twice.
+    db.release.set()
+    writer._thread.join(5)
+    writer.stop()
+    assert len(_dead(tmp_path)) == 2
+
+
+def test_a_stuck_merger_is_given_up_without_losing_messages(tmp_path: Path) -> None:
+    db = _Stuck()
+    buffer = MemoryBuffer(dlq_dir=tmp_path)
+    merger = MessageMerger(
+        db, buffer, BodyOffloader(LocalBodyStore(tmp_path / "bodies"), threshold_bytes=1)
+    )
+
+    def event(oid: str) -> MessageEvent:
+        return MessageEvent(
+            project_id="p1", trace_id="t1", observation_id=oid, name="gen_ai.user.message",
+            timestamp=_NOW, message='{"role":"user","content":"hi"}',
+        )
+
+    buffer.put_messages([event("a")])
+    merger.start()
+    assert db.entered.wait(5)
+    buffer.put_messages([event("b")])
+    merger.stop(timeout=0.1)
+    [batch] = _dead(tmp_path)
+    assert [m["observation_id"] for m in batch["messages"]] == ["a", "b"]
+    db.release.set()
+    merger._thread.join(5)
+    assert len(_dead(tmp_path)) == 1

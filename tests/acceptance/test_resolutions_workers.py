@@ -515,7 +515,8 @@ def test_up_stops_when_a_server_dies(tmp_path: Path, monkeypatch: pytest.MonkeyP
     closed: list[str] = []
 
     def cockpit(_: Any) -> Any:
-        servers[0]._server.should_exit = True
+        [mcp] = [s for s in servers if s.name == "MCP"]
+        mcp._server.should_exit = True
         return lambda: closed.append("cockpit")
 
     with pytest.raises(services.ServiceError, match="the MCP server stopped"):

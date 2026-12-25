@@ -29,6 +29,7 @@ from hfao.config import HFAOConfig, with_local_paths
 from hfao.ingest.server import build_app, open_backend
 from hfao.mcp_server.server import build_asgi_app
 from hfao.storage.control_plane import ControlPlane
+from hfao.storage.duckdb_backend import DuckDBBackend
 
 if TYPE_CHECKING:
     from hfao.storage import StorageBackend
@@ -144,8 +145,9 @@ def run_up(
     """
     config = with_local_paths(config)
     single = config.backend == "duckdb"
-    # Undone in reverse order: the servers stop first, then the workers, and
-    # the stores close last, after ingest has written what it accepted.
+    # Undone in reverse order. Ingest stops after everything that queries the
+    # database, so that nothing holds up the spans it still has to write, and
+    # the stores close last.
     with contextlib.ExitStack() as cleanup:
 
         def reserve(host: str, port: int, what: str, option: str) -> list[socket.socket]:
@@ -171,17 +173,28 @@ def run_up(
             cleanup.callback(control.close)
             control.init_schema()
 
-            servers = [_Server("MCP", build_asgi_app(config, backend, control), mcp_sockets)]
-            urls["MCP"] = _url(host, mcp_port) + "/mcp"
+            servers: list[_Server] = []
+
+            def serve(server: _Server) -> None:
+                servers.append(server)
+                cleanup.callback(server.stop)
+                server.start()
+
+            cancel_queries = (
+                backend.cancel_queries if isinstance(backend, DuckDBBackend) else lambda: None
+            )
             if single:
+                urls["OTLP"] = _url(ingest_host, config.ingest_port)
+                serve(_Server("ingest", build_app(config, backend), ingest_sockets))
+                cleanup.callback(cancel_queries)
                 workers = WorkerSet(backend, control, config, bodies_root=config.bodies_path)
                 cleanup.callback(workers.stop)
                 workers.start()
-                servers.append(_Server("ingest", build_app(config, backend), ingest_sockets))
-                urls["OTLP"] = _url(ingest_host, config.ingest_port)
-            for server in servers:
-                cleanup.callback(server.stop)
-                server.start()
+            serve(_Server("MCP", build_asgi_app(config, backend, control), mcp_sockets))
+            urls["MCP"] = _url(host, mcp_port) + "/mcp"
+            # Once the cockpit is gone, or the MCP server and the workers would
+            # wait for its queries as well.
+            cleanup.callback(cancel_queries)
             cleanup.callback(start_cockpit(backend if single else None))
         except ServiceError:
             raise

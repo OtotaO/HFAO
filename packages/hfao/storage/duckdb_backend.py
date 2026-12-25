@@ -6,7 +6,9 @@ SPEC §4.2 (DDL), §6.1 (storage matrix), §6.2 (protocol), §6.7 (AC).
 from __future__ import annotations
 
 import json
+import logging
 import threading
+import time
 from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
@@ -21,6 +23,12 @@ from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
 from hfao.storage import _sql_guard as guard
 from hfao.storage import edges_in_scope
+
+log = logging.getLogger(__name__)
+
+# How long close() lets other threads finish, and how long cancelling may take.
+_CLOSE_WAIT_S = 1.0
+_CANCEL_WAIT_S = 3.0
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
@@ -66,6 +74,8 @@ class DuckDBBackend:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.RLock()
+        self._cancelled = 0  # calls of cancel_queries
+        self._running: int | None = None  # its value when the running query came
         self._pk_cache: dict[str, list[int]] = {}
         self._type_cache: dict[str, list[str]] = {}
         try:
@@ -83,8 +93,50 @@ class DuckDBBackend:
             self._con.execute(stmt)
 
     def close(self) -> None:
-        with self._lock:
+        """Close the file, cancelling what still runs after a moment."""
+        if not self._lock.acquire(timeout=_CLOSE_WAIT_S):
+            self._cancelled += 1
+            deadline = time.monotonic() + _CANCEL_WAIT_S
+            while not self._lock.acquire(timeout=0.02):
+                if time.monotonic() > deadline:
+                    log.error("the DuckDB file is busy; leaving it open")
+                    return
+                self._con.interrupt()
+        try:
             self._con.close()
+        finally:
+            self._lock.release()
+
+    def cancel_queries(self) -> None:
+        """Fail every query now running or waiting for its turn.
+
+        For a stopping process, whose last writes would wait behind them.
+        Writes of rows are left alone; rollups and purges are atomic, and are
+        repeated by the next process.
+        """
+        self._cancelled += 1
+        deadline = time.monotonic() + _CANCEL_WAIT_S
+        # Repeated, because an interrupt just before a statement starts is lost.
+        while (
+            self._running is not None
+            and self._running < self._cancelled
+            and time.monotonic() < deadline
+        ):
+            self._con.interrupt()
+            time.sleep(0.01)
+
+    @contextmanager
+    def _query(self) -> Iterator[None]:
+        """The lock, for work that :meth:`cancel_queries` may cancel."""
+        cancelled = self._cancelled
+        with self._lock:
+            if cancelled != self._cancelled:
+                raise duckdb.InterruptException("cancelled: HFAO is stopping")
+            outer, self._running = self._running, cancelled
+            try:
+                yield
+            finally:
+                self._running = outer
 
     def init_schema(self) -> None:
         with self._lock:
@@ -260,11 +312,11 @@ class DuckDBBackend:
             "stalled": stalled_since,
             "n": limit,
         }
-        with self._lock:
+        with self._query():
             return [str(r[0]) for r in self._con.execute(sql, params).fetchall()]
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
-        with self._lock:
+        with self._query():
             cur = self._con.execute(
                 "SELECT * FROM events_current "
                 "WHERE project_id = ? AND trace_id = ? "
@@ -290,7 +342,7 @@ class DuckDBBackend:
             window = "WHERE e.start_time BETWEEN CAST(? AS TIMESTAMPTZ) AND CAST(? AS TIMESTAMPTZ)"
             params += started
         # Two steps, so that the wide columns are read for the found rows only.
-        with self._lock:
+        with self._query():
             found = self._con.execute(
                 "WITH k AS (SELECT DISTINCT unnest(CAST(? AS VARCHAR[])) AS p, "
                 "unnest(CAST(? AS VARCHAR[])) AS t, unnest(CAST(? AS VARCHAR[])) AS o) "
@@ -342,7 +394,7 @@ class DuckDBBackend:
         ORDER BY first_start DESC, trace_id
         LIMIT ? OFFSET ?
         """
-        with self._lock:
+        with self._query():
             cur = self._con.execute(sql, [project_id, limit, offset])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
@@ -381,13 +433,13 @@ class DuckDBBackend:
         ORDER BY max(start_time) FILTER (WHERE is_hit) DESC, trace_id
         LIMIT ?
         """
-        with self._lock:
+        with self._query():
             cur = self._con.execute(sql, [like, like, like, project_id, limit])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
     def get_causal_edges(self, project_id: str, trace_id: str) -> list[CausalEdge]:
-        with self._lock:
+        with self._query():
             cur = self._con.execute(
                 "SELECT * FROM causal_edges WHERE project_id = ? AND trace_id = ?",
                 [project_id, trace_id],
@@ -412,7 +464,7 @@ class DuckDBBackend:
         ]
 
     def get_scores(self, project_id: str, trace_id: str) -> list[Score]:
-        with self._lock:
+        with self._query():
             cur = self._con.execute(
                 "SELECT * FROM scores WHERE project_id = ? AND trace_id = ?",
                 [project_id, trace_id],
@@ -470,7 +522,7 @@ class DuckDBBackend:
         )
         params: list[object] = [project_id, start, end]
         safe_path = out_path.replace("'", "''")
-        with self._lock:
+        with self._query():
             row = self._con.execute(
                 f"SELECT count(*) FROM ({select})", params
             ).fetchone()
@@ -501,7 +553,7 @@ class DuckDBBackend:
 
     def project_ids(self) -> set[str]:
         """Every project with stored events (retention's directory check, §6.4)."""
-        with self._lock:
+        with self._query():
             rows = self._con.execute("SELECT DISTINCT project_id FROM events").fetchall()
         return {str(r[0]) for r in rows}
 
@@ -519,7 +571,7 @@ class DuckDBBackend:
             ("causal_edges", "computed_at"),
         )
         counts: dict[str, int] = {}
-        with self._lock, self._transaction():
+        with self._query(), self._transaction():
             self._rebuild_cost_daily(project_id)
             for table, column in purge_specs:
                 where = f"project_id = ? AND {column} < ?"
@@ -540,7 +592,7 @@ class DuckDBBackend:
         Idempotent and atomic; safe to call from a periodic worker (60s
         cadence per §8.3). Rows of dates retention has purged are kept.
         """
-        with self._lock:
+        with self._query():
             with self._transaction():
                 self._rebuild_cost_daily()
             row = self._con.execute("SELECT count() FROM cost_daily").fetchone()
@@ -617,7 +669,7 @@ class DuckDBBackend:
         GROUP BY {group_clause}
         ORDER BY 1
         """
-        with self._lock:
+        with self._query():
             cur = self._con.execute(sql, [project_id, date_from.date(), date_to.date()])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
@@ -634,7 +686,7 @@ class DuckDBBackend:
           AND total_tokens > 0
           AND total_cost_usd = 0
         """
-        with self._lock:
+        with self._query():
             row = self._con.execute(
                 sql, [project_id, date_from.date(), date_to.date()]
             ).fetchone()
@@ -652,10 +704,10 @@ class DuckDBBackend:
         if guard.metadata_statement(tokens, _SCOPED_TABLES):
             scoped = sql
         else:
-            with self._lock:
+            with self._query():
                 self._assert_scoped_refs(sql)
             scoped = _scope_project(sql, tokens, project_id)
-        with self._lock:
+        with self._query():
             cur = self._con.execute(scoped)
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
@@ -674,7 +726,7 @@ class DuckDBBackend:
         reference. A future lexer gap therefore cannot reach other tables
         or reshape the surrounding statement.
         """
-        with self._lock:
+        with self._query():
             probe = self._parse_one(
                 f"SELECT 1 FROM events_current WHERE ({where_sql})"
             )

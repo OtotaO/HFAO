@@ -87,6 +87,9 @@ class IngestWriter:
         # Set by stop(): from then on batches are dead-lettered as they are, not
         # split or stored, so that the thread is not abandoned mid-write.
         self._deadline = math.inf
+        # The batch taken from the buffer and not finished yet.
+        self._batch: tuple[list[Observation], list[Score]] = ([], [])
+        self._abandoned = False
         self._thread = threading.Thread(target=self._run, name="hfao-ingest-writer", daemon=True)
 
     def start(self) -> None:
@@ -96,23 +99,41 @@ class IngestWriter:
         """Signal stop and wait for the final drain to finish.
 
         The default timeout covers the final-drain deadline plus one
-        worst-case flush (retry back-off included), so the thread is not
-        abandoned mid-write.
+        worst-case flush (retry back-off included). A thread that is stuck
+        in the backend beyond that is abandoned, and what it had left to
+        write is dead-lettered from here.
         """
+        if self._abandoned:
+            return
         self._deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            log.error("the storage backend does not answer; giving up on the ingest writer")
+            self._abandoned = True
+            if not self._buffer.durable:
+                # Its write may still succeed: replaying a stored row is harmless.
+                self._buffer.put_dlq(*self._batch)
+            self._park_queued()
+
+    def _drain(self, timeout: float) -> tuple[list[Observation], list[Score]]:
+        self._batch = self._buffer.drain(timeout=timeout)
+        return self._batch
+
+    def _commit(self) -> None:
+        self._buffer.commit()
+        self._batch = ([], [])
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                obs, scs = self._buffer.drain(timeout=_BATCH_MAX_AGE_S)
+                obs, scs = self._drain(_BATCH_MAX_AGE_S)
                 if obs or scs:
                     self._flush(obs, scs)
                 # Only after the batch is persisted or dead-lettered: a crash
                 # before this point leaves it recoverable (§7.2).
-                self._buffer.commit()
+                self._commit()
             except Exception:  # noqa: BLE001 — the writer must never die
                 log.exception("ingest writer loop error; continuing")
                 self._stop.wait(0.1)
@@ -122,12 +143,12 @@ class IngestWriter:
         """Flush batches already accepted (HTTP 200) before exiting."""
         while time.monotonic() < self._deadline:
             try:
-                obs, scs = self._buffer.drain(timeout=0.05)
+                obs, scs = self._drain(0.05)
                 if not obs and not scs:
-                    self._buffer.commit()
+                    self._commit()
                     return
                 self._flush(obs, scs)
-                self._buffer.commit()
+                self._commit()
             except Exception:  # noqa: BLE001
                 log.exception("ingest writer final drain failed")
                 return
@@ -161,7 +182,7 @@ class IngestWriter:
                 log.warning("ingest flush failed (will retry): %s", e)
         if last_err is not None and not is_connection_error(last_err):
             observations, scores = self._store_good_rows(observations, scores)
-        if not observations and not scores:
+        if self._abandoned or not (observations or scores):
             return
         log.error(
             "ingest flush exhausted retries; sending %d row(s) to DLQ: %s",
