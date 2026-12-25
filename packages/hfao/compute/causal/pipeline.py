@@ -31,7 +31,11 @@ from hfao.compute.causal.counterfactual import (
     Stage2Result,
     stage2_counterfactual,
 )
-from hfao.compute.causal.judge import Judge, select_judge, stage3_judge
+from hfao.compute.causal.judge import (
+    Judge,
+    select_usable_judge,
+    stage3_judge,
+)
 from hfao.compute.causal.static import stage1_static
 
 if TYPE_CHECKING:
@@ -150,23 +154,28 @@ def attribute_failure(
             )
             stage2 = Stage2Result()
 
-    judge_obj = judge if judge is not None else select_judge(config)
+    judge_obj = judge if judge is not None else select_usable_judge(config)
     judge_edges: list[CausalEdge] = []
-    skipped_judge = False
-    try:
-        judge_edges = stage3_judge(
-            observations,
-            list(static_edges) + list(stage2.edges),
-            judge=judge_obj,
-        )
-    except Exception:  # noqa: BLE001 — judge failures must not break the pipeline
-        # Skip Stage 3 on any judge error (network, API, context overflow,
-        # JSON parse) but log it. Stage 1 edges still land. The caller can
-        # detect this via ``skipped_judge`` and (re-)run with another judge.
+    skipped_judge = judge_obj is None
+    if judge_obj is None:
         log.warning(
-            "stage3 judge failed for trace %s; skipping", trace_id, exc_info=True
+            "stage3 skipped for trace %s: no judge provider is available", trace_id
         )
-        skipped_judge = True
+    else:
+        try:
+            judge_edges = stage3_judge(
+                observations,
+                list(static_edges) + list(stage2.edges),
+                judge=judge_obj,
+            )
+        except Exception:  # noqa: BLE001 — judge failures must not break the pipeline
+            # Skip Stage 3 on any judge error (network, API, context overflow,
+            # JSON parse) but log it. Stage 1 edges still land. The caller can
+            # detect this via ``skipped_judge`` and (re-)run with another judge.
+            log.warning(
+                "stage3 judge failed for trace %s; skipping", trace_id, exc_info=True
+            )
+            skipped_judge = True
 
     edges = list(static_edges) + list(judge_edges) + list(stage2.edges)
     if persist and edges:

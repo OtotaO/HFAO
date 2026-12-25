@@ -127,49 +127,26 @@ _PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-4o-mi
 
 
 def select_judge(config: HFAOConfig) -> Judge:
-    """Resolve the configured judge per §16 Q-1 fallback chain.
+    """:func:`select_usable_judge`, or the configured provider's judge when
+    no rung is usable; that one fails on first use, for callers that handle
+    the failure themselves."""
+    return select_usable_judge(config) or _construct(
+        config.judge_provider, _model_for(config.judge_provider, config)
+    )
+
+
+def select_usable_judge(config: HFAOConfig) -> Judge | None:
+    """Resolve the judge per the §16 Q-1 fallback chain, or ``None``.
 
     Order: configured provider → Anthropic → OpenAI → HF Inference Provider.
     A rung is taken only when it is usable now: its SDK is importable and
     its credential is present (``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` /
     a Hugging Face token). SDK clients are still built lazily on first use.
 
-    Each rung gets its own model: ``HFAO_JUDGE_MODEL`` for the configured
-    provider only, otherwise the rung's §8.1 / Q-1 default
-    (``claude-haiku-4-5`` for Anthropic, ``gpt-4o-mini`` for OpenAI). The HF rung has no
-    specified default model (SPEC §16 Q-29), so it is used only when HF is
-    the configured provider and ``HFAO_JUDGE_MODEL`` was set; no model id
-    is invented.
-
-    When no rung is usable, the configured provider's judge is returned
-    unchanged; it fails on first use, so Stage 3 is skipped
-    (``skipped_judge=True``) rather than shipping stub ``LLM_JUDGE`` edges.
-    What should happen in that case is SPEC §16 Q-29 (pending).
-    """
-    chain: list[str] = [
-        config.judge_provider,
-        "anthropic",
-        "openai",
-        "hf",
-    ]
-    seen: set[str] = set()
-    for provider in chain:
-        if provider in seen:
-            continue
-        seen.add(provider)
-        try:
-            return _build_provider(provider, config)
-        except (ImportError, RuntimeError):
-            continue
-    return _construct(config.judge_provider, _model_for(config.judge_provider, config))
-
-
-def select_usable_judge(config: HFAOConfig) -> Judge | None:
-    """Like :func:`select_judge`, but ``None`` when no rung is usable now.
-
-    Callers that have a non-LLM fallback of their own (the §8.4 monitor
-    NL→SQL keyword template) use this so they never hand work to a judge
-    that is certain to fail on first use.
+    ``HFAO_JUDGE_MODEL`` goes to the configured provider; an Anthropic or
+    OpenAI fallback uses its §8.1 / Q-1 default. No default model is
+    specified for HF, so that rung is skipped unless ``HFAO_JUDGE_MODEL``
+    was set (§16 Q-29).
     """
     seen: set[str] = set()
     for provider in (config.judge_provider, "anthropic", "openai", "hf"):
@@ -184,15 +161,17 @@ def select_usable_judge(config: HFAOConfig) -> Judge | None:
 
 
 def _model_overridden(config: HFAOConfig) -> bool:
+    # The shipped compose files always pass HFAO_JUDGE_MODEL, so its presence
+    # says nothing; a value other than the default is an explicit choice.
     return config.judge_model != _DEFAULT_JUDGE_MODEL
 
 
 def _model_for(provider: str, config: HFAOConfig) -> str:
     """Model id for one rung of the chain.
 
-    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so it
-    is only ever handed to that provider; a fallback rung gets its own §8.1
-    / Q-1 default (Anthropic never receives e.g. ``gpt-4o``).
+    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so
+    another rung gets its own §8.1 / Q-1 default (Anthropic never receives
+    e.g. ``gpt-4o``). HF has no default and always gets the configured model.
     """
     if provider == config.judge_provider and (
         provider == "anthropic" or _model_overridden(config)
@@ -230,7 +209,7 @@ def _build_provider(provider: str, config: HFAOConfig) -> Judge:
         _require_sdk("openai")
         _require_env("OPENAI_API_KEY")
     elif provider == "hf":
-        if provider != config.judge_provider or not _model_overridden(config):
+        if not _model_overridden(config):
             raise RuntimeError("no HF Inference Provider judge model configured")
         from huggingface_hub import get_token
 

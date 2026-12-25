@@ -986,7 +986,7 @@ def test_no_judge_available_skips_stage3(
         )
     assert result.skipped_judge is True
     assert result.judge_edge_count == 0
-    assert "stage3 judge failed" in caplog.text
+    assert "no judge provider is available" in caplog.text
 
 
 @pytest.mark.parametrize(

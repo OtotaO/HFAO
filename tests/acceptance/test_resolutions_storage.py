@@ -10,6 +10,7 @@ The ``backend`` fixture runs a test on DuckDB and, when
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
@@ -17,6 +18,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+from hfao.compute.causal import attribute_failure
+from hfao.compute.causal.judge import HFJudge, select_usable_judge
+from hfao.config import HFAOConfig
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
@@ -249,3 +253,54 @@ def test_history_purged_before_the_upgrade_comes_from_the_view(
     ch.write_events([_obs("a"), _obs("b", at=_DAY + timedelta(days=2))])
     _command(ch, "ALTER TABLE events DELETE WHERE observation_id = 'a'")
     assert set(_costs(ch)) == {_DAY.date(), (_DAY + timedelta(days=2)).date()}
+
+
+# --------------------------------------------------------------------------- #
+# Q-29: judge fallback when providers are missing
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def hf_only(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """No Anthropic or OpenAI key; a Hugging Face token is present."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    return monkeypatch
+
+
+@pytest.mark.parametrize("model_env", [None, "claude-haiku-4-5"])
+def test_hf_rung_needs_an_explicit_model(
+    hf_only: pytest.MonkeyPatch, model_env: str | None
+) -> None:
+    """The compose files always export the default model; it is not a choice."""
+    if model_env is None:
+        hf_only.delenv("HFAO_JUDGE_MODEL", raising=False)
+    else:
+        hf_only.setenv("HFAO_JUDGE_MODEL", model_env)
+    for provider in ("anthropic", "openai", "hf"):
+        hf_only.setenv("HFAO_JUDGE_PROVIDER", provider)
+        assert select_usable_judge(HFAOConfig.from_env()) is None
+
+
+def test_hf_rung_is_the_last_fallback_with_the_explicit_model(
+    hf_only: pytest.MonkeyPatch,
+) -> None:
+    hf_only.setenv("HFAO_JUDGE_MODEL", "Qwen/Qwen3-8B")
+    judge = select_usable_judge(HFAOConfig.from_env())
+    assert isinstance(judge, HFJudge)
+    assert judge.model == "Qwen/Qwen3-8B"
+
+
+def test_no_provider_skips_stage3_without_stub_edges(
+    hf_only: pytest.MonkeyPatch, backend: StorageBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    hf_only.delenv("HFAO_JUDGE_MODEL", raising=False)
+    backend.write_events([_obs("root"), _obs("o1", parent_observation_id="root", status="error")])
+    with caplog.at_level(logging.WARNING):
+        result = attribute_failure(
+            backend, project_id="p1", trace_id="t1", config=HFAOConfig.from_env()
+        )
+    assert result.skipped_judge is True
+    assert "no judge provider is available" in caplog.text
+    assert {e.method for e in backend.get_causal_edges("p1", "t1")} == {"STATIC"}
