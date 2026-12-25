@@ -3,8 +3,14 @@ HFAO {{ .Chart.AppVersion }} installed.
 Cockpit service:  {{ include "hfao.fullname" . }}-cockpit
 Ingest service:   {{ include "hfao.fullname" . }}-ingest
 
+{{ if and .Values.admin.user .Values.admin.passwordSecretRef -}}
+First login: {{ .Values.admin.user }}, with the password in key admin-password of Secret
+{{ .Values.admin.passwordSecretRef }}. The cockpit creates this owner only while its control plane
+has no user; changing either value later changes nothing.
+{{ else -}}
 First login: the cockpit pod exits and is restarted until its control plane has
-a user. Create one with the cockpit image (it asks for a password):
+a user. Set admin.user and admin.passwordSecretRef, or create one with the cockpit
+image (it asks for a password):
 {{ if and (eq .Values.hot.backend "duckdb") (not .Values.control.dsn) }}
   kubectl scale deployment/{{ include "hfao.fullname" . }}-cockpit --replicas=0
   kubectl run hfao-user-add --rm -it --restart=Never \
@@ -23,6 +29,7 @@ a user. Create one with the cockpit image (it asks for a password):
       --image={{ .Values.image.repository }}:{{ include "hfao.imageTag" . }} \
       --overrides='{"spec": {"enableServiceLinks": false}}' \
       --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
+{{ end -}}
 {{ end }}
 Local access (port-forward):
 

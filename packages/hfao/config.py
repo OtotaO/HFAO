@@ -52,6 +52,10 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
     oidc_client_id: str | None = None
     oidc_client_secret: str | None = None
 
+    # Q-49: `hfao up` creates this owner when the control plane has no user.
+    admin_user: str | None = None
+    admin_password_file: str | None = None
+
     # Ingest server
     ingest_host: str = "0.0.0.0"
     ingest_port: int = 4318
@@ -123,6 +127,8 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
             oidc_issuer_url=os.environ.get("HFAO_OIDC_ISSUER_URL"),
             oidc_client_id=os.environ.get("HFAO_OIDC_CLIENT_ID"),
             oidc_client_secret=os.environ.get("HFAO_OIDC_CLIENT_SECRET"),
+            admin_user=os.environ.get("HFAO_ADMIN_USER") or None,
+            admin_password_file=os.environ.get("HFAO_ADMIN_PASSWORD_FILE") or None,
             ingest_host=os.environ.get("HFAO_INGEST_HOST", "0.0.0.0"),
             ingest_port=_int("HFAO_INGEST_PORT", 4318),
             ingest_max_body_bytes=_int("HFAO_INGEST_MAX_BODY_BYTES", 4 * 1024 * 1024),

@@ -65,6 +65,8 @@ app = typer.Typer(
     help="Hugging Face Agent Observatory — demo CLI.",
     no_args_is_help=True,
     add_completion=False,
+    # The default of older Typer versions prints them, passwords included.
+    pretty_exceptions_show_locals=False,
 )
 
 ingest_app = typer.Typer(
@@ -415,7 +417,8 @@ def up(
             "--host",
             help="Bind host, of the MCP server and OTLP ingest too (HFAO_INGEST_HOST "
             "sets another for ingest). An address other than loopback needs a "
-            "login: create the first user with `hfao user add`.",
+            "login: create the first user with `hfao user add`, or set "
+            "HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE.",
         ),
     ] = "127.0.0.1",
     port: Annotated[
@@ -433,7 +436,10 @@ def up(
     ] = True,
     share: Annotated[
         bool,
-        typer.Option("--share/--no-share", help="Tunnel via gradio.live for remote demos."),
+        typer.Option(
+            "--share/--no-share",
+            help="Tunnel via gradio.live for remote demos. Needs a login, like --host.",
+        ),
     ] = False,
 ) -> None:
     """Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.
@@ -461,17 +467,25 @@ def up(
         )
         raise typer.Exit(code=1) from exc
 
+    cfg = HFAOConfig.from_env()
+    if not IN_SPACE:
+        # A Space has no passwords; there the row would let in whoever has that
+        # name on Hugging Face.
+        _create_first_owner(cfg)
+
     auth = launch_auth()
-    if auth is None and not IN_SPACE and not _is_loopback(host):
+    if auth is None and not IN_SPACE and (share or not _is_loopback(host)):
+        what = "open a public --share link" if share else f"listen on {escape(host)!r}"
         Console(stderr=True).print(
-            f"[red]hfao up:[/red] refusing to listen on {escape(host)!r}: the "
+            f"[red]hfao up:[/red] refusing to {what}: the "
             "cockpit has no users, so anyone who can reach that address could "
             "read and change every project. Create the first user and start "
             "again:\n"
             "  hfao user add NAME --role owner\n"
             "  docker compose run --rm cockpit user add NAME --role owner"
             "   (Compose)\n"
-            "or listen on this machine only with --host 127.0.0.1."
+            "or set HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE, or listen on "
+            "this machine only: --host 127.0.0.1, without --share."
         )
         raise typer.Exit(code=1)
 
@@ -505,7 +519,6 @@ def up(
             typer.echo(f"  {name:<8} {url}")
         typer.echo("HFAO is ready. Stop it with Ctrl-C.")
 
-    cfg = HFAOConfig.from_env()
     _log_to_stderr()
     try:
         with _stop_on_signal() as stop:
@@ -524,6 +537,55 @@ def up(
     except services.ServiceError as exc:
         Console(stderr=True).print(f"[red]hfao up:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+
+def _create_first_owner(cfg: HFAOConfig) -> None:
+    """Create ``HFAO_ADMIN_USER`` if the control plane has no user (§16 Q-49).
+
+    Once a user exists the two variables are not looked at, so the password
+    file may be removed.
+    """
+    if cfg.admin_user is None and cfg.admin_password_file is None:
+        return
+    from hfao.auth import users
+    from hfao.storage.control_plane import ControlPlane
+
+    cp = ControlPlane(cfg.control_plane_dsn)
+    try:
+        cp.init_schema()
+        if cp.has_users():
+            return
+        if cfg.admin_user is None or cfg.admin_password_file is None:
+            raise ValueError("set both HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE, or neither")
+        created = users.create_first_owner(
+            cp,
+            username=cfg.admin_user,
+            password=_read_password_file(cfg.admin_password_file),
+        )
+    except ValueError as exc:
+        Console(stderr=True).print(
+            f"[red]hfao up:[/red] cannot create the first owner: {escape(str(exc))}"
+        )
+        raise typer.Exit(code=1) from None
+    finally:
+        cp.close()
+    if created:
+        typer.echo(f"Created the first owner {cfg.admin_user} (HFAO_ADMIN_USER).")
+
+
+def _read_password_file(path: str) -> str:
+    try:
+        # -sig: some Windows editors put a byte order mark in front.
+        password = Path(path).read_text(encoding="utf-8-sig").rstrip("\r\n")
+    except OSError as exc:
+        raise ValueError(
+            f"cannot read HFAO_ADMIN_PASSWORD_FILE {path}: {exc.strerror}"
+        ) from None
+    except UnicodeDecodeError:
+        raise ValueError(f"HFAO_ADMIN_PASSWORD_FILE {path} is not UTF-8 text") from None
+    if not password:
+        raise ValueError(f"HFAO_ADMIN_PASSWORD_FILE {path} is empty")
+    return password
 
 
 @contextmanager

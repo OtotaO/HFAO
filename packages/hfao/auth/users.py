@@ -57,10 +57,7 @@ def create(
     Raises ``ValueError`` for an empty or padded username (Gradio strips what
     is typed at login), an empty password, an unknown role or a taken name.
     """
-    if not username or username != username.strip():
-        raise ValueError("username must not be empty or have surrounding spaces")
-    if not password:
-        raise ValueError("password must not be empty")
+    _check(username, password)
     if role not in get_args(Role):
         raise ValueError(f"unknown role {role!r}; use one of {', '.join(get_args(Role))}")
     user = control.create_user(
@@ -69,14 +66,39 @@ def create(
         workspace_id=workspace_id,
         role=role,
     )
+    _audit(control, user)
+    return user
+
+
+def create_first_owner(control: ControlPlane, *, username: str, password: str) -> bool:
+    """Create an owner in the default workspace, if no user exists (§16 Q-49).
+
+    Returns whether it did. Raises ``ValueError`` like :func:`create`.
+    """
+    _check(username, password)
+    user = control.create_first_owner(
+        username=username, password_hash=hash_password(password)
+    )
+    if user is not None:
+        _audit(control, user)
+    return user is not None
+
+
+def _check(username: str, password: str) -> None:
+    if not username or username != username.strip():
+        raise ValueError("username must not be empty or have surrounding spaces")
+    if not password:
+        raise ValueError("password must not be empty")
+
+
+def _audit(control: ControlPlane, user: dict[str, Any]) -> None:
     control.record_audit(
-        workspace_id=workspace_id,
+        workspace_id=user["workspace_id"],
         actor="cli",
         action="create_user",
-        target=username,
-        details=json.dumps({"role": role}),
+        target=user["username"],
+        details=json.dumps({"role": user["role"]}),
     )
-    return user
 
 
 def authenticate(control: ControlPlane, username: str, password: str) -> bool:
@@ -92,4 +114,4 @@ def authenticate(control: ControlPlane, username: str, password: str) -> bool:
     return verify_password(password, stored)
 
 
-__all__ = ["authenticate", "create", "hash_password", "verify_password"]
+__all__ = ["authenticate", "create", "create_first_owner", "hash_password", "verify_password"]

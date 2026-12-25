@@ -32,4 +32,5 @@ ENTRYPOINT ["uv", "run", "--frozen", "--no-sync", "hfao"]
 # `hfao up` exits until the control plane has a user, because 0.0.0.0 is
 # reachable through a published port (SPEC §16 Q-39). Create one with the same
 # image: docker compose run --rm cockpit user add NAME --role owner
+# or set HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE (Q-49).
 CMD ["up", "--host", "0.0.0.0"]

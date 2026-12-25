@@ -57,6 +57,14 @@ spec:
             {{- end }}
           env:
             {{- include "hfao.envCommon" . | nindent 12 }}
+            {{- if .Values.admin.user }}
+            - name: HFAO_ADMIN_USER
+              value: {{ .Values.admin.user | quote }}
+            {{- end }}
+            {{- if .Values.admin.passwordSecretRef }}
+            - name: HFAO_ADMIN_PASSWORD_FILE
+              value: /etc/hfao-admin/admin-password
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /
@@ -71,22 +79,32 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.cockpit.resources | nindent 12 }}
-          {{- if or (eq .Values.hot.backend "duckdb") .Values.extraVolumeMounts }}
+          {{- if or (eq .Values.hot.backend "duckdb") .Values.admin.passwordSecretRef .Values.extraVolumeMounts }}
           volumeMounts:
             {{- if eq .Values.hot.backend "duckdb" }}
             - name: data
               mountPath: /data
             {{- end }}
+            {{- if .Values.admin.passwordSecretRef }}
+            - name: hfao-admin
+              mountPath: /etc/hfao-admin
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-      {{- if or (eq .Values.hot.backend "duckdb") .Values.extraVolumes }}
+      {{- if or (eq .Values.hot.backend "duckdb") .Values.admin.passwordSecretRef .Values.extraVolumes }}
       volumes:
         {{- if eq .Values.hot.backend "duckdb" }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "hfao.fullname" . }}-data
+        {{- end }}
+        {{- if .Values.admin.passwordSecretRef }}
+        - name: hfao-admin
+          secret:
+            secretName: {{ .Values.admin.passwordSecretRef }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

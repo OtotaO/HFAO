@@ -11,6 +11,12 @@
 #     docker compose run --rm cockpit user add admin --role owner
 #     docker compose up
 #
+# Or name that user and a file on this machine with their password; both are
+# ignored once a user exists (§16 Q-49):
+#
+#     HFAO_ADMIN_USER=admin HFAO_ADMIN_PASSWORD_FILE=./admin-password \
+#         docker compose up
+#
 # Then:
 #
 #     curl -X POST http://localhost:4318/v1/traces \
@@ -35,6 +41,9 @@ services:
       - "4318:4318"   # OTLP/HTTP (§5.1)
       - "4319:4319"   # MCP Streamable HTTP at /mcp (§9.1)
     environment:
+      HFAO_ADMIN_USER: ${HFAO_ADMIN_USER:-}
+      # The secret below, or empty while the variable is unset.
+      HFAO_ADMIN_PASSWORD_FILE: ${HFAO_ADMIN_PASSWORD_FILE:+/run/secrets/hfao_admin_password}
       HFAO_PROJECT: ${HFAO_PROJECT:-default}
       HFAO_BACKEND: duckdb
       HFAO_DUCKDB_PATH: /data/hfao.duckdb
@@ -53,9 +62,15 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
     volumes:
       - hfao-data:/data
+    secrets:
+      - hfao_admin_password
     # Time to write the spans already accepted.
     stop_grace_period: 40s
     restart: unless-stopped
+
+secrets:
+  hfao_admin_password:
+    file: ${HFAO_ADMIN_PASSWORD_FILE:-/dev/null}
 
 volumes:
   hfao-data:

@@ -529,6 +529,12 @@ class ControlPlane:
             ).fetchone()
         return dict(row) if row else None
 
+    def _default_workspace(self) -> dict[str, Any]:
+        """The ``default`` workspace, created if missing. Call in a transaction."""
+        return self.get_workspace_by_slug("default") or self.create_workspace(
+            slug="default", name="Default"
+        )
+
     def list_workspaces(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._con.execute(
@@ -580,9 +586,7 @@ class ControlPlane:
             with self._write_transaction():
                 if project_id in self.project_ids():
                     return
-                ws = self.get_workspace_by_slug("default") or self.create_workspace(
-                    slug="default", name="Default"
-                )
+                ws = self._default_workspace()
                 taken = {p["slug"] for p in self.list_projects(ws["id"])}
                 self.create_project_with_id(
                     project_id=project_id,
@@ -684,12 +688,31 @@ class ControlPlane:
         with self._write_transaction():
             if self.get_user(username) is not None:
                 raise ValueError(f"user {username!r} already exists")
-            self._con.execute(
-                "INSERT INTO users (username, workspace_id, role, password_hash, "
-                "created_at) VALUES (?, ?, ?, ?, ?)",
-                (username, workspace_id, role, password_hash, _now()),
-            )
-            user = self.get_user(username)
+            return self._insert_user(username, password_hash, workspace_id, role)
+
+    def create_first_owner(
+        self, *, username: str, password_hash: str
+    ) -> dict[str, Any] | None:
+        """Insert an owner of the ``default`` workspace if there is no user at all.
+
+        Returns ``None`` when there is one. Safe to call from several processes
+        at once: one of them creates the owner (§16 Q-49).
+        """
+        with self._write_transaction():
+            if self.has_users():
+                return None
+            workspace_id = self._default_workspace()["id"]
+            return self._insert_user(username, password_hash, workspace_id, "owner")
+
+    def _insert_user(
+        self, username: str, password_hash: str, workspace_id: str, role: str
+    ) -> dict[str, Any]:
+        self._con.execute(
+            "INSERT INTO users (username, workspace_id, role, password_hash, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            (username, workspace_id, role, password_hash, _now()),
+        )
+        user = self.get_user(username)
         assert user is not None
         return user
 

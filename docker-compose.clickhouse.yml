@@ -6,7 +6,8 @@
 #     docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up
 #
 # Create the first cockpit user with the same two -f options and
-# ``run --rm cockpit user add NAME --role owner``.
+# ``run --rm cockpit user add NAME --role owner``, or set HFAO_ADMIN_USER and
+# HFAO_ADMIN_PASSWORD_FILE as in the base file.
 #
 # The base file's one container becomes three: the cockpit (with the MCP
 # server), ingest and the background workers. The shared ``hfao-data`` volume
