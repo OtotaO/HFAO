@@ -75,14 +75,16 @@ class StorageBackend(Protocol):
         self,
         keys: Collection[tuple[str, str, str]],
         *,
-        started: tuple[datetime, datetime] | None = None,
+        started: Collection[datetime] | None = None,
     ) -> list[Observation]:
         """The stored observations among ``keys``, in no particular order.
 
         A key is ``(project_id, trace_id, observation_id)``. One query for all
         of them: the ingest plane looks up whole batches (§16 Q-23).
-        ``started`` (inclusive) bounds their start times where the caller knows
-        them, which spares reading the rest of a large table.
+        ``started`` holds the start times of copies of these observations. It
+        spares a backend whose storage key contains the start time from reading
+        the whole table: that one may then leave out rows which such copies
+        would not replace.
         """
         ...
 

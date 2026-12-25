@@ -604,12 +604,10 @@ def test_get_observations_returns_the_latest_versions(
     for row in rows:
         backend.write_events([row])
     keys = [(project, "t1", f"o{i}") for i in (0, 1, 1, 7)]
-    got = backend.get_observations(keys, started=(_T0, _T0))
+    got = backend.get_observations(keys, started=[_T0])
     assert sorted((o.project_id, o.observation_id, o.event_version) for o in got) == [
         (project, "o0", 3),
         (project, "o1", 3),
     ]
     assert len(backend.get_observations([(project, "t1", "o\t'\n\\é")])) == 1
-    later = _T0 + timedelta(hours=1)
-    assert backend.get_observations(keys, started=(later, later)) == []
     assert backend.get_observations([]) == []

@@ -11,7 +11,6 @@ semantics documented in §4.2.
 
 from __future__ import annotations
 
-import math
 import re
 import threading
 import time
@@ -299,7 +298,7 @@ class ClickHouseBackend:
         self,
         keys: Collection[tuple[str, str, str]],
         *,
-        started: tuple[datetime, datetime] | None = None,
+        started: Collection[datetime] | None = None,
     ) -> list[Observation]:
         if not keys:
             return []
@@ -314,18 +313,19 @@ class ClickHouseBackend:
             structure=["p String", "t String", "o String"],
         )
         params: dict[str, Any] = {}
-        window = ""
+        hours = ""
         if started is not None:
-            # Whole seconds: the column keeps milliseconds.
-            window = (
-                "AND start_time >= toDateTime64(%(from)s, 3, 'UTC') "
-                "AND start_time < toDateTime64(%(to)s, 3, 'UTC') "
+            # The very expression of the sorting key. A range of start times
+            # would not do: toStartOfHour() wraps around in 2106, so the primary
+            # index would exclude rows that are inside the range.
+            hours = (
+                "AND toStartOfHour(start_time) IN "
+                "(SELECT toStartOfHour(toDateTime64(arrayJoin(%(hours)s), 3, 'UTC'))) "
             )
-            params["from"] = math.floor(started[0].timestamp())
-            params["to"] = math.floor(started[1].timestamp()) + 1
+            params["hours"] = sorted({int(t.timestamp()) // 3600 * 3600 for t in started})
         sql = (
             "SELECT * FROM events FINAL WHERE project_id IN (SELECT p FROM wanted) "
-            f"{window}"
+            f"{hours}"
             "AND (project_id, trace_id, observation_id) IN (SELECT p, t, o FROM wanted)"
         )
         with self._lock:

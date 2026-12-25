@@ -1,0 +1,118 @@
+"""Defects found in the second review of the ingest plane (§7, §16 Q-23, Q-44)."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import msgspec
+import pytest
+from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
+from hfao.ingest.messages import MessageEvent
+from hfao.ingest.server import store_batch
+from hfao.schema.events import Observation
+from hfao.storage import StorageBackend
+from hfao.storage.duckdb_backend import DuckDBBackend
+
+_T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_NONE_LEFT: tuple[list[Any], list[Any], list[Any]] = ([], [], [])
+
+
+def _obs(project: str, i: int | str = 1, *, version: int = 16, **fields: Any) -> Observation:
+    defaults: dict[str, Any] = {
+        "trace_id": "t1",
+        "name": "chat",
+        "type": "GENERATION",
+        "start_time": _T0,
+        "ingested_at": _T0,
+    }
+    return Observation(
+        project_id=project,
+        observation_id=f"o{i}",
+        event_version=version,
+        **{**defaults, **fields},
+    )
+
+
+def _message(project: str, text: str = "hi", *, i: int = 1, second: int = 0) -> MessageEvent:
+    return MessageEvent(
+        project_id=project,
+        trace_id="t1",
+        observation_id=f"o{i}",
+        name="gen_ai.user.message",
+        timestamp=_T0 + timedelta(seconds=second),
+        message=json.dumps({"role": "user", "content": text}),
+    )
+
+
+def _contents(obs: Observation, store: LocalBodyStore | None = None) -> list[str]:
+    text = obs.input
+    if not text and obs.input_ref and store:
+        text = store.get(obs.input_ref)
+    return [m["content"] for m in json.loads(text or "[]")]
+
+
+@pytest.fixture(params=["duckdb", "clickhouse"])
+def backend(request: pytest.FixtureRequest) -> Iterator[StorageBackend]:
+    b: StorageBackend
+    if request.param == "duckdb":
+        b = DuckDBBackend(":memory:")
+    else:
+        dsn = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
+        if not dsn:
+            pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+        from hfao.storage.clickhouse_backend import ClickHouseBackend
+
+        b = ClickHouseBackend(dsn)
+    b.init_schema()
+    yield b
+    b.close()
+
+
+@pytest.fixture
+def project() -> str:
+    return f"prj-{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture
+def offloader(tmp_path: Path) -> BodyOffloader:
+    return BodyOffloader(LocalBodyStore(tmp_path / "bodies"), threshold_bytes=2_000)
+
+
+# --------------------------------------------------------------------------
+# §7.4, Q-23 — copies of a span that has merged messages
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("moved_ms", [1, 2_000, -2_000])
+def test_a_span_sent_again_with_another_start_time_keeps_its_messages(
+    backend: StorageBackend, offloader: BodyOffloader, project: str, moved_ms: int
+) -> None:
+    start = _T0 + timedelta(minutes=5)
+    v1 = _obs(project, start_time=start)
+    assert store_batch(backend, offloader, ([v1], [], [_message(project)])) == _NONE_LEFT
+    v2 = _obs(
+        project, version=32, model="second", start_time=start + timedelta(milliseconds=moved_ms)
+    )
+    assert store_batch(backend, offloader, ([v2], [], [])) == _NONE_LEFT
+    [row] = backend.get_trace(project, "t1")
+    assert (row.model, _contents(row)) == ("second", ["hi"])
+
+
+def test_an_odd_start_time_in_a_batch_does_not_hide_the_stored_spans(
+    backend: StorageBackend, offloader: BodyOffloader, project: str
+) -> None:
+    """2106 is where ClickHouse's hours wrap around, 2262 the end of int64 ns."""
+    odd = [datetime(year, 4, 11, tzinfo=timezone.utc) for year in (1970, 2110, 2239, 2262)]
+    v1 = [_obs(project, i, start_time=t) for i, t in enumerate([_T0, *odd])]
+    messages = [_message(project, i=i) for i in range(len(v1))]
+    assert store_batch(backend, offloader, (v1, [], messages)) == _NONE_LEFT
+    v2 = [msgspec.structs.replace(o, event_version=32, model="second") for o in v1]
+    assert store_batch(backend, offloader, (v2, [], [])) == _NONE_LEFT
+    rows = backend.get_trace(project, "t1")
+    assert [(r.model, _contents(r)) for r in rows] == [("second", ["hi"])] * len(v1)

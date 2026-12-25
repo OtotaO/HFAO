@@ -229,27 +229,31 @@ def write_observations(
     if not again:
         return
     with merge_lock():
-        stored = {_key(o): o for o in _lookup(backend, again)}
-        backend.write_events([_with_messages_of(o, stored.get(_key(o))) for o in again])
+        stored: dict[tuple[str, str, str], list[Observation]] = {}
+        for row in _lookup(backend, again):
+            stored.setdefault(_key(row), []).append(row)
+        backend.write_events([_with_messages_of(o, stored.get(_key(o), [])) for o in again])
 
 
 def _lookup(backend: StorageBackend, observations: list[Observation]) -> list[Observation]:
     if not observations:
         return []
-    starts = [_utc(o.start_time) for o in observations]
     return backend.get_observations(
-        {_key(o) for o in observations}, started=(min(starts), max(starts))
+        {_key(o) for o in observations}, started={_utc(o.start_time) for o in observations}
     )
 
 
-def _with_messages_of(obs: Observation, older: Observation | None) -> Observation:
-    if older is None or older.event_version >= obs.event_version:
+def _with_messages_of(obs: Observation, stored: list[Observation]) -> Observation:
+    # ClickHouse keeps one row per hour in which copies of the span started.
+    older = [o for o in stored if o.event_version < obs.event_version]
+    if not older:
         return obs
+    latest = max(older, key=lambda o: o.event_version)
     kept: dict[str, Any] = {}
     for field in ("input", "output"):
         if _has(obs, field):
             continue
-        text, ref = getattr(older, field), getattr(older, f"{field}_ref")
+        text, ref = getattr(latest, field), getattr(latest, f"{field}_ref")
         try:
             body = text or (read_body(ref) if ref else "")
         except (OSError, ValueError, zstandard.ZstdError) as e:

@@ -331,16 +331,14 @@ class DuckDBBackend:
         self,
         keys: Collection[tuple[str, str, str]],
         *,
-        started: tuple[datetime, datetime] | None = None,
+        started: Collection[datetime] | None = None,
     ) -> list[Observation]:
         if not keys:
             return []
+        # ``started`` is of no use here: the key does not contain it, and a
+        # copy of a span replaces the stored one whatever its start time.
         projects, traces, ids = zip(*keys, strict=True)
         params: list[Any] = [list(projects), list(traces), list(ids)]
-        window = ""
-        if started is not None:
-            window = "WHERE e.start_time BETWEEN CAST(? AS TIMESTAMPTZ) AND CAST(? AS TIMESTAMPTZ)"
-            params += started
         # Two steps, so that the wide columns are read for the found rows only.
         with self._query():
             found = self._con.execute(
@@ -348,7 +346,7 @@ class DuckDBBackend:
                 "unnest(CAST(? AS VARCHAR[])) AS t, unnest(CAST(? AS VARCHAR[])) AS o) "
                 "SELECT arg_max(e.rowid, e.event_version) FROM events e JOIN k "
                 "ON e.project_id = k.p AND e.trace_id = k.t AND e.observation_id = k.o "
-                f"{window} GROUP BY k.p, k.t, k.o",
+                "GROUP BY k.p, k.t, k.o",
                 params,
             ).fetchall()
             if not found:
