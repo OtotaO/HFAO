@@ -2,16 +2,160 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import time
+import uuid
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
+import hfao.ingest.messages as messages_mod
+import hfao.ingest.server as server_mod
 import pytest
+from hfao.config import HFAOConfig
+from hfao.ingest.body_offload import LocalBodyStore
+from hfao.ingest.buffer import IngestBuffer, MemoryBuffer, RedisBuffer
 from hfao.ingest.flush import bisect_rows
 from hfao.ingest.normalize import normalize
 from hfao.ingest.prices import ModelPrice
+from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.otlp import Span
+from hfao.storage import StorageBackend
+from hfao.storage.duckdb_backend import DuckDBBackend
+from starlette.testclient import TestClient
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_NS = 1_700_000_000_000_000_000
+_JSON = {"content-type": "application/json"}
+
+
+def _any(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return {"kvlistValue": {"values": _attrs(value)}}
+    return {"stringValue": value}
+
+
+def _attrs(values: dict[str, Any]) -> list[dict[str, Any]]:
+    return [{"key": k, "value": _any(v)} for k, v in values.items()]
+
+
+def _trace(project: str, *spans: str, **attrs: str) -> bytes:
+    """An OTLP export of one span per 16-digit id."""
+    rows = [
+        {
+            "traceId": "a" * 32,
+            "spanId": span,
+            "name": "chat",
+            "startTimeUnixNano": str(_NS),
+            "endTimeUnixNano": str(_NS + 5_000_000),
+            "attributes": _attrs({"gen_ai.operation.name": "chat", **attrs}),
+        }
+        for span in spans or ("b" * 16,)
+    ]
+    resource = {"attributes": _attrs({"hfao.project_id": project})}
+    doc = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": rows}]}]}
+    return json.dumps(doc).encode()
+
+
+def _logs(project: str, *records: tuple[int, str, Any], span: str = "b" * 16) -> bytes:
+    """An OTLP export of ``(second, message kind, body)`` records."""
+    rows = [
+        {
+            "traceId": "a" * 32,
+            "spanId": span,
+            "eventName": f"gen_ai.{kind}",
+            "timeUnixNano": str(_NS + second * 1_000_000_000),
+            "body": _any(body),
+        }
+        for second, kind, body in records
+    ]
+    resource = {"attributes": _attrs({"hfao.project_id": project})}
+    doc = {"resourceLogs": [{"resource": resource, "scopeLogs": [{"logRecords": rows}]}]}
+    return json.dumps(doc).encode()
+
+
+def _wait(check: Callable[[], Any], timeout: float = 20.0) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if got := check():
+            return got
+        time.sleep(0.02)
+    raise AssertionError("condition not reached in time")
+
+
+@pytest.fixture
+def project() -> str:
+    return f"prj-{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture(params=["duckdb", "clickhouse"])
+def backend(request: pytest.FixtureRequest) -> Iterator[StorageBackend]:
+    b: StorageBackend
+    if request.param == "duckdb":
+        b = DuckDBBackend(":memory:")
+    else:
+        dsn = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
+        if not dsn:
+            pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+        from hfao.storage.clickhouse_backend import ClickHouseBackend
+
+        b = ClickHouseBackend(dsn)
+    b.init_schema()
+    yield b
+    b.close()
+
+
+@pytest.fixture(params=["memory", "redis"])
+def buffer(request: pytest.FixtureRequest) -> IngestBuffer:
+    if request.param == "redis":
+        return RedisBuffer(request.getfixturevalue("redis_url"))
+    return MemoryBuffer()
+
+
+class _Stack:
+    """The ingest app with its writer and merger."""
+
+    def __init__(self, backend: StorageBackend, buffer: IngestBuffer, tmp_path: Path) -> None:
+        self.backend = backend
+        self.bodies = tmp_path / "bodies"
+        self.writer = IngestWriter(backend=backend, buffer=buffer)
+        cfg = HFAOConfig(
+            bodies_path=str(self.bodies),
+            control_plane_dsn=f"sqlite:///{tmp_path / 'control.db'}",
+            body_offload_threshold_bytes=2_000,
+        )
+        app = create_app(backend=backend, buffer=buffer, config=cfg, on_shutdown=self.writer.stop)
+        self.client = TestClient(app)
+
+    def __enter__(self) -> _Stack:
+        self.writer.start()
+        self.client.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.client.__exit__(None, None, None)
+
+    def post(self, path: str, body: bytes) -> int:
+        return self.client.post(path, content=body, headers=_JSON).status_code
+
+    def input(self, project: str) -> list[dict[str, Any]]:
+        rows = self.backend.get_trace(project, "a" * 32)
+        if not rows:
+            return []
+        obs = rows[0]
+        ref = obs.input_ref
+        text = obs.input or (LocalBodyStore(self.bodies).get(ref) if ref else "")
+        return json.loads(text) if text else []
+
+
+@pytest.fixture
+def quick(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(messages_mod, "_POLL_S", 0.05)
+    monkeypatch.setattr(messages_mod, "_RETRY_DELAYS_S", (0.1,) * 200)
+    monkeypatch.setattr(server_mod, "_BATCH_MAX_AGE_S", 0.1)
 
 
 # --------------------------------------------------------------------------
@@ -127,3 +271,98 @@ def test_a_quick_split_reports_no_progress(caplog: pytest.LogCaptureFixture) -> 
     with caplog.at_level(logging.WARNING, logger="hfao.ingest.flush"):
         assert bisect_rows(write, list(range(100))) == [3]
     assert not caplog.records
+
+
+# --------------------------------------------------------------------------
+# Q-56 — message events
+# --------------------------------------------------------------------------
+
+_USER = (0, "user.message", {"content": "hi"})
+_TOOL = (2, "tool.message", {"content": "4 degrees", "id": "call_1"})
+_SYSTEM = (1, "system.message", {"content": "be brief, ask bob@example.com"})
+_SYSTEM_2 = (3, "system.message", "answer in German")
+
+
+@pytest.mark.parametrize(
+    "arrival",
+    [
+        (_SYSTEM_2, _TOOL, _USER, _SYSTEM),
+        (_SYSTEM, _USER, _TOOL, _SYSTEM_2),
+        (_USER, _TOOL, _SYSTEM, _SYSTEM_2),
+    ],
+)
+def test_system_messages_come_first_in_the_input(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    tmp_path: Path,
+    project: str,
+    quick: None,
+    arrival: tuple[tuple[int, str, Any], ...],
+) -> None:
+    with _Stack(backend, buffer, tmp_path) as s:
+        assert s.post("/v1/traces", _trace(project)) == 200
+        for i, record in enumerate(arrival, start=1):
+            assert s.post("/v1/logs", _logs(project, record)) == 200
+            _wait(lambda n=i: len(s.input(project)) == n)
+        # §16 Q-56 makes this shape the rule.
+        at = "2023-11-14T22:13:2{}.000000+00:00".format
+        assert s.input(project) == [
+            {
+                "role": "system",
+                "content": "be brief, ask [REDACTED:email]",
+                "event_name": "gen_ai.system.message",
+                "timestamp": at(1),
+            },
+            {
+                "role": "system",
+                "content": "answer in German",
+                "event_name": "gen_ai.system.message",
+                "timestamp": at(3),
+            },
+            {
+                "role": "user",
+                "content": "hi",
+                "event_name": "gen_ai.user.message",
+                "timestamp": at(0),
+            },
+            {
+                "role": "tool",
+                "content": "4 degrees",
+                "id": "call_1",
+                "event_name": "gen_ai.tool.message",
+                "timestamp": at(2),
+            },
+        ]
+
+
+def test_a_large_system_message_is_offloaded_and_keeps_its_place(
+    tmp_path: Path, project: str, quick: None
+) -> None:
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    big = (5, "system.message", {"content": "x" * 5_000})
+    with _Stack(db, MemoryBuffer(), tmp_path) as s:
+        s.post("/v1/logs", _logs(project, big))
+        s.post("/v1/traces", _trace(project))
+        _wait(lambda: s.input(project))
+        [obs] = db.get_trace(project, "a" * 32)
+        assert obs.input_ref and not obs.input
+        s.post("/v1/logs", _logs(project, _USER))
+        _wait(lambda: [m["role"] for m in s.input(project)] == ["system", "user"])
+
+
+def test_the_input_a_span_carries_wins_over_system_messages(
+    tmp_path: Path, project: str, quick: None
+) -> None:
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    own = [{"role": "user", "content": "own"}]
+    with _Stack(db, MemoryBuffer(), tmp_path) as s:
+        s.post("/v1/traces", _trace(project, **{"gen_ai.input.messages": json.dumps(own)}))
+        s.post("/v1/logs", _logs(project, _SYSTEM, (4, "choice", {"message": {"content": "x"}})))
+        _wait(lambda: (t := db.get_trace(project, "a" * 32)) and t[0].output)
+        assert s.input(project) == own
+
+
+def test_messages_wait_about_four_minutes_for_their_span() -> None:
+    assert 230 <= sum(messages_mod._RETRY_DELAYS_S) <= 270  # pyright: ignore[reportPrivateUsage]

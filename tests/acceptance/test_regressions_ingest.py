@@ -1100,7 +1100,7 @@ def test_log_record_outside_q23_is_logged(
 ) -> None:
     client, buffer = ingest_client
     with caplog.at_level(logging.WARNING, logger="hfao.ingest.server"):
-        r = _post_logs(client, _logs_request(event_name="gen_ai.system.message"))
+        r = _post_logs(client, _logs_request(event_name="gen_ai.other.message"))
     assert r.status_code == 200
     assert "not merged" in caplog.text
     _, scores = _drain_all(buffer)

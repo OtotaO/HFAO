@@ -1,18 +1,19 @@
 """Merging ``gen_ai`` message log records into their parent observation.
 
-SPEC §5.1, §16 Q-23. ``gen_ai.user.message`` / ``gen_ai.tool.message`` records
-become the parent's ``input``, ``gen_ai.assistant.message`` / ``gen_ai.choice``
-its ``output``. Records and spans arrive in separate requests, in any order and
-possibly in different processes, so :class:`MessageMerger` works on stored rows:
-it reads the parent, adds the messages the row lacks and writes it back, under a
-lock that all workers share. A message is finished only when a later read finds
-it in the stored row; until then the merge is repeated. A newer copy of the span
-that arrives afterwards takes the merged messages over
-(:func:`write_observations`).
+SPEC §5.1, §16 Q-23 and Q-56. ``gen_ai.system.message``, ``gen_ai.user.message``
+and ``gen_ai.tool.message`` records become the parent's ``input``,
+``gen_ai.assistant.message`` / ``gen_ai.choice`` its ``output``. Records and
+spans arrive in separate requests, in any order and possibly in different
+processes, so :class:`MessageMerger` works on stored rows: it reads the parent,
+adds the messages the row lacks and writes it back, under a lock that all
+workers share. A message is finished only when a later read finds it in the
+stored row; until then the merge is repeated. A newer copy of the span that
+arrives afterwards takes the merged messages over (:func:`write_observations`).
 
-The merged body is a JSON list of messages. Each one names the log event it came
-from (``event_name``, ``timestamp``), which tells a body built here, which may be
-extended, from one the span itself carried, which always wins.
+The merged body is a JSON list of messages, by time but system messages first.
+Each one names the log event it came from (``event_name``, ``timestamp``), which
+tells a body built here, which may be extended, from one the span itself
+carried, which always wins.
 """
 
 from __future__ import annotations
@@ -55,7 +56,12 @@ _SPLIT_TIME_S = 5.0
 _DEAD_LETTER_MAX_MESSAGES = 10_000
 _DEAD_LETTER_MAX_BYTES = 32 * 1024 * 1024
 
-_INPUT_EVENTS = {"gen_ai.user.message": "user", "gen_ai.tool.message": "tool"}
+_SYSTEM_EVENT = "gen_ai.system.message"
+_INPUT_EVENTS = {
+    _SYSTEM_EVENT: "system",
+    "gen_ai.user.message": "user",
+    "gen_ai.tool.message": "tool",
+}
 _OUTPUT_EVENTS = {"gen_ai.assistant.message": "assistant", "gen_ai.choice": "assistant"}
 MESSAGE_EVENTS = frozenset((*_INPUT_EVENTS, *_OUTPUT_EVENTS))
 
@@ -455,9 +461,8 @@ def _merge_body(
             added = True
     if not added:
         return None
-    return json.dumps(
-        sorted(messages, key=lambda m: str(m["timestamp"])), ensure_ascii=False
-    )
+    messages.sort(key=lambda m: (m["event_name"] != _SYSTEM_EVENT, str(m["timestamp"])))
+    return json.dumps(messages, ensure_ascii=False)
 
 
 def _as_message(e: MessageEvent) -> dict[str, Any]:

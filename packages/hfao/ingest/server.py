@@ -556,8 +556,8 @@ async def _handle_logs(
     if unmerged:
         log.warning(
             "/v1/logs: %d gen_ai record(s) acknowledged but not merged into their "
-            "parent observation: SPEC §16 Q-23 covers user, tool and assistant "
-            "messages and choices only",
+            "parent observation: SPEC §16 Q-23 and Q-56 cover system, user, tool "
+            "and assistant messages and choices only",
             unmerged,
         )
     denied = await auth.denied_projects(identity, {project for project, _, _ in accepted})

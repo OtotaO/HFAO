@@ -665,7 +665,7 @@ def test_messages_without_ids_are_rejected_and_other_events_warned_about(
     r = client.post("/v1/logs", content=body, headers=_PB)
     reply = logs_service_pb2.ExportLogsServiceResponse.FromString(r.content)
     assert reply.partial_success.rejected_log_records == 1
-    client.post("/v1/logs", content=_logs("p", ("gen_ai.system.message", "s")), headers=_PB)
+    client.post("/v1/logs", content=_logs("p", ("gen_ai.other.message", "s")), headers=_PB)
     assert "not merged" in caplog.text
     assert _queued(buf) == 0
 
