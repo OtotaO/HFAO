@@ -38,6 +38,12 @@ class BodyStore(Protocol):
 
     def get(self, uri: str) -> str: ...
 
+    def find(
+        self, *, project_id: str, trace_id: str, observation_id: str, field: str
+    ) -> str | None:
+        """The body stored under this key, or ``None``."""
+        ...
+
 
 class LocalBodyStore:
     """Filesystem-backed ``BodyStore`` writing zstd-compressed JSON payloads.
@@ -84,6 +90,14 @@ class LocalBodyStore:
             / f"{safe_component(observation_id)}.{field}.json.zst"
         )
 
+    def find(
+        self, *, project_id: str, trace_id: str, observation_id: str, field: str
+    ) -> str | None:
+        try:
+            return _read(self._path(project_id, trace_id, observation_id, field))
+        except FileNotFoundError:
+            return None
+
     def get(self, uri: str) -> str:
         return read_body(uri)
 
@@ -121,6 +135,15 @@ class BodyOffloader:
     def load(self, ref: str) -> str:
         """Read back a body that :meth:`offload` stored."""
         return self._store.get(ref)
+
+    def stored_body(self, obs: Observation, field: str) -> str | None:
+        """What the store holds where :meth:`offload` would put this body."""
+        return self._store.find(
+            project_id=obs.project_id,
+            trace_id=obs.trace_id,
+            observation_id=obs.observation_id,
+            field=field,
+        )
 
     def exceeds(self, body: str) -> bool:
         return len(body.encode("utf-8")) > self._threshold

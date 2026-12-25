@@ -532,6 +532,25 @@ def test_a_replayed_span_keeps_the_merged_messages(
     assert json.loads(row.input or "")[0]["content"] == "hi"
 
 
+def test_a_merge_spares_the_body_of_a_copy_not_stored_yet(
+    backend: StorageBackend, tmp_path: Path, project: str, quick: None
+) -> None:
+    own = json.dumps([{"role": "user", "content": "own " + "x" * 5_000}])
+    buf = MemoryBuffer()
+    with _Stack(backend, buf, tmp_path) as s:
+        s.post("/v1/traces", _traces(project))
+        backend.write_events(buf.drain(timeout=0.5)[0])
+        # Received and offloaded, but the writer has not come to it.
+        s.post("/v1/traces", _traces(project, **{"gen_ai.input.messages": own}))
+        s.post("/v1/logs", _logs(project, "log " + "y" * 5_000))
+        time.sleep(0.4)
+        s.writer.start()
+        _wait(lambda: s.contents(project) == [json.loads(own)[0]["content"]])
+        _wait(lambda: not buf._messages_held)  # pyright: ignore[reportPrivateUsage]
+        assert s.contents(project) == [json.loads(own)[0]["content"]]
+        assert buf.dlq_size == 0
+
+
 def test_messages_without_a_parent_do_not_hold_up_spans(
     tmp_path: Path, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

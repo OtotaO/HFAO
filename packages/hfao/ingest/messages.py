@@ -65,6 +65,10 @@ MergeResult = Literal["stored", "written", "failed"]
 MergeLock = Callable[[], AbstractContextManager[None]]
 
 
+class _NewerCopyPendingError(Exception):
+    """The body store already holds the body of a span copy not stored yet."""
+
+
 class MessageEvent(msgspec.Struct, frozen=True, kw_only=True):
     """One redacted message record waiting for its parent observation."""
 
@@ -115,6 +119,8 @@ def merge_events(
     )
     if new_input is None and new_output is None:
         return None
+    _spare_newer_copy(obs, "input", new_input, offloader)
+    _spare_newer_copy(obs, "output", new_output, offloader)
     return offloader.offload(
         msgspec.structs.replace(
             obs,
@@ -130,6 +136,22 @@ def merge_events(
             ingested_at=datetime.now(timezone.utc),
         )
     )
+
+
+def _spare_newer_copy(
+    obs: Observation, field: str, merged: str | None, offloader: BodyOffloader
+) -> None:
+    """Raise if writing ``merged`` would replace a body the span itself carried.
+
+    Bodies are offloaded when a span is received, under a key that all copies of
+    the span share (§6.6), so the one there may belong to a copy that is still
+    in the buffer. That copy takes precedence once it is stored.
+    """
+    if merged is None or not offloader.exceeds(merged):
+        return
+    there = offloader.stored_body(obs, field)
+    if there is not None and _parse_merged(there) is None:
+        raise _NewerCopyPendingError(field)
 
 
 def store_messages(
@@ -167,6 +189,8 @@ def _merge_group(
         idxs = by_parent[_key(parent)]
         try:
             merged = merge_events(parent, [events[i] for i in idxs], offloader)
+        except _NewerCopyPendingError:
+            continue
         except Exception:  # noqa: BLE001 — one bad body must not stop the rest
             log.exception("cannot merge messages into observation %s", parent.observation_id)
             continue
