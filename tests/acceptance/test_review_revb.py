@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from hfao.ingest.body_offload import LocalBodyStore
-from hfao.ingest.buffer import MemoryBuffer
+from hfao.ingest.buffer import MemoryBuffer, file_dead_letters, replay_dead_letter
 from hfao.ingest.flush import is_connection_error
 from hfao.ingest.redact import Redactor
 from hfao.ingest.server import IngestWriter
@@ -188,3 +188,16 @@ def test_server_state_errors_are_told_from_row_errors(message: str, unavailable:
     from clickhouse_connect.driver.exceptions import DatabaseError
 
     assert is_connection_error(DatabaseError(message)) is unavailable
+
+
+def test_two_replays_at_once_do_not_trip_over_each_other(tmp_path: Path) -> None:
+    buf = MemoryBuffer(dlq_dir=tmp_path)
+    for i in range(3):
+        buf.put_dlq([_obs(i)], [])
+    files = sorted(tmp_path.glob("*.msgpack"))
+    ours = file_dead_letters(tmp_path)
+    first = next(ours)
+    files[0].unlink()  # the other replay finished this one after we read it,
+    files[1].unlink()  # and this one before
+    assert replay_dead_letter(first, lambda rows: ([], [], [])) == (1, 0)
+    assert [letter.name for letter in ours] == [str(files[2])]

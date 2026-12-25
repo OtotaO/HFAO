@@ -30,6 +30,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -566,12 +567,19 @@ class DeadLetter:
 
 
 def file_dead_letters(dlq_dir: Path) -> Iterator[DeadLetter]:
-    """The batches in the ``dead-letter/`` directory, oldest first."""
+    """The batches in the ``dead-letter/`` directory, oldest first.
+
+    Another replay may be at work too; a batch it has removed is skipped.
+    """
     for path in sorted(dlq_dir.glob("*.msgpack")):
+        try:
+            payload = path.read_bytes()
+        except FileNotFoundError:
+            continue
         yield DeadLetter(
             name=str(path),
-            payload=path.read_bytes(),
-            remove=path.unlink,
+            payload=payload,
+            remove=partial(path.unlink, missing_ok=True),
             add=lambda payload: _write_dlq_file(dlq_dir, payload),
         )
 
