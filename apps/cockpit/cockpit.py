@@ -25,8 +25,8 @@ Every other listener is ``api_visibility="private"`` and is not exported.
 
 Deferrals (§16 Q-17) are surfaced honestly in the UI:
 
-- **Evals** tab launches offline eval runs (echo runtime; a cockpit
-  runtime URL waits on §16 Q-32) and lists past runs from the ``scores``
+- **Evals** tab launches offline eval runs (echo runtime only; the
+  cockpit takes no runtime URL) and lists past runs from the ``scores``
   table (grouped by ``eval_run_id``); a failed gate is highlighted.
 - **Monitors** tab lists monitors and creates them through the §8.4
   ``hfao.compute.monitor`` engine; the NL→SQL preview uses the deterministic
@@ -641,8 +641,8 @@ def cockpit_evals_list(project: str) -> list[list[Any]]:
 
 EVALS_DEFER_NOTICE = (
     "Launch an offline eval run over a dataset below (echo runtime; runs "
-    "against a live agent runtime go through `hfao eval run --runtime-url` or "
-    "the MCP `run_eval` tool, see §16 Q-32). Past runs are grouped from the "
+    "against a live agent runtime go through `hfao eval run --runtime` or "
+    "the MCP `run_eval` tool). Past runs are grouped from the "
     "`scores` table by `eval_run_id`."
 )
 
@@ -657,9 +657,9 @@ def cockpit_launch_eval(
 
     ``evaluators`` is a list or a comma-separated string; ``gate`` an
     optional §8.2 gate expression (e.g. ``exact_match>=0.9``). The run uses
-    the runner's echo runtime: an operator-supplied runtime URL from the
-    cockpit is not offered while §16 Q-32 (runtime_url restrictions) is
-    open. Raises ``ValueError`` / ``KeyError`` on bad input.
+    the runner's echo runtime. Runs against a live runtime go through
+    ``hfao eval run --runtime`` or the MCP ``run_eval`` tool (§16 Q-32).
+    Raises ``ValueError`` / ``KeyError`` on bad input.
     """
     from hfao.compute.eval.runner import run_eval
 
