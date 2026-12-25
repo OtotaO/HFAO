@@ -162,6 +162,14 @@ def test_dlq_on_persistent_storage_failure(
         ) -> int:
             return len(list(edges))
 
+        def get_observations(
+            self,
+            keys: Collection[tuple[str, str, str]],
+            *,
+            started: tuple[datetime, datetime] | None = None,
+        ) -> list[Observation]:
+            return []
+
         def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
             return []
 

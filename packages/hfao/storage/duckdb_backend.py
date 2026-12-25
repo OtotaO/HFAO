@@ -225,6 +225,41 @@ class DuckDBBackend:
             rows = cur.fetchall()
         return [_row_to_observation(dict(zip(cols, r, strict=True))) for r in rows]
 
+    def get_observations(
+        self,
+        keys: Collection[tuple[str, str, str]],
+        *,
+        started: tuple[datetime, datetime] | None = None,
+    ) -> list[Observation]:
+        if not keys:
+            return []
+        projects, traces, ids = zip(*keys, strict=True)
+        params: list[Any] = [list(projects), list(traces), list(ids)]
+        window = ""
+        if started is not None:
+            window = "WHERE e.start_time BETWEEN CAST(? AS TIMESTAMPTZ) AND CAST(? AS TIMESTAMPTZ)"
+            params += started
+        # Two steps, so that the wide columns are read for the found rows only.
+        with self._lock:
+            found = self._con.execute(
+                "WITH k AS (SELECT DISTINCT unnest(CAST(? AS VARCHAR[])) AS p, "
+                "unnest(CAST(? AS VARCHAR[])) AS t, unnest(CAST(? AS VARCHAR[])) AS o) "
+                "SELECT arg_max(e.rowid, e.event_version) FROM events e JOIN k "
+                "ON e.project_id = k.p AND e.trace_id = k.t AND e.observation_id = k.o "
+                f"{window} GROUP BY k.p, k.t, k.o",
+                params,
+            ).fetchall()
+            if not found:
+                return []
+            cur = self._con.execute(
+                "SELECT * FROM events WHERE rowid IN "
+                "(SELECT unnest(CAST(? AS BIGINT[])))",
+                [[r[0] for r in found]],
+            )
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+        return [_row_to_observation(dict(zip(cols, r, strict=True))) for r in rows]
+
     def list_traces(
         self,
         project_id: str,

@@ -11,6 +11,7 @@ semantics documented in §4.2.
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -241,6 +242,44 @@ class ClickHouseBackend:
         )
         with self._lock:
             res = self._client.query(sql, parameters={"p": project_id, "t": trace_id})
+        cols = list(res.column_names)
+        return [_row_to_observation(dict(zip(cols, r, strict=True))) for r in res.result_rows]
+
+    def get_observations(
+        self,
+        keys: Collection[tuple[str, str, str]],
+        *,
+        started: tuple[datetime, datetime] | None = None,
+    ) -> list[Observation]:
+        if not keys:
+            return []
+        from clickhouse_connect.driver.external import ExternalData  # noqa: PLC0415
+
+        # Sent as a table: ten thousand keys in the statement would exceed its
+        # size limit and take ten times as long.
+        external: Any = ExternalData(
+            file_name="wanted.json",
+            data=b"\n".join(msgspec.json.encode(k) for k in keys),
+            fmt="JSONCompactEachRow",
+            structure=["p String", "t String", "o String"],
+        )
+        params: dict[str, Any] = {}
+        window = ""
+        if started is not None:
+            # Whole seconds: the column keeps milliseconds.
+            window = (
+                "AND start_time >= toDateTime64(%(from)s, 3, 'UTC') "
+                "AND start_time < toDateTime64(%(to)s, 3, 'UTC') "
+            )
+            params["from"] = math.floor(started[0].timestamp())
+            params["to"] = math.floor(started[1].timestamp()) + 1
+        sql = (
+            "SELECT * FROM events FINAL WHERE project_id IN (SELECT p FROM wanted) "
+            f"{window}"
+            "AND (project_id, trace_id, observation_id) IN (SELECT p, t, o FROM wanted)"
+        )
+        with self._lock:
+            res = self._client.query(sql, parameters=params, external_data=external)
         cols = list(res.column_names)
         return [_row_to_observation(dict(zip(cols, r, strict=True))) for r in res.result_rows]
 

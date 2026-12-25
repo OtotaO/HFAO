@@ -189,6 +189,9 @@ class _RecordingBackend:
             raise RuntimeError("storage down")
         self.written.extend(events)
 
+    def get_observations(self, keys: Any, *, started: Any = None) -> list[Observation]:
+        return []
+
     def write_scores(self, scores: list[Score]) -> None:
         if self.fail:
             raise RuntimeError("storage down")

@@ -389,3 +389,23 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(messages_mod, "_POLL_S", 0.02)
     monkeypatch.setattr(messages_mod, "_RETRY_DELAYS_S", (0.05,) * 200)
     monkeypatch.setattr(server_mod, "_BATCH_MAX_AGE_S", 0.1)
+
+
+def test_get_observations_returns_the_latest_versions(
+    backend: StorageBackend, project: str
+) -> None:
+    rows = [_obs(i, project=project, event_version=v) for i in range(3) for v in (3, 1, 2)]
+    rows.append(_obs(0, project=project + "x", event_version=9))
+    rows.append(_obs("\t'\n\\é", project=project))
+    for row in rows:
+        backend.write_events([row])
+    keys = [(project, "t1", f"o{i}") for i in (0, 1, 1, 7)]
+    got = backend.get_observations(keys, started=(_T0, _T0))
+    assert sorted((o.project_id, o.observation_id, o.event_version) for o in got) == [
+        (project, "o0", 3),
+        (project, "o1", 3),
+    ]
+    assert len(backend.get_observations([(project, "t1", "o\t'\n\\é")])) == 1
+    later = _T0 + timedelta(hours=1)
+    assert backend.get_observations(keys, started=(later, later)) == []
+    assert backend.get_observations([]) == []

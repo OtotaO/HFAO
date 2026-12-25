@@ -47,6 +47,21 @@ class StorageBackend(Protocol):
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]: ...
 
+    def get_observations(
+        self,
+        keys: Collection[tuple[str, str, str]],
+        *,
+        started: tuple[datetime, datetime] | None = None,
+    ) -> list[Observation]:
+        """The stored observations among ``keys``, in no particular order.
+
+        A key is ``(project_id, trace_id, observation_id)``. One query for all
+        of them: the ingest plane looks up whole batches (§16 Q-23).
+        ``started`` (inclusive) bounds their start times where the caller knows
+        them, which spares reading the rest of a large table.
+        """
+        ...
+
     def list_traces(
         self,
         project_id: str,
