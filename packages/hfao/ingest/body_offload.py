@@ -48,8 +48,7 @@ class LocalBodyStore:
     def __init__(self, root: str | Path, *, compression_level: int = 3) -> None:
         self._root = Path(root)
         self._root.mkdir(parents=True, exist_ok=True)
-        self._cctx = zstandard.ZstdCompressor(level=compression_level)
-        self._dctx = zstandard.ZstdDecompressor()
+        self._level = compression_level
 
     def put(
         self,
@@ -70,14 +69,17 @@ class LocalBodyStore:
             / f"{safe_obs}.{field}.json.zst"
         )
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(self._cctx.compress(body.encode("utf-8")))
+        # A codec per call: zstandard objects crash the process when two threads
+        # share one, and the event loop and the message merger share this store.
+        data = zstandard.ZstdCompressor(level=self._level).compress(body.encode("utf-8"))
+        path.write_bytes(data)
         return f"file://{path.resolve().as_posix()}"
 
     def get(self, uri: str) -> str:
         if not uri.startswith("file://"):
             raise ValueError(f"LocalBodyStore cannot read non-file URI: {uri}")
         path = Path(uri.removeprefix("file://"))
-        return self._dctx.decompress(path.read_bytes()).decode("utf-8")
+        return zstandard.ZstdDecompressor().decompress(path.read_bytes()).decode("utf-8")
 
 
 def safe_component(component: str) -> str:
