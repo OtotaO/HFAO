@@ -451,6 +451,9 @@ def _from_openinference(span: Span, common: dict[str, Any]) -> Observation:
     attrs = span.attributes
     kind_raw = _to_str_or_none(attrs.get("openinference.span.kind")) or ""
     obs_type: ObservationType = _OI_KIND_TO_TYPE.get(kind_raw.upper(), "SPAN")
+    if kind_raw.upper() == "RERANKER":
+        # §5.3 "with metadata flag" (Q-45): the type alone says RETRIEVAL.
+        common["metadata"]["openinference.span.kind"] = "RERANKER"
 
     model = _to_str_or_none(attrs.get("llm.model_name"))
     model_params: dict[str, str] = {}
