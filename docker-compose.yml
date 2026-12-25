@@ -12,8 +12,10 @@
 # rather than Redis Streams. Step up to ``docker-compose.clickhouse.yml`` to
 # get the Postgres control plane + ClickHouse hot tier + Redis buffer.
 #
-# Boot:
+# Create the first cockpit user (it asks for a password), then boot. Without
+# a user the cockpit container exits and is restarted until one exists:
 #
+#     docker compose run --rm cockpit user add admin --role owner
 #     docker compose up
 #
 # Then:

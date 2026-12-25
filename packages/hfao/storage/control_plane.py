@@ -56,6 +56,16 @@ CREATE TABLE IF NOT EXISTS api_keys (
     revoked_at    TEXT
 );
 
+-- §16 Q-39 cockpit logins. A workspace that still has users cannot be deleted:
+-- removing the last user would switch the cockpit login off.
+CREATE TABLE IF NOT EXISTS users (
+    username      TEXT PRIMARY KEY,
+    workspace_id  TEXT NOT NULL REFERENCES workspaces(id),
+    role          TEXT NOT NULL CHECK (role IN ('owner','admin','member','viewer')),
+    password_hash TEXT NOT NULL,                       -- hfao.auth.users
+    created_at    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS prompt_versions (
     project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     name           TEXT NOT NULL,
@@ -586,6 +596,47 @@ class ControlPlane:
                 (workspace_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- users (§16 Q-39) ----
+
+    def create_user(
+        self, *, username: str, password_hash: str, workspace_id: str, role: str
+    ) -> dict[str, Any]:
+        """Insert a user. Raises ``ValueError`` if the username is taken."""
+        with self._write_transaction():
+            if self.get_user(username) is not None:
+                raise ValueError(f"user {username!r} already exists")
+            self._con.execute(
+                "INSERT INTO users (username, workspace_id, role, password_hash, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (username, workspace_id, role, password_hash, _now()),
+            )
+            user = self.get_user(username)
+        assert user is not None
+        return user
+
+    def get_user(self, username: str) -> dict[str, Any] | None:
+        """The user's row without the password hash."""
+        with self._lock:
+            row = self._con.execute(
+                "SELECT username, workspace_id, role, created_at FROM users "
+                "WHERE username = ?",
+                (username,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_password_hash(self, username: str) -> str | None:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT password_hash FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return str(row["password_hash"]) if row else None
+
+    def has_users(self) -> bool:
+        """Whether the cockpit login is on: it is once one user exists."""
+        with self._lock:
+            row = self._con.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+        return row is not None
 
     # ---- prompts ----
 

@@ -20,11 +20,13 @@ from __future__ import annotations
 import os
 import random
 import secrets
+import sys
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import PackageNotFoundError, version
+from ipaddress import ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, cast
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -81,6 +83,12 @@ retention_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(retention_app, name="retention")
+
+user_app = typer.Typer(
+    help="Cockpit logins (SPEC §10.5, §16 Q-39).",
+    no_args_is_help=True,
+)
+app.add_typer(user_app, name="user")
 
 
 # ---- shared helpers ----
@@ -370,8 +378,13 @@ def ingest_send(
 @app.command()
 def up(
     host: Annotated[
-        str, typer.Option("--host", help="Bind host for the cockpit.")
-    ] = "0.0.0.0",
+        str,
+        typer.Option(
+            "--host",
+            help="Bind host for the cockpit. An address other than loopback needs "
+            "a login: create the first user with `hfao user add`.",
+        ),
+    ] = "127.0.0.1",
     port: Annotated[
         int, typer.Option("--port", "-p", min=1, max=65535, help="Bind port.")
     ] = 7860,
@@ -393,7 +406,7 @@ def up(
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
     try:
-        from apps.cockpit.cockpit import demo
+        from apps.cockpit.cockpit import IN_SPACE, demo, launch_auth
     except ModuleNotFoundError as exc:
         if exc.name is None or not exc.name.startswith("apps"):
             raise
@@ -406,6 +419,20 @@ def up(
         )
         raise typer.Exit(code=1) from exc
 
+    auth = launch_auth()
+    if auth is None and not IN_SPACE and not _is_loopback(host):
+        Console(stderr=True).print(
+            f"[red]hfao up:[/red] refusing to listen on {escape(host)!r}: the "
+            "cockpit has no users, so anyone who can reach that address could "
+            "read and change every project. Create the first user and start "
+            "again:\n"
+            "  hfao user add NAME --role owner\n"
+            "  docker compose run --rm cockpit user add NAME --role owner"
+            "   (Compose)\n"
+            "or listen on this machine only with --host 127.0.0.1."
+        )
+        raise typer.Exit(code=1)
+
     # Gradio doesn't re-export `themes` at top-level; pyright flags the
     # access. Use the canonical attribute path with a strict-mode shim.
     themes_mod = gr.themes  # type: ignore[reportPrivateImportUsage]
@@ -416,7 +443,15 @@ def up(
         mcp_server=mcp_server,
         share=share,
         theme=theme,
+        auth=auth,
     )
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return host == "localhost" or ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @app.command()
@@ -1162,6 +1197,57 @@ def retention_show(
                 console.print(p)
     finally:
         cp.close()
+
+
+@user_app.command("add")
+def user_add(
+    username: Annotated[str, typer.Argument(help="Login name.")],
+    role: Annotated[str, typer.Option(help="owner, admin, member or viewer (§13.2).")],
+    workspace: Annotated[
+        str, typer.Option(help="Workspace slug the user belongs to.")
+    ] = "default",
+) -> None:
+    """Create a cockpit user; the cockpit asks for a login once one exists.
+
+    The password is prompted for, or read from the first line of standard
+    input when that is not a terminal. Restart a running `hfao up` after
+    adding the first user.
+    """
+    from hfao.auth import users
+    from hfao.auth.rbac import Role
+    from hfao.storage.control_plane import ControlPlane
+
+    if sys.stdin.isatty():
+        password = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
+    else:
+        password = sys.stdin.readline().rstrip("\r\n")
+
+    cp = ControlPlane(HFAOConfig.from_env().control_plane_dsn)
+    try:
+        cp.init_schema()
+        ws = cp.get_workspace_by_slug(workspace)
+        if ws is None:
+            if workspace != "default":
+                raise ValueError(f"no workspace with slug {workspace!r}")
+            ws = cp.create_workspace(slug="default", name="Default")
+        users.create(
+            cp,
+            username=username,
+            password=password,
+            workspace_id=ws["id"],
+            role=cast(Role, role),
+        )
+    except ValueError as exc:
+        Console(stderr=True).print(
+            f"[red]hfao user add:[/red] {escape(str(exc))}"
+        )
+        raise typer.Exit(code=1) from None
+    finally:
+        cp.close()
+    Console().print(
+        f"[green]Created user[/green] {escape(username)}: "
+        f"role {role}, workspace {escape(workspace)}"
+    )
 
 
 __all__ = ["app", "render_dashboard"]

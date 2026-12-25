@@ -28,6 +28,7 @@ $ hfao --help
 │ eval       Eval engine (SPEC §8.2): offline runs + CI gates.                                     │
 │ parquet    Warm-tier Parquet export (SPEC §16 Q-13).                                             │
 │ retention  Retention worker (SPEC §6.4): hot-tier + body purge.                                  │
+│ user       Cockpit logins (SPEC §10.5, §16 Q-39).                                                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -40,8 +41,12 @@ $ hfao up --help
  Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1.
 
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --host                               TEXT                         Bind host for the cockpit.     │
-│                                                                   [default: 0.0.0.0]             │
+│ --host                               TEXT                         Bind host for the cockpit. An  │
+│                                                                   address other than loopback    │
+│                                                                   needs a login: create the      │
+│                                                                   first user with `hfao user     │
+│                                                                   add`.                          │
+│                                                                   [default: 127.0.0.1]           │
 │ --port        -p                     INTEGER RANGE [1<=x<=65535]  Bind port. [default: 7860]     │
 │ --mcp-server      --no-mcp-server                                 Mount Gradio's auto-MCP export │
 │                                                                   (cockpit.read.* /              │
@@ -302,5 +307,43 @@ $ hfao retention show --help
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
 │ --project        TEXT  Project id; default: list all policies.                                   │
 │ --help                 Show this message and exit.                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao user`
+
+```console
+$ hfao user --help
+ Usage: hfao user [OPTIONS] COMMAND [ARGS]...
+
+ Cockpit logins (SPEC §10.5, §16 Q-39).
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
+│ add  Create a cockpit user; the cockpit asks for a login once one exists.                        │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao user add`
+
+```console
+$ hfao user add --help
+ Usage: hfao user add [OPTIONS] USERNAME
+
+ Create a cockpit user; the cockpit asks for a login once one exists.
+
+ The password is prompted for, or read from the first line of standard
+ input when that is not a terminal. Restart a running `hfao up` after
+ adding the first user.
+
+╭─ Arguments ──────────────────────────────────────────────────────────────────────────────────────╮
+│ *    username      TEXT  Login name. [required]                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ *  --role             TEXT  owner, admin, member or viewer (§13.2). [required]                   │
+│    --workspace        TEXT  Workspace slug the user belongs to. [default: default]               │
+│    --help                   Show this message and exit.                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```

@@ -138,6 +138,9 @@ def _entrypoint(dockerfile: Path) -> list[str]:
     assert len(eps) == 1, f"{dockerfile.name}: expected exactly one ENTRYPOINT"
     argv = json.loads(eps[0])
     assert isinstance(argv, list)
+    for op, args in _instructions(dockerfile):  # default arguments, if any
+        if op == "CMD":
+            argv += json.loads(args)
     return [str(a) for a in argv]
 
 

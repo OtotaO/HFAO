@@ -26,4 +26,9 @@ ENV PYTHONPATH=/app
 EXPOSE 7860
 
 # --no-sync: the environment is complete; do not re-resolve at start-up.
-ENTRYPOINT ["uv", "run", "--frozen", "--no-sync", "hfao", "up"]
+ENTRYPOINT ["uv", "run", "--frozen", "--no-sync", "hfao"]
+
+# `hfao up` exits until the control plane has a user, because 0.0.0.0 is
+# reachable through a published port (SPEC §16 Q-39). Create one with the same
+# image: docker compose run --rm cockpit user add NAME --role owner
+CMD ["up", "--host", "0.0.0.0"]

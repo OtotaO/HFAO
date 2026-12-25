@@ -3,6 +3,13 @@ HFAO {{ .Chart.AppVersion }} installed.
 Cockpit service:  {{ include "hfao.fullname" . }}-cockpit
 Ingest service:   {{ include "hfao.fullname" . }}-ingest
 
+First login: the cockpit pod exits and is restarted until its control plane has
+a user. Create one with the cockpit image (it asks for a password):
+
+  kubectl run hfao-user-add --rm -it --restart=Never \
+      --image={{ .Values.image.repository }}:{{ include "hfao.imageTag" . }} \
+      --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
+
 Local access (port-forward):
 
   kubectl port-forward svc/{{ include "hfao.fullname" . }}-cockpit \

@@ -195,7 +195,9 @@ def test_helpers_template_defines_required_partials() -> None:
     [
         # The console script, not `python -m hfao.cli` (a silent no-op: the
         # module has no __main__ block). See test_regressions_deploy_docs.py.
-        ("docker/cockpit.Dockerfile", '"hfao", "up"'),
+        # `up` is the default command so the image can also run `user add`.
+        ("docker/cockpit.Dockerfile", '"hfao"]\n'),
+        ("docker/cockpit.Dockerfile", 'CMD ["up", "--host", "0.0.0.0"]'),
         ("docker/ingest.Dockerfile", "hfao.ingest.server"),
     ],
 )

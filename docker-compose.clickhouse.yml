@@ -5,6 +5,9 @@
 #
 #     docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up
 #
+# Create the first cockpit user with the same two -f options and
+# ``run --rm cockpit user add NAME --role owner``.
+#
 # Reconfigures the cockpit + ingest containers to talk to the external
 # services. The shared ``hfao-data`` volume from the base compose stays for
 # the body offload (§6.6) only.
