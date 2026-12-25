@@ -448,7 +448,9 @@ hfao/
 
 │   ├── langgraph-rag/
 
-│   └── multi-framework-a2a/             \# the marquee causal-attribution demo
+│   ├── multi-framework-a2a/             \# the marquee causal-attribution demo
+
+│   └── experiment-prompt-bake-off/
 
 ├── tests/
 
@@ -1154,7 +1156,7 @@ ENGINE \= ReplacingMergeTree(event\_version)
 
 PARTITION BY toYYYYMM(timestamp)
 
-ORDER BY (project\_id, toStartOfHour(timestamp), trace\_id, observation\_id, name);
+ORDER BY (project\_id, toStartOfHour(timestamp), trace\_id, observation\_id, name, timestamp);
 
 CREATE TABLE IF NOT EXISTS causal\_edges (
 
@@ -1528,7 +1530,7 @@ class RedactionConfig(Struct):
 - Docker shape: write to local MinIO bucket `s3://hfao-bodies/{project_id}/...`.
 - K8s shape: write to configured S3/R2/HF Bucket.
 
-`input_ref`/`output_ref` stores the URI. The cockpit and console fetch on-demand with a 1MB cap; longer bodies stream.
+`input_ref`/`output_ref` stores the URI. The cockpit and console fetch on-demand with a 1MB cap; longer bodies are offered as a download. Causal attribution and the MCP trace tools read bodies back with the same cap per trace and mark what was cut (Q-60).
 
 ### 6.7 §6 acceptance criteria
 
@@ -1890,7 +1892,7 @@ async def get\_trace(project: str, trace\_id: str) \-\> TraceDetail:
 
 async def search\_traces(project: str, query: str, limit: int \= 25\) \-\> list\[TraceSummary\]:
 
-    """Semantic \+ keyword search over input/output bodies."""
+    """Keyword search over input/output bodies."""
 
 @mcp.tool()
 
@@ -2146,11 +2148,11 @@ hfao.init(project="my-project")   \# auto-detects installed instrumentations
 
 import hfao
 
-from smolagents import CodeAgent, HfApiModel
+from smolagents import CodeAgent, InferenceClientModel
 
 hfao.init(project="smol-demo")
 
-agent \= CodeAgent(model=HfApiModel(), tools=\[\])
+agent \= CodeAgent(model=InferenceClientModel(), tools=\[\])
 
 with hfao.session(user\_id="alice"):
 
@@ -2201,7 +2203,7 @@ Roles: `owner`, `admin`, `member`, `viewer`. Permissions: project CRUD, prompt w
 ### 13.3 SSO
 
 - HF OAuth (Spaces): always available via `gr.LoginButton`.
-- Generic OIDC: env-driven (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`).
+- Generic OIDC: env-driven (`HFAO_OIDC_ISSUER_URL`, `HFAO_OIDC_CLIENT_ID`, `HFAO_OIDC_CLIENT_SECRET`).
 - SAML: enterprise-only (Phase 2+).
 
 ### 13.4 API tokens
@@ -2434,6 +2436,29 @@ Three milestones, each ends with a tagged release.
 | Q-38 | **Example drift (§3, §12.3, §15.1).** §12.3's `HfApiModel` was removed from smolagents (renamed `InferenceClientModel` in 1.14, removed in 1.19). §3 lists six example directories while §15.2 adds a seventh (`experiment-prompt-bake-off`), and §15.1 says "five integration examples". | Amend §12.3 to `InferenceClientModel` (the example currently pins `smolagents>=1.14,<1.19` to keep the spec text runnable), and amend §3 to list all seven example directories. | Before v1.0.1 |
 | Q-39 | **Cockpit authentication in self-host shapes (§10.5, §13.2).** The cockpit has no login at all and its `cockpit.write.*` handlers are open. Self-host username/password login needs a users/credentials table that §4 does not define, a first-admin bootstrap, and a rule for whether `hfao up` may bind a non-loopback host with no auth. | Store users in a new control-plane `users` table (scrypt hash from the stdlib, `workspace_id`, `role`) and wire it via Gradio's built-in `demo.launch(auth=callable)`, so no new dependency is needed. Auth turns on once one user exists (same pattern as Q-22). `hfao up` refuses a non-loopback `--host` while no auth is configured. The HF Space shape uses `gr.LoginButton`, as §10.5 already says. | Before v1.0.1 |
 | Q-40 | **MCP `_meta` propagation, follow-up to Q-16 (§5.4, §12.1 rule 4).** Q-16's server-side split is now due because §9 has landed, but no `_meta` inject or extract exists, and `test_mcp_meta_traceparent_extracted` asserts nothing about it. The spec does not say how `mcp._meta.*` attributes map onto the canonical schema, or how they rank against the span's own IDs and the authenticated project. | Implement client inject (`meta=` kwarg) and server extract in `sdk/init.py`, preferring `openinference-instrumentation-mcp` when it is installed. In the normalizer, a valid W3C `mcp._meta.traceparent` sets `trace_id` / `parent_observation_id` only when the span has no parent. `mcp._meta.hfao.session_id` is used only as a fallback after `session.id` / `hfao.session_id` / `a2a.context_id`. `mcp._meta.hfao.project_id` goes to metadata only and never overrides the resolved project. Malformed traceparents are ignored. | Before v1.0.1 |
+| Q-41 | **`list_traces` totals under a `where` filter (§6.2, §9.2, §10.2).** The filter is applied to spans before they are grouped, so the returned summary covers only the matching spans: `status = 'ok'` lists a failing trace with `has_error = false`, and `status = 'error'` reports one span and a fraction of the cost. §9.2 returns `TraceSummary` but does not say whether it summarises the trace or the match. | The filter selects traces (any span matches) and the summary always covers the whole trace, on both backends. The cockpit's per-trace re-read in Ask HFAO is then removed. | Before v1.0.1 |
+| Q-42 | **Replay metadata has no producer (§8.1 Stage 2, §12.2, Q-20).** The replay drivers and the `replay_supported` flag read `metadata["framework"]` plus `langgraph.thread_id`, `openai_agents.run_state` or `claude_agent_sdk.session_id`. Neither the SDK extras nor the normalizer writes any of them, and the instrumentation scope name is dropped at parse time. Spans sent through `langgraph_extra.using_thread` arrive with empty metadata, so on real traffic Stage 2 evaluates nothing and `replay_supported` is false unless the user sets the keys by hand. The spec does not name the carrier attributes. | (a) The normalizer derives `framework` from the OTel instrumentation scope name (`openinference.instrumentation.langchain` spans count as `langgraph` only when a thread id is present) and never overrides an explicit value. (b) `langgraph_extra`, `openai_agents_extra` and `claude_agent_extra` emit their resume key as a span attribute of the same name, which the normalizer copies into `metadata`. (c) `run_state` can hold user content, so it is opt-in. | Before v1.0.1 |
+| Q-43 | **Cost of ingested spans (§1.1 goal 1, §4.1 `CostBreakdown`, §8.3).** Every span ingested over OTLP is stored with zero cost, so the Costs tab, `get_cost_by`, cost monitors and the `cost_per_hour` probe report $0 for real traffic. §5.2 and §5.3 map token counts but no cost attribute, and no price source is specified. | (a) Map the OpenInference `llm.cost.prompt`, `llm.cost.completion` and `llm.cost.total` attributes when present. (b) Otherwise compute from token counts with an operator-supplied JSON price file named by a new optional env var `HFAO_PRICES_PATH` (Appendix A addition). (c) Ship no built-in prices, since they go stale silently; a model with no price stays at zero and the Costs tab says how many calls are unpriced. | Before v1.0.1 |
+| Q-44 | **Dead-letter granularity and replay (§7.2).** After three retries the whole batch (up to 10,000 observations) is dead-lettered, so one row the backend refuses takes every other row with it, and nothing reads `dead-letter/` or `hfao:dlq` back. Known causes of refused rows are now normalised away, but the client has already been told 200 for whatever remains. | When retries are exhausted on an error that is not a connection failure, bisect the batch and dead-letter only the rows that still fail. Add `hfao ingest replay-dlq` to write dead-lettered batches back and remove those that succeed. | Before v1.0.1 |
+| Q-45 | **`RERANKER` metadata flag (§5.3).** §5.3 translates `RERANKER` to `RETRIEVAL` "(with metadata flag)" but does not name the flag. It is not set today, so rerankers and retrievers cannot be told apart once stored. | Set `metadata["openinference.span.kind"] = "RERANKER"` on those observations only. | Before v1.0.1 |
+| Q-46 | **Redaction profile and scope (§6.5, Appendix A `HFAO_REDACTION_PROFILE`).** The variable defaults to `standard`, but no profile is defined and nothing reads the value; per-project redaction configuration is likewise unwired. It is also unspecified whether `user_id`, `tags`, `name` and `session_id` are redacted: they are stored as sent, so an e-mail address used as `user.id` is kept in clear text. | Profiles: `off`, `standard` (today's defaults) and `strict` (adds `ip` and hashes `user_id`); an unknown value fails at start-up. `standard` keeps `user_id` as sent, because it is a cost and filter dimension, and says so in the docs. `tags` are redacted in every profile but `off`. | Before v1.0.1 |
+| Q-47 | **Parquet partition of a project id containing a slash (§4.4).** The shard path is `project_id={project_id}/year={YYYY}/...`. For `org/app` the slash adds a directory level, so a reader using hive partitioning, as the README recommends, reports the project as `org`, and `org/a` and `org/b` become one project. §4.4 does not say how the value is encoded. | Percent-encode the partition value as Hive and DuckDB do (`project_id=org%2Fapp`), which their readers decode back to `org/app`. Ids without special characters keep today's path. | Before v1.0.1 |
+| Q-48 | **Agent id of OpenAI Agents SDK spans (§8.1 Stage 1, §12.2).** Stage 1 must emit a `HANDOFF` edge when `handoff_target_agent_id` is set, and resolves the target by `agent_id`. The SDK identifies agents by name only, and the name is stored as `agent_role`, so every span has an empty `agent_id` and a real handoff never yields an edge. The spec does not say what the id is when a framework has none. | `HFAOTracingProcessor` emits the agent name as `agent.id` as well as `agent.name`. Side effect: these agents then appear by name in cost grouped by `agent_id`. | Before v1.0.1 |
+| Q-49 | **First login in containers, and `--share` (§10.5, §13.2, Q-39).** Q-39 makes `hfao up` refuse a non-loopback `--host` until a user exists. The shipped container listens on 0.0.0.0, so a fresh `docker compose up` or Helm install exits and restarts, ingest included, until someone runs `hfao user add` against its volume. Q-39 does not mention `--share`, which publishes a cockpit without a login through a public tunnel. | Two optional variables, `HFAO_ADMIN_USER` and `HFAO_ADMIN_PASSWORD_FILE` (Appendix A additions), create the first owner at start when no user exists. `--share` is refused under the same rule as a non-loopback host. | Before v1.0.1 |
+| Q-50 | **Login in the HF Space shape (§10.5, Q-39).** `gr.LoginButton` needs the `gradio[oauth]` extra (`itsdangerous`), which HFAO does not declare, so the Space shape fails at start. How a Hugging Face user first gets a workspace and role is not specified; today an account needs a `users` row created by hand. | Declare an optional extra `hfao[space]` that pulls in `gradio[oauth]`, installed in the images. The Space's owner (`SPACE_AUTHOR_NAME`) becomes workspace owner on first login; every other account needs a row and is refused without one. | Before v1.0.1 |
+| Q-51 | **Judge SDKs (§8.1 Stage 3, Appendix A `HFAO_JUDGE_PROVIDER`).** The default judge is Anthropic, but neither `anthropic` nor `openai` is a dependency, an extra or in the lock file. The shipped images therefore skip Stage 3 even with a key set. | Declare an optional extra `hfao[judge]` with both SDKs; the images already install every extra. The base install stays unchanged. | Before v1.0.1 |
+| Q-52 | **Spending limit for automatic attribution (§8.1, Q-28).** With a provider key set, the worker may call the judge for up to 10 failing traces a minute, 14,400 a day, over all projects. Q-28 bounds the batch, not the spending. | A new variable `HFAO_AUTO_JUDGE_DAILY_LIMIT` (default 200 calls per day and process; 0 turns automatic judging off). Past the limit, traces still get Stage 1 and Stage 2; the button and explicit calls are not limited. | Before v1.0.1 |
+| Q-53 | **Costs of events that arrive for a purged date (§6.4, §8.3, Q-27).** Rollups keep the totals of purged dates and rebuild the dates still in hot events. When late events arrive for a purged date both rules apply: today the late events are ignored until they are as many as the recorded calls, and then replace the total. | Purged totals plus the late events. An event delivered again after its retention period is counted again, and the docs say so. | Before v1.0.1 |
+| Q-54 | **Cached tokens reported outside the prompt count (§5.2, §5.3, Q-43).** OTel and OpenInference count cached tokens inside the prompt tokens, and pricing assumes it. Some clients report them separately, as the Anthropic API does, and are then charged too little unless the cached count is larger than the prompt count. | Treat cached tokens as separate when the reported total equals prompt + completion + cached; otherwise follow the OTel convention. | Before v1.0.1 |
+| Q-55 | **Time limit for splitting a refused batch (§7.2, §7.3, Q-44).** A batch with a few refused rows is split until only those are left. On DuckDB this can hold the writer for minutes while clients get 429; nothing is lost. A limit would dead-letter good rows, which Q-44 rules out. | Keep splitting without a limit, and log a warning with the progress every 30 s. | Before v1.0.1 |
+| Q-56 | **Message events Q-23 leaves open (§5.2, §7.3).** `gen_ai.system.message` has no target field and is dropped with a warning. The JSON shape of a merged body, the retry period and whether waiting messages count towards backpressure are not specified. | System messages go to `input`, first. The current behaviour becomes the rule: a JSON list of messages that carry `event_name` and `timestamp`, about four minutes of retries, and a limit of its own that answers 429 on `/v1/logs` only. | Before v1.0.1 |
+| Q-57 | **Projects that exist only in events (§13.1, Q-22, Q-28).** While ingest is open, a client can write to any project id. The workers iterate the control plane's projects, so such a project gets no monitors, insights, retention or automatic attribution. The configured default project is covered. | While no API key exists, the worker registers project ids it finds in events in the `default` workspace. Once a key exists, unknown ids are already refused (Q-22). | Before v1.0.1 |
+| Q-58 | **Ingest when Redis does not answer (§7.1, §7.2).** The Redis clients have no socket timeout, so a silent Redis makes requests hang. The spec names 429 for a full buffer but no answer for an unreachable one. | A socket timeout longer than the blocking read, then 503 with `Retry-After`, which OTLP clients retry. | Before v1.0.1 |
+| Q-59 | **Webhook delivery cut short by a restart (§8.4, §10.2).** The alert is recorded before delivery, so a stop in between leaves it as "delivery not finished". The spec does not say whether it is sent again. Sending again can notify a receiver twice; not sending can lose the only notification. | At start-up the worker sends unfinished deliveries again, once, if the alert is less than one hour old. The payload is unchanged, so receivers may see a duplicate. | Before v1.0.1 |
+| Q-60 | **Offloaded bodies outside the cockpit (§6.6, §8.1, §9.2).** §6.6 lets the cockpit and console fetch bodies over 64 KiB, but says nothing about the MCP tools, the static causal rules and the judge. They see an empty input or output, so attribution can miss evidence in exactly the largest calls. How the cockpit streams bodies longer than its 1 MB cap is not specified either. | Attribution and the MCP trace tools read bodies back with the same 1 MB cap per trace and mark what was cut. The cockpit offers the whole body as a download to users who can read the project. | Before v1.0.1 |
+| Q-61 | **Size limit of the Redis buffer (§7.2, §7.3).** "Full" is not defined for Redis. Waiting spans are limited to 1,000,000 batches of up to 32 MiB each, which is no real limit. Waiting messages use the in-process limit of 256 MiB, for the whole deployment, which the spec does not state (see Q-56). | One limit of 256 MiB for each of the two streams, for the whole deployment, with 429 at 80% as for the in-process buffer. | Before v1.0.1 |
+| Q-62 | **Successor of the OpenAI judge model (§8.1 Stage 3, Q-1).** The fallback judge is fixed to `gpt-4o-mini`. OpenAI's SDK lists it with an announced shutdown on 2027-01-14. After that every OpenAI judge call fails unless `HFAO_JUDGE_MODEL` names another model. The Anthropic default, `claude-haiku-4-5`, has no announced shutdown there. | `gpt-5.4-mini`, the smallest OpenAI model in the same line without an announced shutdown. Its price and its answers to the judge prompt are to be checked with a real key first. | Before 2027-01-14 |
+| Q-63 | **Older GenAI attribute names (§5.2).** The table lists only the current names. Spans from exporters that still send older ones (`gen_ai.usage.prompt_tokens`, `gen_ai.usage.completion_tokens`, `gen_ai.content.*` events, OpenLLMetry's `llm.usage.*`, `llm.request.type`, `gen_ai.prompt.N.*` and `gen_ai.completion.N.*`) are stored without an error, but with zero tokens, zero cost and no content. §4.1 stores counts as whole numbers, so a missing count cannot be told from a measured zero either. | Accept the older names as fallbacks, newest first; the first one present wins, so an explicit current zero stays zero. Pull request 37 implements this. A missing count stays zero in v1; telling it apart needs a §4.1 change. | Before v1.0.1 |
 
 **Claude Code instruction.** If an answer arrives, append it to §16 with a date stamp and a one-line rationale. Do not modify the table inline; preserve the original questions for audit.
 
@@ -2470,6 +2495,46 @@ Three milestones, each ends with a tagged release.
   - **(f)** MCP gets `list_subscriptions(project)` and gated `create_subscription(project, ...)` write tools.
   - **(g)** Cockpit Settings tab gains a Subscriptions sub-section (additive — §10.1 single-file rule preserved).
   - **(h)** The Q-19 resolution itself counts as the §3 layout amendment — `compute/routing.py` and `schema/subscriptions.py` are now allowed inside the listed tree.
+- **Q-22 resolved (2026-12-25)** — Greenlight the proposed default. Ingest enforces API keys once one exists; an unknown project id in an authenticated request is rejected, per the sub-question's proposal. *Rationale:* closes cross-tenant writes without breaking a fresh local start.
+- **Q-23 resolved (2026-12-25)** — Greenlight the proposed default. Message log events are merged into their span. *Rationale:* emitters that log messages separately currently lose them.
+- **Q-24 resolved (2026-12-25)** — Greenlight the proposed default. Hand-rolled counter at `GET /metrics`; one worker unless Redis and ClickHouse are both in use. *Rationale:* no new dependency, and no second process on a single-owner store.
+- **Q-25 resolved (2026-12-25)** — Greenlight the proposed default. One process owns the DuckDB file. *Rationale:* DuckDB's lock allows nothing else.
+- **Q-26 resolved (2026-12-25)** — Greenlight the proposed default. psycopg 3 as the optional extra `hfao[postgres]`; this names the driver §15.3 rule 7 asks to justify. *Rationale:* the shipped multi-container shapes need it to start.
+- **Q-27 resolved (2026-12-25)** — Greenlight the proposed default. All three parts as proposed. *Rationale:* both backends must report the same scores and costs.
+- **Q-28 resolved (2026-12-25)** — Greenlight the proposed default. `hfao worker` and `CausalAttributionWorker` as proposed; the new command and class count as the §3 layout amendment. *Rationale:* monitors, insights and attribution never ran outside tests.
+- **Q-29 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a skipped stage is honest, a stub hypothesis is not.
+- **Q-30 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* what is returned and what is stored agree, with no migration.
+- **Q-31 resolved (2026-12-25)** — Greenlight as proposed, including the `StorageBackend` addition. *Rationale:* stale hypotheses must not sit beside new ones.
+- **Q-32 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a tool that writes scores is a write tool.
+- **Q-33 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_WEBHOOK_ALLOW_PRIVATE` (default `false`) joins Appendix A. *Rationale:* safe by default, with an opt-in for in-cluster receivers.
+- **Q-34 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* rejecting an address beats failing silently at send time.
+- **Q-35 resolved (2026-12-25)** — Greenlight the proposed default. Deferred to post-v1.0.0 as proposed; `HFAO_OIDC_*` is canonical. *Rationale:* the membership model it needs is not specified.
+- **Q-36 resolved (2026-12-25)** — Greenlight the proposed default. Keyword search only in v1; the §9.2 wording is amended with this entry. *Rationale:* no model or store is chosen.
+- **Q-37 resolved (2026-12-25)** — Greenlight the proposed default. The gates mean what `tests/perf/` implements. *Rationale:* measurable as written.
+- **Q-38 resolved (2026-12-25)** — Greenlight the proposed default. §12.3 and §3 are amended with this entry. *Rationale:* the old class no longer exists.
+- **Q-39 resolved (2026-12-25)** — Greenlight as proposed; the `users` table is a control-plane addition. *Rationale:* no new dependency, and local use stays open.
+- **Q-40 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* completes Q-16 without letting `_meta` override the authenticated project.
+- **Q-41 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a trace summary must describe the trace.
+- **Q-42 resolved (2026-12-25)** — Greenlight as proposed; `run_state` stays opt-in. *Rationale:* replay cannot run on real traffic without it.
+- **Q-43 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_PRICES_PATH` (optional, unset) joins Appendix A. *Rationale:* real costs, and never silently stale prices.
+- **Q-44 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* one bad row must not cost ten thousand good ones.
+- **Q-45 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* names the flag §5.3 already requires.
+- **Q-46 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* gives the documented variable a meaning.
+- **Q-47 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* matches what hive-partition readers decode.
+- **Q-48 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* the name is the SDK's only identifier.
+- **Q-49 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_ADMIN_USER` and `HFAO_ADMIN_PASSWORD_FILE` (optional, unset) join Appendix A. *Rationale:* a fresh install must be able to start without opening the cockpit to strangers.
+- **Q-50 resolved (2026-12-25)** — Greenlight as proposed; `hfao[space]` is an optional extra. *Rationale:* only the Space's owner is known without a membership model.
+- **Q-51 resolved (2026-12-25)** — Greenlight as proposed; `hfao[judge]` is an optional extra. *Rationale:* the default judge must work in the shipped images.
+- **Q-52 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_AUTO_JUDGE_DAILY_LIMIT` (default `200`) joins Appendix A. *Rationale:* spending that nobody asked for needs a ceiling.
+- **Q-53 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a late event is a cost that occurred.
+- **Q-54 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* the reported total is the only evidence of which convention a client follows.
+- **Q-55 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* no good row is lost to save time.
+- **Q-56 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* describes what already works, and keeps system messages.
+- **Q-57 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* local use without keys gets the same features.
+- **Q-58 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a retryable answer beats a hanging request.
+- **Q-59 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a duplicate alert is better than none.
+- **Q-60 resolved (2026-12-25)** — Greenlight as proposed; §6.6 is amended with this entry. *Rationale:* the largest calls must not be the ones without evidence.
+- **Q-61 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* backpressure must start before Redis runs out of memory.
 
 ### 16.2 Q-10a draft — Experiment schema proposal block
 
@@ -2663,7 +2728,17 @@ HFAO\_OIDC\_CLIENT\_ID    optional
 
 HFAO\_OIDC\_CLIENT\_SECRET optional
 
-HFAO\_REDACTION\_PROFILE default: standard
+HFAO\_REDACTION\_PROFILE default: standard                (off | standard | strict)
+
+HFAO\_WEBHOOK\_ALLOW\_PRIVATE default: false             (Q-33)
+
+HFAO\_PRICES\_PATH       optional                        (JSON price file, Q-43)
+
+HFAO\_ADMIN\_USER         optional                        (first owner, Q-49)
+
+HFAO\_ADMIN\_PASSWORD\_FILE optional                     (file with that owner's password, Q-49)
+
+HFAO\_AUTO\_JUDGE\_DAILY\_LIMIT default: 200             (calls per day and process; 0 is off, Q-52)
 
 OTEL\_SEMCONV\_STABILITY\_OPT\_IN  recommended: gen\_ai\_latest\_experimental
 

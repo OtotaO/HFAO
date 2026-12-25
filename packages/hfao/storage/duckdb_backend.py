@@ -6,8 +6,11 @@ SPEC §4.2 (DDL), §6.1 (storage matrix), §6.2 (protocol), §6.7 (AC).
 from __future__ import annotations
 
 import json
+import logging
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Collection, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -15,15 +18,25 @@ from typing import Any, cast
 import duckdb
 import msgspec
 
-from hfao.schema.causal import CausalEdge
+from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage import QueryCancelledError, edges_in_scope
 from hfao.storage import _sql_guard as guard
+
+log = logging.getLogger(__name__)
+
+# How long close() lets other threads finish, and how long cancelling may take.
+_CLOSE_WAIT_S = 1.0
+_CANCEL_WAIT_S = 3.0
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
-# Rows per column-wise bulk INSERT statement.
-_BULK_CHUNK_ROWS = 10_000
+# Rows per column-wise bulk INSERT statement. DuckDB converts the bound lists
+# while holding the GIL: a 10,000-row statement stalled every other thread
+# (the ingest request handler included) for ~0.5 s. Small chunks bound each
+# stall to ~15 ms at the same throughput (§14.3).
+_BULK_CHUNK_ROWS = 200
 
 # §6.2 read-only surface. PRAGMA is not offered: it cannot be scoped by the
 # CTE rewrite (and never executed successfully behind it).
@@ -49,6 +62,25 @@ _CONNECTION_SETUP = (
 )
 
 
+# The daily costs of stored events, latest version of each. COALESCE folds
+# NULL and '' into the single '' group (§4.5 rule 4).
+_COST_KEYS = "project_id, date, user_id, agent_id, model, prompt_name"
+_HOT_COSTS = """
+    SELECT project_id,
+           CAST(start_time AS DATE)  AS date,
+           COALESCE(user_id, '')     AS user_id,
+           COALESCE(agent_id, '')    AS agent_id,
+           COALESCE(model, '')       AS model,
+           COALESCE(prompt_name, '') AS prompt_name,
+           SUM(total_cost_usd)       AS total_cost_usd,
+           SUM(total_tokens)         AS total_tokens,
+           COUNT(*)                  AS call_count
+    FROM events_current
+    WHERE {where}
+    GROUP BY 1, 2, 3, 4, 5, 6
+"""
+
+
 class DuckDBFileLockedError(duckdb.IOException):
     """Another process holds the DuckDB file's write lock (§6.1).
 
@@ -61,6 +93,8 @@ class DuckDBBackend:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.RLock()
+        self._cancelled = 0  # calls of cancel_queries
+        self._running: int | None = None  # its value when the running query came
         self._pk_cache: dict[str, list[int]] = {}
         self._type_cache: dict[str, list[str]] = {}
         try:
@@ -78,12 +112,92 @@ class DuckDBBackend:
             self._con.execute(stmt)
 
     def close(self) -> None:
-        with self._lock:
+        """Close the file, cancelling what still runs after a moment."""
+        if not self._lock.acquire(timeout=_CLOSE_WAIT_S):
+            self._cancelled += 1
+            deadline = time.monotonic() + _CANCEL_WAIT_S
+            while not self._lock.acquire(timeout=0.02):
+                if time.monotonic() > deadline:
+                    log.error("the DuckDB file is busy; leaving it open")
+                    return
+                self._con.interrupt()
+        try:
             self._con.close()
+        finally:
+            self._lock.release()
+
+    def cancel_queries(self) -> None:
+        """Fail every query now running or waiting for its turn.
+
+        They raise :class:`~hfao.storage.QueryCancelledError`.
+
+        For a stopping process, whose last writes would wait behind them.
+        Writes of rows are left alone; rollups and purges are atomic, and are
+        repeated by the next process.
+        """
+        self._cancelled += 1
+        deadline = time.monotonic() + _CANCEL_WAIT_S
+        # Repeated, because an interrupt just before a statement starts is lost.
+        while (
+            self._running is not None
+            and self._running < self._cancelled
+            and time.monotonic() < deadline
+        ):
+            self._con.interrupt()
+            time.sleep(0.01)
+
+    @contextmanager
+    def _query(self) -> Iterator[None]:
+        """The lock, for work that :meth:`cancel_queries` may cancel."""
+        cancelled = self._cancelled
+        with self._lock:
+            if cancelled != self._cancelled:
+                raise QueryCancelledError("cancelled: HFAO is stopping")
+            outer, self._running = self._running, cancelled
+            try:
+                yield
+            except duckdb.Error as e:
+                if cancelled == self._cancelled:
+                    raise
+                raise QueryCancelledError("cancelled: HFAO is stopping") from e
+            finally:
+                self._running = outer
 
     def init_schema(self) -> None:
-        with self._lock:
+        with self._lock, self._transaction():
+            upgrade = {"cost_daily"} == self._catalog_relation_names() & {
+                "cost_daily", "cost_daily_purged",
+            }
             self._con.execute(_DDL_PATH.read_text())
+            if upgrade:
+                self._derive_purged_costs()
+
+    def _derive_purged_costs(self) -> None:
+        """Fill ``cost_daily_purged`` in a file from before it existed.
+
+        Such a file has only the totals of a purged date, in ``cost_daily``.
+        What they hold beyond the events still stored was purged.
+        """
+        self._con.execute(
+            f"""
+            INSERT INTO cost_daily_purged
+            WITH hot AS ({_HOT_COSTS.format(where="true")}),
+            dates AS (
+                SELECT project_id, date FROM (
+                    SELECT project_id, date, call_count AS n FROM cost_daily
+                    UNION ALL SELECT project_id, date, -call_count FROM hot
+                )
+                GROUP BY project_id, date HAVING sum(n) > 0
+            )
+            SELECT {_COST_KEYS},
+                   coalesce(k.total_cost_usd, 0) - coalesce(hot.total_cost_usd, 0),
+                   coalesce(k.total_tokens, 0) - coalesce(hot.total_tokens, 0),
+                   k.call_count - coalesce(hot.call_count, 0)
+            FROM cost_daily AS k SEMI JOIN dates USING (project_id, date)
+            LEFT JOIN hot USING ({_COST_KEYS})
+            WHERE k.call_count > coalesce(hot.call_count, 0)
+            """
+        )
 
     def write_events(self, events: Iterable[Observation]) -> int:
         return self._upsert("events", [_event_row(e) for e in events])
@@ -94,55 +208,85 @@ class DuckDBBackend:
     def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int:
         return self._upsert("causal_edges", [_edge_row(e) for e in edges])
 
+    def replace_causal_edges(
+        self,
+        project_id: str,
+        trace_id: str,
+        edges: Iterable[CausalEdge],
+        methods: Collection[Method],
+    ) -> int:
+        rows = [_edge_row(e) for e in edges_in_scope(project_id, trace_id, edges, methods)]
+        with self._lock, self._transaction():
+            self._con.execute(
+                "DELETE FROM causal_edges WHERE project_id = ? AND trace_id = ? "
+                "AND list_contains(?, method)",
+                [project_id, trace_id, list(methods)],
+            )
+            self._upsert_rows("causal_edges", rows)
+        return len(rows)
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """All-or-nothing block (caller holds the lock)."""
+        self._con.execute("BEGIN TRANSACTION")
+        try:
+            yield
+            self._con.execute("COMMIT")
+        except BaseException:
+            # The first error is the one to report. After some of them (a full
+            # disk) DuckDB has ended the transaction, and ROLLBACK fails too.
+            with suppress(duckdb.Error):
+                self._con.execute("ROLLBACK")
+            raise
+
     def _upsert(self, table: str, rows: list[tuple[Any, ...]]) -> int:
         """Bulk ``INSERT OR REPLACE`` (last row per primary key wins).
 
         ``executemany`` issues one statement per row (~100 rows/s), far below
         the §14.3 ingest budget. Rows are de-duplicated on the table's
         primary key first (DuckDB refuses to touch one key twice in a single
-        statement), then written as multi-row VALUES chunks in one
-        transaction.
+        statement), then staged in column-wise chunks and upserted once, all
+        in one transaction.
         """
         if not rows:
             return 0
-        with self._lock:
-            key_idx = self._pk_indices(table)
-            latest: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-            for r in rows:
-                latest[tuple(r[i] for i in key_idx)] = r
-            unique = list(latest.values())
-            per_chunk = _BULK_CHUNK_ROWS
-            stage = f"_hfao_stage_{table}"
-            self._con.execute("BEGIN TRANSACTION")
-            try:
-                # Stage into a constraint-free temp table, then upsert once:
-                # per-statement primary-key maintenance dominates otherwise.
-                self._con.execute(
-                    f"CREATE OR REPLACE TEMP TABLE {stage} AS "
-                    f"SELECT * FROM {table} LIMIT 0"
-                )
-                # Column-wise binding: one LIST parameter per column, expanded
-                # with unnest, then cast to the staged column types.
-                types = self._column_types(table)
-                cols_sql = ", ".join(f"unnest(CAST(? AS {t}[]))" for t in types)
-                for start in range(0, len(unique), per_chunk):
-                    chunk = unique[start : start + per_chunk]
-                    params: list[list[Any]] = []
-                    for i, t in enumerate(types):
-                        col = [r[i] for r in chunk]
-                        if t.startswith("MAP("):
-                            # Explicit key/value form: DuckDB mis-infers a
-                            # list mixing empty and non-empty dicts.
-                            col = [_as_duck_map(v) for v in col]
-                        params.append(col)
-                    self._con.execute(f"INSERT INTO {stage} SELECT {cols_sql}", params)
-                self._con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM {stage}")
-                self._con.execute(f"DROP TABLE {stage}")
-                self._con.execute("COMMIT")
-            except BaseException:
-                self._con.execute("ROLLBACK")
-                raise
+        with self._lock, self._transaction():
+            self._upsert_rows(table, rows)
         return len(rows)
+
+    def _upsert_rows(self, table: str, rows: list[tuple[Any, ...]]) -> None:
+        """:meth:`_upsert` inside the caller's transaction."""
+        if not rows:
+            return
+        key_idx = self._pk_indices(table)
+        latest: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        for r in rows:
+            latest[tuple(r[i] for i in key_idx)] = r
+        unique = list(latest.values())
+        per_chunk = _BULK_CHUNK_ROWS
+        stage = f"_hfao_stage_{table}"
+        # Stage into a constraint-free temp table, then upsert once:
+        # per-statement primary-key maintenance dominates otherwise.
+        self._con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {stage} AS SELECT * FROM {table} LIMIT 0"
+        )
+        # Column-wise binding: one LIST parameter per column, expanded
+        # with unnest, then cast to the staged column types.
+        types = self._column_types(table)
+        cols_sql = ", ".join(f"unnest(CAST(? AS {t}[]))" for t in types)
+        for start in range(0, len(unique), per_chunk):
+            chunk = unique[start : start + per_chunk]
+            params: list[list[Any]] = []
+            for i, t in enumerate(types):
+                col = [r[i] for r in chunk]
+                if t.startswith("MAP("):
+                    # Explicit key/value form: DuckDB mis-infers a
+                    # list mixing empty and non-empty dicts.
+                    col = [_as_duck_map(v) for v in col]
+                params.append(col)
+            self._con.execute(f"INSERT INTO {stage} SELECT {cols_sql}", params)
+        self._con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM {stage}")
+        self._con.execute(f"DROP TABLE {stage}")
 
     def _column_types(self, table: str) -> list[str]:
         cached = self._type_cache.get(table)
@@ -181,13 +325,93 @@ class DuckDBBackend:
         self._pk_cache[table] = idx
         return idx
 
+    def unattributed_failures(
+        self,
+        project_id: str,
+        *,
+        since: datetime,
+        quiet_since: datetime,
+        stalled_since: datetime,
+        limit: int,
+    ) -> dict[str, int]:
+        sql = """
+        SELECT trace_id, count(DISTINCT observation_id)
+        FROM events
+        WHERE project_id = $p AND start_time >= $since AND trace_id IN (
+            SELECT trace_id FROM events
+            WHERE project_id = $p AND status = 'error' AND start_time >= $since
+            UNION
+            SELECT trace_id FROM scores
+            WHERE project_id = $p AND name = 'success' AND value < 0.5
+              AND timestamp >= $since
+            EXCEPT
+            SELECT trace_id FROM causal_edges WHERE project_id = $p
+        )
+        GROUP BY trace_id
+        HAVING max(ingested_at) <= $quiet AND (
+            max(ingested_at) <= $stalled
+            OR list_has_all(
+                list(observation_id),
+                coalesce(
+                    list(DISTINCT parent_observation_id)
+                        FILTER (WHERE parent_observation_id <> ''),
+                    []
+                )
+            )
+        )
+        ORDER BY max(start_time) DESC, trace_id
+        LIMIT $n
+        """
+        params = {
+            "p": project_id,
+            "since": since,
+            "quiet": quiet_since,
+            "stalled": stalled_since,
+            "n": limit,
+        }
+        with self._query():
+            return {str(r[0]): int(r[1]) for r in self._con.execute(sql, params).fetchall()}
+
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
-        with self._lock:
+        with self._query():
             cur = self._con.execute(
                 "SELECT * FROM events_current "
                 "WHERE project_id = ? AND trace_id = ? "
                 "ORDER BY start_time, observation_id",
                 [project_id, trace_id],
+            )
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+        return [_row_to_observation(dict(zip(cols, r, strict=True))) for r in rows]
+
+    def get_observations(
+        self,
+        keys: Collection[tuple[str, str, str]],
+        *,
+        started: Collection[datetime] | None = None,
+    ) -> list[Observation]:
+        if not keys:
+            return []
+        # ``started`` is of no use here: the key does not contain it, and a
+        # copy of a span replaces the stored one whatever its start time.
+        projects, traces, ids = zip(*keys, strict=True)
+        params: list[Any] = [list(projects), list(traces), list(ids)]
+        # Two steps, so that the wide columns are read for the found rows only.
+        with self._query():
+            found = self._con.execute(
+                "WITH k AS (SELECT DISTINCT unnest(CAST(? AS VARCHAR[])) AS p, "
+                "unnest(CAST(? AS VARCHAR[])) AS t, unnest(CAST(? AS VARCHAR[])) AS o) "
+                "SELECT arg_max(e.rowid, e.event_version) FROM events e JOIN k "
+                "ON e.project_id = k.p AND e.trace_id = k.t AND e.observation_id = k.o "
+                "GROUP BY k.p, k.t, k.o",
+                params,
+            ).fetchall()
+            if not found:
+                return []
+            cur = self._con.execute(
+                "SELECT * FROM events WHERE rowid IN "
+                "(SELECT unnest(CAST(? AS BIGINT[])))",
+                [[r[0] for r in found]],
             )
             cols = [d[0] for d in cur.description]
             rows = cur.fetchall()
@@ -204,6 +428,8 @@ class DuckDBBackend:
         self._assert_where_fragment(where_sql)
         # The project filter lives in a derived table so the fragment can only
         # narrow the already-scoped rows, never be OR-ed against the scope.
+        # It marks spans rather than dropping them: it selects traces, and
+        # the summary covers every span of those (Q-41).
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -214,13 +440,16 @@ class DuckDBBackend:
                bool_or(status = 'error') AS has_error,
                any_value(session_id) AS session_id,
                any_value(user_id) AS user_id
-        FROM (SELECT * FROM events_current WHERE project_id = ?) AS events_current
-        WHERE ({where_sql})
+        FROM (
+            SELECT *, CAST(({where_sql}) AS BOOLEAN) AS is_hit
+            FROM (SELECT * FROM events_current WHERE project_id = ?) AS events_current
+        )
         GROUP BY trace_id
-        ORDER BY first_start DESC
+        HAVING bool_or(is_hit)
+        ORDER BY first_start DESC, trace_id
         LIMIT ? OFFSET ?
         """
-        with self._lock:
+        with self._query():
             cur = self._con.execute(sql, [project_id, limit, offset])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
@@ -228,26 +457,44 @@ class DuckDBBackend:
     def search_traces_text(
         self, project_id: str, query: str, limit: int = 50
     ) -> list[dict[str, Any]]:
+        """Traces with a matching span, most recent match first (§9.2).
+
+        One row per trace, with the same columns as :meth:`list_traces`
+        computed over the whole trace.
+        """
         # Keyword match on the literal query: escape the escape char first,
         # then LIKE wildcards, so '%' / '_' match themselves (§9.2).
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{escaped}%"
         sql = """
-        SELECT DISTINCT trace_id, name, start_time
-        FROM events_current
-        WHERE project_id = ?
-          AND (input ILIKE ? ESCAPE '\\' OR output ILIKE ? ESCAPE '\\'
-               OR name ILIKE ? ESCAPE '\\')
-        ORDER BY start_time DESC
+        SELECT trace_id,
+               min(start_time) AS first_start,
+               max(coalesce(end_time, start_time)) AS last_end,
+               count() AS span_count,
+               sum(total_tokens) AS total_tokens,
+               sum(total_cost_usd) AS total_cost_usd,
+               bool_or(status = 'error') AS has_error,
+               any_value(session_id) AS session_id,
+               any_value(user_id) AS user_id
+        FROM (
+            SELECT *, coalesce(input ILIKE ? ESCAPE '\\', false)
+                      OR coalesce(output ILIKE ? ESCAPE '\\', false)
+                      OR name ILIKE ? ESCAPE '\\' AS is_hit
+            FROM events_current
+            WHERE project_id = ?
+        )
+        GROUP BY trace_id
+        HAVING bool_or(is_hit)
+        ORDER BY max(start_time) FILTER (WHERE is_hit) DESC, trace_id
         LIMIT ?
         """
-        with self._lock:
-            cur = self._con.execute(sql, [project_id, like, like, like, limit])
+        with self._query():
+            cur = self._con.execute(sql, [like, like, like, project_id, limit])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
     def get_causal_edges(self, project_id: str, trace_id: str) -> list[CausalEdge]:
-        with self._lock:
+        with self._query():
             cur = self._con.execute(
                 "SELECT * FROM causal_edges WHERE project_id = ? AND trace_id = ?",
                 [project_id, trace_id],
@@ -272,7 +519,7 @@ class DuckDBBackend:
         ]
 
     def get_scores(self, project_id: str, trace_id: str) -> list[Score]:
-        with self._lock:
+        with self._query():
             cur = self._con.execute(
                 "SELECT * FROM scores WHERE project_id = ? AND trace_id = ?",
                 [project_id, trace_id],
@@ -330,7 +577,7 @@ class DuckDBBackend:
         )
         params: list[object] = [project_id, start, end]
         safe_path = out_path.replace("'", "''")
-        with self._lock:
+        with self._query():
             row = self._con.execute(
                 f"SELECT count(*) FROM ({select})", params
             ).fetchone()
@@ -359,70 +606,86 @@ class DuckDBBackend:
                 writer.close()
         return int(res[0]) if res is not None else 0
 
+    def project_ids(self) -> set[str]:
+        """Every project with stored events (retention's directory check, §6.4)."""
+        with self._query():
+            rows = self._con.execute("SELECT DISTINCT project_id FROM events").fetchall()
+        return {str(r[0]) for r in rows}
+
     def purge_old(
         self, project_id: str, *, before: datetime
     ) -> dict[str, int]:
-        """DELETE rows older than ``before`` (§6.4). Returns counts per table."""
+        """DELETE rows older than ``before`` (§6.4). Returns counts per table.
+
+        The costs of the deleted events move to ``cost_daily_purged`` in the
+        same transaction, so each is counted in exactly one place (Q-53).
+        An event goes with all its versions if the latest is that old:
+        otherwise a superseded one would take its place.
+        """
         purge_specs = (
             ("events", "start_time"),
             ("scores", "timestamp"),
             ("causal_edges", "computed_at"),
         )
         counts: dict[str, int] = {}
-        with self._lock:
+        with self._query(), self._transaction():
+            old = "project_id = ? AND start_time < ?"
+            self._con.execute(
+                f"INSERT INTO cost_daily_purged {_HOT_COSTS.format(where=old)}",
+                [project_id, before],
+            )
+            self._con.execute(
+                "DELETE FROM events WHERE project_id = ? AND start_time >= ? "
+                "AND (trace_id, observation_id) IN "
+                f"(SELECT (trace_id, observation_id) FROM events_current WHERE {old})",
+                [project_id, before, project_id, before],
+            )
             for table, column in purge_specs:
+                where = f"project_id = ? AND {column} < ?"
                 pre = self._con.execute(
-                    f"SELECT count() FROM {table} "
-                    f"WHERE project_id = ? AND {column} < ?",
-                    [project_id, before],
+                    f"SELECT count() FROM {table} WHERE {where}", [project_id, before]
                 ).fetchone()
-                pre_count = int(pre[0]) if pre else 0
                 self._con.execute(
-                    f"DELETE FROM {table} "
-                    f"WHERE project_id = ? AND {column} < ?",
-                    [project_id, before],
+                    f"DELETE FROM {table} WHERE {where}", [project_id, before]
                 )
-                counts[table] = pre_count
+                counts[table] = int(pre[0]) if pre else 0
+            self._rebuild_cost_daily(project_id)
         return counts
 
     def refresh_cost_rollup(self) -> int:
-        """Rebuild cost_daily from events_current (§8.3).
+        """Rebuild cost_daily: stored events plus purged ones (§8.3, Q-27, Q-53).
 
         Aggregates by (project_id, date, user_id, agent_id, model, prompt_name)
         using empty-string sentinels for NULL group keys (§4.5 rule 4).
-        Idempotent: deletes and re-inserts the whole table; safe to call from
-        a periodic worker (60s cadence per §8.3).
+        Idempotent and atomic; safe to call from a periodic worker (60s
+        cadence per §8.3).
         """
-        # GROUP BY the projected (COALESCEd) keys so NULL and '' fold into the
-        # single '' sentinel group; grouping on the raw columns produced two
-        # groups with the same projected key and a PK violation.
-        insert_sql = """
-        INSERT INTO cost_daily
-        SELECT project_id,
-               CAST(start_time AS DATE) AS date,
-               COALESCE(user_id, '')     AS user_id,
-               COALESCE(agent_id, '')    AS agent_id,
-               COALESCE(model, '')       AS model,
-               COALESCE(prompt_name, '') AS prompt_name,
-               SUM(total_cost_usd)       AS total_cost_usd,
-               SUM(total_tokens)         AS total_tokens,
-               COUNT(*)                  AS call_count
-        FROM events_current
-        GROUP BY 1, 2, 3, 4, 5, 6
-        """
-        with self._lock:
-            # Atomic rebuild: a failed INSERT must not leave cost_daily empty.
-            self._con.execute("BEGIN TRANSACTION")
-            try:
-                self._con.execute("DELETE FROM cost_daily")
-                self._con.execute(insert_sql)
-            except BaseException:
-                self._con.execute("ROLLBACK")
-                raise
-            self._con.execute("COMMIT")
-            cur = self._con.execute("SELECT count() FROM cost_daily")
-            row = cur.fetchone()
+        with self._query():
+            with self._transaction():
+                self._rebuild_cost_daily()
+            row = self._con.execute("SELECT count() FROM cost_daily").fetchone()
         return int(row[0]) if row else 0
+
+    def _rebuild_cost_daily(self, project_id: str | None = None) -> None:
+        """Replace the rollup rows (caller holds a transaction)."""
+        where = "true" if project_id is None else "project_id = ?"
+        params = [] if project_id is None else [project_id]
+        self._con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _hfao_stage_cost_daily AS
+            SELECT {_COST_KEYS}, SUM(total_cost_usd), SUM(total_tokens), SUM(call_count)
+            FROM (
+                {_HOT_COSTS.format(where=where)}
+                UNION ALL
+                SELECT * FROM cost_daily_purged WHERE {where}
+            )
+            GROUP BY {_COST_KEYS}
+            """,
+            [*params, *params],
+        )
+        self._con.execute(f"DELETE FROM cost_daily WHERE {where}", params)
+        self._con.execute("INSERT INTO cost_daily SELECT * FROM _hfao_stage_cost_daily")
+        self._con.execute("DROP TABLE _hfao_stage_cost_daily")
 
     def cost_rollup(
         self,
@@ -448,10 +711,28 @@ class DuckDBBackend:
         GROUP BY {group_clause}
         ORDER BY 1
         """
-        with self._lock:
+        with self._query():
             cur = self._con.execute(sql, [project_id, date_from.date(), date_to.date()])
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
+
+    def unpriced_calls(
+        self, project_id: str, *, date_from: datetime, date_to: datetime
+    ) -> int:
+        sql = """
+        SELECT count(*)
+        FROM events_current
+        WHERE project_id = ?
+          AND CAST(start_time AS DATE) BETWEEN ? AND ?
+          AND type IN ('GENERATION', 'EMBEDDING')
+          AND total_tokens > 0
+          AND total_cost_usd = 0
+        """
+        with self._query():
+            row = self._con.execute(
+                sql, [project_id, date_from.date(), date_to.date()]
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def execute_readonly_sql(self, project_id: str, sql: str) -> list[dict[str, Any]]:
         """Run one read-only query scoped to ``project_id`` (§6.2, §13.5).
@@ -465,10 +746,10 @@ class DuckDBBackend:
         if guard.metadata_statement(tokens, _SCOPED_TABLES):
             scoped = sql
         else:
-            with self._lock:
+            with self._query():
                 self._assert_scoped_refs(sql)
             scoped = _scope_project(sql, tokens, project_id)
-        with self._lock:
+        with self._query():
             cur = self._con.execute(scoped)
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
@@ -487,7 +768,7 @@ class DuckDBBackend:
         reference. A future lexer gap therefore cannot reach other tables
         or reshape the surrounding statement.
         """
-        with self._lock:
+        with self._query():
             probe = self._parse_one(
                 f"SELECT 1 FROM events_current WHERE ({where_sql})"
             )
@@ -639,6 +920,11 @@ def _walk_refs(node: object, allowed: set[str]) -> None:
             raise PermissionError("Table functions are not allowed")
         elif ref_type == "SHOW_REF":
             raise PermissionError("SHOW/DESCRIBE is only allowed as a whole statement")
+        # The parse tree names the function however it was spelled: quoted,
+        # schema-qualified or as a method (``col.stats()``).
+        function = d.get("function_name")
+        if isinstance(function, str) and function.lower() in guard.FORBIDDEN_FUNCTIONS:
+            raise PermissionError(f"Function {function.lower()!r} is not allowed")
     for child in _children(cast("object", node)):
         _walk_refs(child, allowed)
 

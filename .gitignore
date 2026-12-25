@@ -17,3 +17,4 @@ data/
 .env
 .venv/
 site/
+admin-password

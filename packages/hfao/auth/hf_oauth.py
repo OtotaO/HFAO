@@ -9,14 +9,15 @@ endpoint.
 It's deliberately tiny: we don't reimplement the OAuth flow, we just verify
 the token Gradio (or any other HF client) hands us.
 
-This is a standalone helper with **no consumer yet**: neither the cockpit
-nor the MCP server calls it. Mapping a verified HF user to a workspace and
+:func:`verify_token` has **no consumer yet**: neither the cockpit nor the MCP
+server calls it. Mapping a verified HF user to a workspace and
 role (§9.3 mode 2, §13.1) needs the membership/session model of SPEC §16
 Q-35 (pending).
 """
 
 from __future__ import annotations
 
+import importlib.util
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -37,6 +38,14 @@ class HFUser:
     email: str | None
     is_pro: bool
     orgs: tuple[str, ...]
+
+
+def require_sign_in() -> None:
+    """Raise :class:`HFOAuthError` unless ``gr.LoginButton`` can work (§16 Q-50)."""
+    if any(importlib.util.find_spec(m) is None for m in ("authlib", "itsdangerous")):
+        raise HFOAuthError(
+            "signing in with Hugging Face needs an extra: pip install 'hfao[space]'"
+        )
 
 
 def verify_token(
@@ -93,4 +102,4 @@ def verify_token(
     )
 
 
-__all__ = ["HFUser", "HFOAuthError", "HF_WHOAMI_URL", "verify_token"]
+__all__ = ["HFUser", "HFOAuthError", "HF_WHOAMI_URL", "require_sign_in", "verify_token"]

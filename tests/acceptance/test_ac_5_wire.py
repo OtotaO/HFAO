@@ -176,8 +176,8 @@ def test_openinference_llm_round_trip() -> None:
 
 
 def test_mcp_meta_traceparent_extracted() -> None:
-    """§5.4: MCP ``_meta.traceparent`` and ``hfao.session_id`` surface as
-    canonical fields when pushed through the normalizer as span attrs."""
+    """§5.4, §16 Q-40: a parentless span joins the trace of the MCP caller, and
+    the caller's session is a fallback. The project it names is only recorded."""
     now = datetime(2026, 4, 20, tzinfo=timezone.utc)
     span = Span(
         trace_id="c" * 32,
@@ -187,14 +187,18 @@ def test_mcp_meta_traceparent_extracted() -> None:
         end_time=now,
         attributes={
             "openinference.span.kind": "TOOL",
-            "mcp._meta.traceparent": "00-deadbeef-cafebabe-01",
-            "hfao.session_id": "mcp-session-9",
+            "mcp._meta.traceparent": f"00-{'1' * 32}-{'2' * 16}-01",
+            "mcp._meta.hfao.session_id": "mcp-session-9",
             "mcp._meta.hfao.project_id": "mcp-project",
         },
     )
     [o] = normalize(span)
     assert o.type == "TOOL"
+    assert (o.trace_id, o.parent_observation_id) == ("1" * 32, "2" * 16)
+    assert o.observation_id == "d" * 16
     assert o.session_id == "mcp-session-9"
+    assert o.project_id == "default"
+    assert o.metadata["mcp._meta.hfao.project_id"] == "mcp-project"
 
 
 def test_a2a_context_id_becomes_session() -> None:

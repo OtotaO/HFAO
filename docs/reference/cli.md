@@ -19,7 +19,8 @@ $ hfao --help
 │ --help             Show this message and exit.                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
-│ up         Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1.                         │
+│ up         Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.                │
+│ worker     Run the background workers until stopped (SPEC §8, §16 Q-28).                         │
 │ migrate    Initialize storage schemas for the configured backend + control plane.                │
 │ seed       Seed the configured backend with synthetic traces for the cockpit demo.               │
 │ query      Tabulate the most recent N traces from ``events_current``.                            │
@@ -28,6 +29,7 @@ $ hfao --help
 │ eval       Eval engine (SPEC §8.2): offline runs + CI gates.                                     │
 │ parquet    Warm-tier Parquet export (SPEC §16 Q-13).                                             │
 │ retention  Retention worker (SPEC §6.4): hot-tier + body purge.                                  │
+│ user       Cockpit logins (SPEC §10.5, §16 Q-39).                                                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -37,20 +39,55 @@ $ hfao --help
 $ hfao up --help
  Usage: hfao up [OPTIONS]
 
- Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1.
+ Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.
+
+ With DuckDB (the default) this one process owns the file, so it also
+ serves OTLP on :4318 (HFAO_INGEST_PORT) and runs the background workers.
+ With HFAO_BACKEND=clickhouse, run `python -m hfao.ingest.server` and
+ `hfao worker` beside it. SPEC §1.3, §16 Q-25.
 
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --host                               TEXT                         Bind host for the cockpit.     │
-│                                                                   [default: 0.0.0.0]             │
-│ --port        -p                     INTEGER RANGE [1<=x<=65535]  Bind port. [default: 7860]     │
+│ --host                               TEXT                         Bind host, of the MCP server   │
+│                                                                   and OTLP ingest too            │
+│                                                                   (HFAO_INGEST_HOST sets another │
+│                                                                   for ingest). An address other  │
+│                                                                   than loopback needs a login:   │
+│                                                                   create the first user with     │
+│                                                                   `hfao user add`, or set        │
+│                                                                   HFAO_ADMIN_USER and            │
+│                                                                   HFAO_ADMIN_PASSWORD_FILE.      │
+│                                                                   [default: 127.0.0.1]           │
+│ --port        -p                     INTEGER RANGE [1<=x<=65535]  Cockpit port. [default: 7860]  │
+│ --mcp-port                           INTEGER RANGE [1<=x<=65535]  MCP server port (§9.1).        │
+│                                                                   [default: 4319]                │
 │ --mcp-server      --no-mcp-server                                 Mount Gradio's auto-MCP export │
 │                                                                   (cockpit.read.* /              │
 │                                                                   cockpit.write.*).              │
 │                                                                   [default: mcp-server]          │
 │ --share           --no-share                                      Tunnel via gradio.live for     │
-│                                                                   remote demos.                  │
+│                                                                   remote demos. Needs a login,   │
+│                                                                   like --host.                   │
 │                                                                   [default: no-share]            │
 │ --help                                                            Show this message and exit.    │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao worker`
+
+```console
+$ hfao worker --help
+ Usage: hfao worker [OPTIONS]
+
+ Run the background workers until stopped (SPEC §8, §16 Q-28).
+
+ Cost rollup (60 s), monitors (60 s), anomaly detection (5 min), retention
+ (daily, first pass at start) and causal attribution of failing traces
+ (60 s), for every project of the control plane and the configured default
+ project, and for every project with events while no API key exists. Run
+ one per deployment. With DuckDB, `hfao up` runs them instead.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -131,7 +168,8 @@ $ hfao ingest --help
 │ --help          Show this message and exit.                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
-│ send  Send one or more synthetic OTel GenAI spans into the configured backend.                   │
+│ send        Send one or more synthetic OTel GenAI spans into the configured backend.             │
+│ replay-dlq  Write dead-lettered batches back and remove those that succeed (§7.2).               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -151,6 +189,24 @@ $ hfao ingest send --help
 │ --model                   TEXT                  Override model name.                             │
 │ --seed                    INTEGER               Seed the RNG for reproducible synthetic spans.   │
 │ --help                                          Show this message and exit.                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao ingest replay-dlq`
+
+```console
+$ hfao ingest replay-dlq --help
+ Usage: hfao ingest replay-dlq [OPTIONS]
+
+ Write dead-lettered batches back and remove those that succeed (§7.2).
+
+ Reads the ``dead-letter/`` directory next to the DuckDB file and, when
+ ``HFAO_REDIS_URL`` is set, the ``hfao:dlq`` stream. Rows that fail again
+ stay dead-lettered; the exit code is then 1. With DuckDB, stop the ingest
+ server first: one process owns the file.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -218,7 +274,8 @@ $ hfao parquet export --help
  Reads the closed-hour partitions of events for ``project`` over
  [from, to) and materialises them as Parquet under
  ``{out}/project_id={project}/year={YYYY}/month={MM}/day={DD}/hour={HH}/part-0.parquet``
- matching the §4.4 partition convention. When ``--hf-bucket`` is set, the
+ matching the §4.4 partition convention, with the project id
+ percent-encoded (``org/app`` becomes ``project_id=org%2Fapp``). When ``--hf-bucket`` is set, the
  same paths are mirrored to ``hf://buckets/{bucket}/hfao/v1/events/...``.
 
  The continuous auto-sync worker (``storage/parquet_sync.py``) is
@@ -301,5 +358,43 @@ $ hfao retention show --help
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
 │ --project        TEXT  Project id; default: list all policies.                                   │
 │ --help                 Show this message and exit.                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao user`
+
+```console
+$ hfao user --help
+ Usage: hfao user [OPTIONS] COMMAND [ARGS]...
+
+ Cockpit logins (SPEC §10.5, §16 Q-39).
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
+│ add  Create a cockpit user; the cockpit asks for a login once one exists.                        │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao user add`
+
+```console
+$ hfao user add --help
+ Usage: hfao user add [OPTIONS] USERNAME
+
+ Create a cockpit user; the cockpit asks for a login once one exists.
+
+ The password is prompted for, or read from the first line of standard
+ input when that is not a terminal. Restart a running `hfao up` after
+ adding the first user.
+
+╭─ Arguments ──────────────────────────────────────────────────────────────────────────────────────╮
+│ *    username      TEXT  Login name. [required]                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ *  --role             TEXT  owner, admin, member or viewer (§13.2). [required]                   │
+│    --workspace        TEXT  Workspace slug the user belongs to. [default: default]               │
+│    --help                   Show this message and exit.                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```

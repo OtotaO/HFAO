@@ -91,7 +91,7 @@ def test_list_traces_fragment_is_sent_verbatim(frag: str) -> None:
     assert "project_id = 'demo'" in final
     assert "project_id = %(p)s" not in final
     assert not params
-    assert f"WHERE ({frag})" in final
+    assert f"if(({frag}), 1, 0) AS is_hit" in final
     assert "%%" not in final
 
 

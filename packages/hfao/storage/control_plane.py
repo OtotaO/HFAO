@@ -3,23 +3,32 @@
 SPEC §6.1 (SQLite for single-binary, Postgres for Docker/K8s), §13 (auth),
 §4.1 (prompt/dataset/annotation Structs), Appendix A (HFAO_CONTROL_PLANE_DSN).
 
-SQLite is the default per §6.1. Postgres is referenced via DSN but the v1
-single-binary shape ships with SQLite. When the DSN begins with
-``postgresql://`` the caller must install the optional psycopg dependency;
-this module raises a clear error in that case until Docker/K8s shape lands.
+SQLite is the default per §6.1. A ``postgresql://`` DSN uses psycopg 3, the
+optional extra ``hfao[postgres]`` (§16 Q-26). Both run the same statements
+against the same tables: timestamps are ISO-8601 text, JSON is text.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import psycopg
+
+from hfao.webhooks import validate_channels
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -48,6 +57,16 @@ CREATE TABLE IF NOT EXISTS api_keys (
     created_at    TEXT NOT NULL,
     last_used_at  TEXT,
     revoked_at    TEXT
+);
+
+-- §16 Q-39 cockpit logins. A workspace that still has users cannot be deleted:
+-- removing the last user would switch the cockpit login off.
+CREATE TABLE IF NOT EXISTS users (
+    username      TEXT PRIMARY KEY,
+    workspace_id  TEXT NOT NULL REFERENCES workspaces(id),
+    role          TEXT NOT NULL CHECK (role IN ('owner','admin','member','viewer')),
+    password_hash TEXT NOT NULL,                       -- hfao.auth.users
+    created_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS prompt_versions (
@@ -134,9 +153,9 @@ CREATE TABLE IF NOT EXISTS monitors (
     name                TEXT NOT NULL,
     nl_description      TEXT NOT NULL,
     sql_query           TEXT NOT NULL,
-    threshold           REAL NOT NULL,
+    threshold           DOUBLE PRECISION NOT NULL,
     operator            TEXT NOT NULL CHECK (operator IN ('gt','lt','gte','lte','eq')),
-    window              TEXT NOT NULL,
+    "window"            TEXT NOT NULL,   -- reserved word in Postgres
     channels            TEXT NOT NULL DEFAULT '[]',   -- JSON list[str]
     enabled             INTEGER NOT NULL DEFAULT 1,
     created_at          TEXT NOT NULL,
@@ -149,8 +168,8 @@ CREATE TABLE IF NOT EXISTS monitor_alerts (
     project_id          TEXT NOT NULL,
     monitor_id          TEXT NOT NULL,
     fired_at            TEXT NOT NULL,
-    actual_value        REAL NOT NULL,
-    threshold           REAL NOT NULL,
+    actual_value        DOUBLE PRECISION NOT NULL,
+    threshold           DOUBLE PRECISION NOT NULL,
     operator            TEXT NOT NULL,
     message             TEXT NOT NULL,
     channels_notified   TEXT NOT NULL DEFAULT '[]',
@@ -201,7 +220,7 @@ CREATE TABLE IF NOT EXISTS experiment_pairings (
     id                  TEXT PRIMARY KEY,
     experiment_id       TEXT NOT NULL,
     dataset_item_id     TEXT NOT NULL,
-    seed                INTEGER NOT NULL,
+    seed                BIGINT NOT NULL,
     run_ids_by_variant  TEXT NOT NULL DEFAULT '{}'    -- JSON dict[str,str]
 );
 
@@ -211,7 +230,7 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
     variant_id     TEXT NOT NULL,
     pairing_id     TEXT,
     trace_id       TEXT NOT NULL,
-    seed           INTEGER NOT NULL,
+    seed           BIGINT NOT NULL,
     started_at     TEXT NOT NULL,
     PRIMARY KEY (project_id, experiment_id, trace_id)
 );
@@ -226,7 +245,7 @@ CREATE TABLE IF NOT EXISTS experiment_verdicts (
     ci_high_by_variant    TEXT NOT NULL,                -- JSON dict[str,float]
     n_pairings            INTEGER NOT NULL,
     paired_test           TEXT NOT NULL,
-    p_value               REAL,
+    p_value               DOUBLE PRECISION,
     computed_at           TEXT NOT NULL
 );
 
@@ -239,11 +258,11 @@ CREATE TABLE IF NOT EXISTS insights (
     kind            TEXT NOT NULL,
     severity        TEXT NOT NULL CHECK (severity IN ('info','notice','warning','critical')),
     signal_name     TEXT NOT NULL,
-    baseline_value  REAL NOT NULL,
-    current_value   REAL NOT NULL,
+    baseline_value  DOUBLE PRECISION NOT NULL,
+    current_value   DOUBLE PRECISION NOT NULL,
     observed_at     TEXT NOT NULL,
     evidence_sql    TEXT NOT NULL,
-    confidence      REAL NOT NULL,
+    confidence      DOUBLE PRECISION NOT NULL,
     summary         TEXT NOT NULL DEFAULT '',
     trace_id        TEXT,
     metadata        TEXT NOT NULL DEFAULT '{}'    -- JSON dict[str,str]
@@ -277,6 +296,11 @@ CREATE INDEX IF NOT EXISTS subscriptions_by_filter
     ON subscriptions(project_id, match_kind, match_signal_name, enabled);
 """
 
+# Text sorts by byte value, as in SQLite, whatever the database's locale is.
+_POSTGRES_SCHEMA = re.sub(r"\bTEXT\b", 'TEXT COLLATE "C"', _SCHEMA)
+# Key of the advisory lock that serialises write transactions ("hfao" in ASCII).
+_POSTGRES_LOCK = 0x6866616F
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -293,18 +317,132 @@ def _like_escape(value: str) -> str:
     )
 
 
+def _use_wal(con: sqlite3.Connection) -> None:
+    """Switch the file to WAL, waiting for processes that open it as well.
+
+    SQLite reports a lock at once here, without its usual busy timeout.
+    """
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            con.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
+class _PostgresConnection:
+    """The part of the ``sqlite3.Connection`` API this module uses, on psycopg 3.
+
+    Autocommit like the SQLite connection, so a failed statement never leaves
+    an aborted transaction behind. A dropped connection is replaced: reads are
+    retried, and a write is preceded by a probe instead of being retried,
+    because a write whose connection died may already have been applied. A
+    server that goes silent counts as dropped after ``_postgres.TIMEOUT_S``.
+    """
+
+    def __init__(self, dsn: str) -> None:
+        try:
+            import psycopg
+            from psycopg.conninfo import conninfo_to_dict
+            from psycopg.rows import dict_row
+
+            from hfao.storage import _postgres
+        except ImportError as exc:
+            raise ImportError(
+                "A postgresql:// control plane needs the psycopg driver: "
+                "pip install 'hfao[postgres]'"
+            ) from exc
+        self._psycopg = psycopg
+        self._dict_row = dict_row
+        self._dsn = dsn
+        self._bounded = _postgres.bounded_connection_class()
+        # psycopg would wait for over two minutes. The DSN may set its own.
+        self._connect_timeout = (
+            conninfo_to_dict(dsn).get("connect_timeout") or _postgres.TIMEOUT_S
+        )
+        self._closed = False
+        self._con = self._connect()
+
+    def _connect(self) -> psycopg.Connection[dict[str, Any]]:
+        # Without client_encoding, text from a SQL_ASCII database is bytes.
+        # No server-side prepared statements: transaction poolers such as
+        # PgBouncer hand each transaction to a different server session.
+        return self._bounded.connect(
+            self._dsn,
+            connect_timeout=self._connect_timeout,
+            autocommit=True,
+            prepare_threshold=None,
+            row_factory=self._dict_row,
+            client_encoding="utf8",
+        )
+
+    def execute(
+        self, sql: str, params: Sequence[Any] = ()
+    ) -> psycopg.Cursor[dict[str, Any]]:
+        params = self._without_nul(sql, params)
+        query = sql.replace("%", "%%").replace("?", "%s").encode()
+        status = self._con.info.transaction_status
+        transaction = self._psycopg.pq.TransactionStatus
+        if status in (transaction.INTRANS, transaction.INERROR):
+            return self._con.execute(query, params)
+        if sql.startswith("SELECT"):
+            return self._read(query, params)
+        self._read(b"SELECT 1", ())
+        return self._con.execute(query, params)
+
+    def _without_nul(self, sql: str, params: Sequence[Any]) -> Sequence[Any]:
+        """Handle NUL, the one character SQLite stores and Postgres does not.
+
+        A lookup gets text that equals no stored value, as SQLite would find;
+        a write is refused in words the caller can show.
+        """
+        if not any(isinstance(p, str) and "\0" in p for p in params):
+            return params
+        if not sql.startswith(("SELECT", "DELETE")):
+            raise ValueError(
+                "text with a NUL character cannot be stored in a Postgres control plane"
+            )
+        absent = uuid.uuid4().hex
+        return [p.replace("\0", absent) if isinstance(p, str) else p for p in params]
+
+    def _read(
+        self, query: bytes, params: Sequence[Any]
+    ) -> psycopg.Cursor[dict[str, Any]]:
+        try:
+            return self._con.execute(query, params)
+        except self._psycopg.OperationalError:
+            if self._closed or not self._con.closed:
+                raise
+            self._con = self._connect()
+            return self._con.execute(query, params)
+
+    def executescript(self, script: str) -> None:
+        self._con.execute(script.encode())
+
+    def close(self) -> None:
+        self._closed = True
+        self._con.close()
+
+
 class ControlPlane:
-    """SQLite-backed control plane.
+    """Control plane on SQLite (``sqlite:///``) or Postgres (``postgresql://``).
 
     Thread-safe via a single RLock around the connection; SQLite connections
     are not safe to share across threads without this.
     """
 
     def __init__(self, dsn: str = "sqlite:///:memory:") -> None:
+        self._lock = threading.RLock()
+        self._con: sqlite3.Connection | _PostgresConnection
+        if dsn.startswith(("postgresql://", "postgres://")):
+            self._con = _PostgresConnection(dsn)
+            return
         if not dsn.startswith("sqlite"):
-            raise NotImplementedError(
-                "Only sqlite:// DSNs are supported in v1 single-binary shape; "
-                "Postgres support ships with the Docker/K8s shape."
+            raise ValueError(
+                "Unsupported control-plane DSN; expected sqlite:///... or postgresql://..."
             )
         prefix = "sqlite:///"
         if not dsn.startswith(prefix) or not dsn[len(prefix) :]:
@@ -313,19 +451,14 @@ class ControlPlane:
                 "sqlite:////absolute/path.db, or sqlite:///:memory:"
             )
         path = dsn[len(prefix) :]
-        if path == ":memory:":
-            self._path: str = ":memory:"
-        else:
-            p = Path(path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            self._path = str(p)
-        self._lock = threading.RLock()
-        self._con = sqlite3.connect(
-            self._path, check_same_thread=False, isolation_level=None
-        )
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._con.row_factory = sqlite3.Row
         self._con.execute("PRAGMA foreign_keys = ON")
-        self._con.execute("PRAGMA journal_mode = WAL")
+        # LIKE as in Postgres: project "Demo" is not project "demo".
+        self._con.execute("PRAGMA case_sensitive_like = ON")
+        _use_wal(self._con)
 
     def close(self) -> None:
         with self._lock:
@@ -333,7 +466,41 @@ class ControlPlane:
 
     def init_schema(self) -> None:
         with self._lock:
-            self._con.executescript(_SCHEMA)
+            if isinstance(self._con, sqlite3.Connection):
+                self._con.executescript(_SCHEMA)
+            elif not self._postgres_schema_exists():
+                # Several containers may start at once, and concurrent
+                # CREATE ... IF NOT EXISTS statements can still collide.
+                with self._write_transaction():
+                    self._con.executescript(_POSTGRES_SCHEMA)
+
+    def _postgres_schema_exists(self) -> bool:
+        names = re.findall(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (\w+)", _SCHEMA)
+        row = self._con.execute(
+            "SELECT bool_and(to_regclass(n) IS NOT NULL) AS present "
+            "FROM unnest(?::text[]) AS n",
+            (names,),
+        ).fetchone()
+        return row is not None and bool(row["present"])
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """One transaction at a time across every process, rolled back on error."""
+        with self._lock:
+            if isinstance(self._con, sqlite3.Connection):
+                self._con.execute("BEGIN IMMEDIATE")
+            else:
+                self._con.execute("BEGIN")
+            try:
+                if not isinstance(self._con, sqlite3.Connection):
+                    self._con.execute("SELECT pg_advisory_xact_lock(?)", (_POSTGRES_LOCK,))
+                yield
+                self._con.execute("COMMIT")
+            except BaseException:
+                # The first error is the one to report, not a failed rollback.
+                with suppress(Exception):
+                    self._con.execute("ROLLBACK")
+                raise
 
     # ---- workspaces ----
 
@@ -362,6 +529,17 @@ class ControlPlane:
             ).fetchone()
         return dict(row) if row else None
 
+    def ensure_default_workspace(self) -> dict[str, Any]:
+        """Safe to call from several processes at once."""
+        with self._write_transaction():
+            return self._default_workspace()
+
+    def _default_workspace(self) -> dict[str, Any]:
+        """The ``default`` workspace, created if missing. Call in a transaction."""
+        return self.get_workspace_by_slug("default") or self.create_workspace(
+            slug="default", name="Default"
+        )
+
     def list_workspaces(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._con.execute(
@@ -388,10 +566,9 @@ class ControlPlane:
     ) -> dict[str, Any]:
         """Insert a project with a caller-supplied id.
 
-        Used by the cockpit's single-binary auto-bootstrap (``_ensure_project``)
-        when an event already references a project_id that the control plane
-        has never seen — the literal id must be preserved so the events table
-        and the ``projects`` row stay joined.
+        Used by :meth:`ensure_project` when an event already references a
+        project_id that the control plane has never seen — the literal id must
+        be preserved so the events table and the ``projects`` row stay joined.
         """
         with self._lock:
             self._con.execute(
@@ -401,6 +578,39 @@ class ControlPlane:
             )
         return self.get_project(project_id)
 
+    def ensure_project(self, project_id: str) -> None:
+        """Register ``project_id`` in the ``default`` workspace unless it has a row.
+
+        Events store the project id as a free string, so a project can hold
+        traces before the control plane knows it; monitors, insights and
+        datasets need the row. Safe to call from several processes at once.
+        Raises ``ValueError`` if, and only if, the id itself cannot be stored.
+        """
+        with self._lock:
+            if project_id in self.project_ids():
+                return
+            try:
+                self._add_project(project_id)
+            except Exception as e:
+                # Postgres: class 22 is about the value, 54000 about its length.
+                state = str(getattr(e, "sqlstate", None) or "")
+                if state.startswith("22") or state == "54000":
+                    raise ValueError(f"this project id cannot be stored: {e}") from e
+                raise
+
+    def _add_project(self, project_id: str) -> None:
+        with self._write_transaction():
+            if project_id in self.project_ids():
+                return
+            ws = self._default_workspace()
+            taken = {p["slug"] for p in self.list_projects(ws["id"])}
+            self.create_project_with_id(
+                project_id=project_id,
+                workspace_id=ws["id"],
+                slug=project_id if project_id not in taken else _new_id("proj"),
+                name=project_id,
+            )
+
     def get_project(self, project_id: str) -> dict[str, Any]:
         with self._lock:
             row = self._con.execute(
@@ -409,6 +619,11 @@ class ControlPlane:
         if row is None:
             raise KeyError(project_id)
         return dict(row)
+
+    def project_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._con.execute("SELECT id FROM projects").fetchall()
+        return {str(r["id"]) for r in rows}
 
     def list_projects(self, workspace_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -462,6 +677,14 @@ class ControlPlane:
                 (_now(), key_id),
             )
 
+    def has_live_api_key(self) -> bool:
+        """Whether any key is not revoked. Until then ingest is open (Q-22)."""
+        return any(
+            key["revoked_at"] is None
+            for ws in self.list_workspaces()
+            for key in self.list_api_keys(ws["id"])
+        )
+
     def list_api_keys(self, workspace_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._con.execute(
@@ -471,6 +694,66 @@ class ControlPlane:
                 (workspace_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- users (§16 Q-39) ----
+
+    def create_user(
+        self, *, username: str, password_hash: str, workspace_id: str, role: str
+    ) -> dict[str, Any]:
+        """Insert a user. Raises ``ValueError`` if the username is taken."""
+        with self._write_transaction():
+            if self.get_user(username) is not None:
+                raise ValueError(f"user {username!r} already exists")
+            return self._insert_user(username, password_hash, workspace_id, role)
+
+    def create_first_owner(
+        self, *, username: str, password_hash: str
+    ) -> dict[str, Any] | None:
+        """Insert an owner of the ``default`` workspace if there is no user at all.
+
+        Returns ``None`` when there is one. Safe to call from several processes
+        at once: one of them creates the owner (§16 Q-49).
+        """
+        with self._write_transaction():
+            if self.has_users():
+                return None
+            workspace_id = self._default_workspace()["id"]
+            return self._insert_user(username, password_hash, workspace_id, "owner")
+
+    def _insert_user(
+        self, username: str, password_hash: str, workspace_id: str, role: str
+    ) -> dict[str, Any]:
+        self._con.execute(
+            "INSERT INTO users (username, workspace_id, role, password_hash, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            (username, workspace_id, role, password_hash, _now()),
+        )
+        user = self.get_user(username)
+        assert user is not None
+        return user
+
+    def get_user(self, username: str) -> dict[str, Any] | None:
+        """The user's row without the password hash."""
+        with self._lock:
+            row = self._con.execute(
+                "SELECT username, workspace_id, role, created_at FROM users "
+                "WHERE username = ?",
+                (username,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_password_hash(self, username: str) -> str | None:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT password_hash FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return str(row["password_hash"]) if row else None
+
+    def has_users(self) -> bool:
+        """Whether the cockpit login is on: it is once one user exists."""
+        with self._lock:
+            row = self._con.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+        return row is not None
 
     # ---- prompts ----
 
@@ -485,7 +768,7 @@ class ControlPlane:
         created_by: str,
         commit_message: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._write_transaction():
             row = self._con.execute(
                 "SELECT COALESCE(MAX(version), 0) AS v FROM prompt_versions "
                 "WHERE project_id = ? AND name = ?",
@@ -736,6 +1019,7 @@ class ControlPlane:
         if status is not None:
             sql += " AND status = ?"
             params.append(status)
+        sql += " ORDER BY trace_id, observation_id"
         with self._lock:
             rows = self._con.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
@@ -773,11 +1057,12 @@ class ControlPlane:
     ) -> dict[str, Any]:
         if operator not in ("gt", "lt", "gte", "lte", "eq"):
             raise ValueError(f"invalid operator: {operator!r}")
+        validate_channels(channels or [])
         mid = _new_id("mon")
         with self._lock:
             self._con.execute(
                 "INSERT INTO monitors (project_id, id, name, nl_description, "
-                "sql_query, threshold, operator, window, channels, enabled, "
+                "sql_query, threshold, operator, \"window\", channels, enabled, "
                 "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     project_id,
@@ -875,6 +1160,77 @@ class ControlPlane:
             ).fetchone()
         assert row is not None
         return dict(row)
+
+    def update_alert_delivery(
+        self, alert_id: str, *, channels_notified: list[str], delivery_errors: list[str]
+    ) -> dict[str, Any]:
+        """Replace the delivery outcome of a recorded alert."""
+        with self._lock:
+            self._con.execute(
+                "UPDATE monitor_alerts SET channels_notified = ?, delivery_errors = ? "
+                "WHERE id = ?",
+                (json.dumps(channels_notified), json.dumps(delivery_errors), alert_id),
+            )
+            row = self._con.execute(
+                "SELECT * FROM monitor_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(alert_id)
+        return dict(row)
+
+    def swap_alert_delivery(
+        self,
+        alert_id: str,
+        *,
+        was: list[str],
+        channels_notified: list[str],
+        delivery_errors: list[str],
+    ) -> bool:
+        """:meth:`update_alert_delivery`, unless the errors are no longer ``was``.
+
+        Of several processes that try the same step only one gets ``True``.
+        """
+        with self._lock:
+            cur = self._con.execute(
+                "UPDATE monitor_alerts SET channels_notified = ?, delivery_errors = ? "
+                "WHERE id = ? AND delivery_errors = ?",
+                (
+                    json.dumps(channels_notified),
+                    json.dumps(delivery_errors),
+                    alert_id,
+                    json.dumps(was),
+                ),
+            )
+        return cur.rowcount == 1
+
+    def get_alert(self, alert_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT * FROM monitor_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_undelivered_alerts(
+        self, *, since: datetime, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Alerts fired after ``since`` (UTC) with delivery errors, oldest first.
+
+        Each comes with its monitor's ``monitor_name``, ``window`` and
+        ``nl_description``.
+        """
+        sql = (
+            'SELECT a.*, m.name AS monitor_name, m."window", m.nl_description '
+            "FROM monitor_alerts a "
+            "JOIN monitors m ON m.project_id = a.project_id AND m.id = a.monitor_id "
+            "WHERE a.fired_at > ? AND a.delivery_errors <> '[]'"
+        )
+        params = [since.isoformat()]
+        if project_id is not None:
+            sql += " AND a.project_id = ?"
+            params.append(project_id)
+        with self._lock:
+            rows = self._con.execute(sql + " ORDER BY a.fired_at", params).fetchall()
+        return [dict(r) for r in rows]
 
     def list_alerts(
         self, *, project_id: str, monitor_id: str | None = None, limit: int = 100
@@ -1158,9 +1514,12 @@ class ControlPlane:
     ) -> dict[str, Any]:
         with self._lock:
             self._con.execute(
-                "INSERT OR REPLACE INTO experiment_runs (project_id, experiment_id, "
+                "INSERT INTO experiment_runs (project_id, experiment_id, "
                 "variant_id, pairing_id, trace_id, seed, started_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (project_id, experiment_id, trace_id) DO UPDATE SET "
+                "variant_id = excluded.variant_id, pairing_id = excluded.pairing_id, "
+                "seed = excluded.seed, started_at = excluded.started_at",
                 (
                     project_id,
                     experiment_id,
@@ -1374,6 +1733,7 @@ class ControlPlane:
             raise ValueError(f"invalid subscriber_kind: {subscriber_kind!r}")
         if match_min_severity not in ("info", "notice", "warning", "critical"):
             raise ValueError(f"invalid match_min_severity: {match_min_severity!r}")
+        validate_channels(channels or [])
         sid = _new_id("sub")
         with self._lock:
             self._con.execute(
@@ -1445,16 +1805,24 @@ class ControlPlane:
             params.append(match_kind)
         if match_signal_name is not None:
             sql += (
-                " AND (match_signal_name = '*'"
-                " OR match_signal_name = ?"
-                " OR (match_signal_name LIKE '%*'"
-                "     AND ? LIKE replace(match_signal_name, '*', '%')))"
+                " AND (match_signal_name = ? OR match_signal_name LIKE ?"
+                " OR match_signal_name LIKE ? OR match_signal_name LIKE ?)"
             )
-            params.extend([match_signal_name, match_signal_name])
+            # The exact name, or a pattern that holds a glob character.
+            params.extend([match_signal_name, "%*%", "%?%", "%[%"])
         sql += " ORDER BY created_at"
         with self._lock:
-            rows = self._con.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+            rows = [dict(r) for r in self._con.execute(sql, params).fetchall()]
+        if match_signal_name is not None:
+            # Same matcher as the router (§16 Q-19 (a)), so this filter can
+            # never drop a subscription the router would deliver to.
+            rows = [
+                r
+                for r in rows
+                if r["match_signal_name"] == match_signal_name
+                or fnmatch.fnmatchcase(match_signal_name, str(r["match_signal_name"]))
+            ]
+        return rows
 
     def delete_subscription(
         self, *, project_id: str, subscription_id: str

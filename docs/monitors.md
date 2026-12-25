@@ -19,7 +19,7 @@ breached (SPEC §8.4). For patterns you did *not* configure, see
 | `sql_query` | Generated once from the description at creation, then **frozen**. |
 | `threshold`, `operator` | `gt`, `lt`, `gte`, `lte` or `eq` against the query's value. |
 | `window` | `<number><unit>` with unit `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h`, `24h`. |
-| `channels` | Webhook URLs. |
+| `channels` | Webhook URLs; see [Channels](#channels). |
 | `enabled` | Disabled monitors are skipped. |
 
 ## From description to SQL
@@ -34,9 +34,9 @@ looks for keywords in the description and fills in the window.
 | Description contains | Template | Value |
 | :-- | :-- | :-- |
 | "error" and "rate" | `error_rate` | errored observations ÷ all observations |
-| "cost" | `total_cost_usd` | sum of `total_cost_usd` |
 | "latency" and "p95" | `latency_p95_ms` | 95th percentile of `duration_ms` |
 | "token" and "usage" | `total_tokens` | sum of `total_tokens` |
+| "cost" | `total_cost_usd` | sum of `total_cost_usd` |
 | none of the above | `default_count` | number of observations |
 
 The first matching row wins, in that order. Numbers in the description ("5%")
@@ -125,12 +125,36 @@ https://hooks.example.com/hfao 0.3
 
 The webhook payload has the keys `monitor_id`, `monitor_name`, `project_id`,
 `actual_value`, `threshold`, `operator`, `window`, `message` and
-`nl_description`. The built-in sender `http_webhook` POSTs it with a 5-second
-timeout and treats any status of 400 or above as a failure. A failed delivery
-is recorded on the alert; it is not retried.
+`nl_description`. The built-in sender `http_webhook` POSTs it
+and treats any status other than 2xx, redirects included, as a failure. A
+delivery is cut off after 10 seconds in total, or after 5 seconds without
+progress; the response body is not read.
+It does not use `HTTP_PROXY` or `HTTPS_PROXY`, so it needs a direct connection to
+the receiver. A failed delivery is recorded on the alert; it is not retried.
 
-Channels are URLs. SPEC §8.4 mentions e-mail as a channel; there is no e-mail
-sender: every entry in `channels` is treated as a URL to POST to.
+If the process stops during a delivery, the worker sends it once more at its next
+start, provided the alert is less than one hour old. Only channels without an
+outcome get it. The payload is the same, so a receiver may see a duplicate. If that
+is cut short too, the alert shows `delivery not finished, sent again after a
+restart`. An older alert keeps `delivery not finished`. Subscriptions, which are
+routed after the monitor's own channels, are not repeated.
+
+### Channels
+
+A channel is an `http://` or `https://` URL. Anything else, e-mail addresses
+included, is refused when the monitor or subscription is created, and recorded
+as `unsupported channel` on alerts of monitors that already hold one.
+
+| Address of the receiver | Delivered to |
+| :-- | :-- |
+| Public | yes |
+| Loopback, RFC 1918 and other non-public ranges | only with `HFAO_WEBHOOK_ALLOW_PRIVATE=true` |
+| Link-local, `0.0.0.0`, multicast, cloud metadata | never |
+
+The address is checked at creation and again at each delivery. A refused
+delivery is recorded in the alert's `delivery_errors`, with the setting to
+change. A name that does not resolve is accepted at creation. A receiver in your
+own cluster or on the same machine needs the setting.
 
 `evaluate()` itself has no de-duplication: every call that finds a breach
 sends the webhooks and records an alert. The worker limits this by running
@@ -139,17 +163,18 @@ a monitor that stays breached alerts about once per window.
 
 ## Scheduling
 
-`MonitorWorker(engine, project_id=…, interval_s=60)` wakes every `interval_s`
-seconds and calls `MonitorEngine.evaluate_due(project_id=…)`. That evaluates
-only the enabled monitors whose `window` has elapsed since their
-`last_evaluated_at`, plus any never evaluated, so a 24h monitor runs about
-once a day, not every minute. `evaluate_all_enabled(project_id=…)` evaluates
-every enabled monitor at once, ignoring the window.
+The [background workers](storage.md#background-workers) evaluate monitors:
+`hfao up` runs them with DuckDB, `hfao worker` with ClickHouse. Every 60 seconds
+they go through all projects and evaluate the enabled monitors whose `window`
+has elapsed since their `last_evaluated_at`, plus any never evaluated. A 24h
+monitor therefore runs about once a day, not every minute.
 
-**No shipped entrypoint starts the worker** — the cockpit does not, and there
-is no `hfao` subcommand for it (SPEC §16 Q-28, pending). Until one exists, run
-the worker in a process of your own, or call `evaluate_due` from a
-scheduler.
+Run one worker set per deployment. A second one sends every alert twice, and
+nothing in the code prevents it.
+
+To drive monitors yourself, call `MonitorEngine.evaluate_due(project_id=…)`,
+which applies the same rule, or `evaluate_all_enabled(project_id=…)`, which
+ignores the window.
 
 ## Managing monitors
 

@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from hfao.compute.periodic import PeriodicWorker
+from hfao.ingest.body_offload import legacy_safe_component, safe_component
+from hfao.storage import QueryCancelledError
 
 if TYPE_CHECKING:
     from hfao.storage import StorageBackend
@@ -70,6 +73,7 @@ def run_once(
     """
     started = now or datetime.now(timezone.utc)
     policies = control.list_retention_policies()
+    all_policies, only_project = policies, project_id
     if project_id is not None:
         policies = [p for p in policies if str(p["project_id"]) == project_id]
     per_project: dict[str, dict[str, int]] = {}
@@ -86,14 +90,17 @@ def run_once(
         try:
             counts = backend.purge_old(project_id, before=before)
             per_project[project_id] = counts
+        except QueryCancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 — best-effort, never crash
             errors.append(f"{project_id}: {exc!s}")
             log.exception("retention purge failed for project %s", project_id)
 
     bodies_pruned = 0
     if bodies_root is not None:
+        known = control.project_ids() | backend.project_ids()
         bodies_pruned = _prune_bodies(
-            Path(bodies_root), started, policies
+            Path(bodies_root), started, _body_dir_days(all_policies, known, only_project)
         )
 
     return RetentionResult(
@@ -105,33 +112,57 @@ def run_once(
     )
 
 
-def _prune_bodies(
-    root: Path, now: datetime, policies: list[dict[str, Any]]
-) -> int:
-    """Walk ``{root}/{project_id}/...`` and delete trees older than
-    ``bodies_days`` per project."""
+def _body_dir_days(
+    policies: list[dict[str, Any]], known_projects: set[str], only_project: str | None
+) -> dict[str, int]:
+    """Body directory name → ``bodies_days``.
+
+    Directories carry the path-safe form of the project id: ``org%2Fapp`` for
+    ``org/app``, and ``org_app`` for its older bodies. When several projects
+    share such an older directory the longest retention wins, and "keep" (0,
+    disabled, or a project without a policy, registered or only ingested) beats
+    any number of days: pruning must never delete what another project keeps.
+    """
+    by_dir: dict[str, int] = {}
+    selected: set[str] = set()
+    for p in policies:
+        pid = str(p["project_id"])
+        days = int(p.get("bodies_days") or 0) if p.get("enabled") else 0
+        for name in _body_dirs(pid):
+            if only_project is None or pid == only_project:
+                selected.add(name)
+            previous = by_dir.get(name, days)
+            by_dir[name] = max(previous, days) if previous > 0 and days > 0 else 0
+    policy_ids = {str(p["project_id"]) for p in policies}
+    kept = {name for pid in known_projects - policy_ids for name in _body_dirs(pid)}
+    return {n: days for n, days in by_dir.items() if n in selected and n not in kept}
+
+
+def _body_dirs(project_id: str) -> set[str]:
+    return {safe_component(project_id), legacy_safe_component(project_id)}
+
+
+def _prune_bodies(root: Path, now: datetime, days_by_dir: dict[str, int]) -> int:
+    """Delete files older than their directory's ``bodies_days``."""
     if not root.exists():
         return 0
-    by_project: dict[str, int] = {
-        str(p["project_id"]): int(p.get("bodies_days") or 0)
-        for p in policies
-        if p.get("enabled")
-    }
     pruned = 0
     for project_dir in root.iterdir():
         if not project_dir.is_dir():
             continue
-        days = by_project.get(project_dir.name)
+        days = days_by_dir.get(project_dir.name)
         if days is None or days <= 0:
             continue
         cutoff = (now - timedelta(days=days)).timestamp()
         for child in project_dir.rglob("*"):
-            if child.is_file() and child.stat().st_mtime < cutoff:
-                try:
+            try:
+                if child.is_file() and child.stat().st_mtime < cutoff:
                     child.unlink()
                     pruned += 1
-                except OSError:
-                    log.warning("retention: failed to unlink %s", child)
+            except FileNotFoundError:
+                continue  # a temporary file, renamed or removed meanwhile
+            except OSError:
+                log.warning("retention: failed to unlink %s", child)
         # Sweep up empty subdirs (best-effort).
         _remove_empty_dirs(project_dir)
     return pruned
@@ -144,8 +175,13 @@ def _remove_empty_dirs(root: Path) -> None:
                 sub.rmdir()
 
 
-class RetentionWorker:
-    """Daemon thread that runs :func:`run_once` every ``interval_s``."""
+class RetentionWorker(PeriodicWorker):
+    """Daemon thread that runs :func:`run_once` at start and every ``interval_s``.
+
+    Running at start is what keeps retention daily for a process that never
+    stays up 24 hours. It is safe to repeat: a pass only deletes rows already
+    older than an enabled, stored policy's ``*_days``.
+    """
 
     def __init__(
         self,
@@ -155,42 +191,21 @@ class RetentionWorker:
         interval_s: int = DEFAULT_INTERVAL_S,
         bodies_root: Path | str | None = None,
     ) -> None:
+        # never tighter than 1 min
+        super().__init__(name="hfao-retention", interval_s=max(60, int(interval_s)))
         self._backend = backend
         self._control = control
-        self._interval_s = max(60, int(interval_s))  # never tighter than 1 min
         self._bodies_root = bodies_root
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
         self._last_result: RetentionResult | None = None
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="hfao-retention", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self, *, timeout: float = 5.0) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
 
     @property
     def last_result(self) -> RetentionResult | None:
         return self._last_result
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._last_result = run_once(
-                    self._backend, self._control, bodies_root=self._bodies_root
-                )
-            except Exception:  # noqa: BLE001 — log + keep ticking
-                log.exception("retention pass failed; will retry")
-            self._stop.wait(self._interval_s)
+    def tick(self) -> None:
+        self._last_result = run_once(
+            self._backend, self._control, bodies_root=self._bodies_root
+        )
 
 
 __all__ = [

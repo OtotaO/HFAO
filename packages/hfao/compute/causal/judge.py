@@ -18,22 +18,24 @@ The judge backend is a :class:`Judge` protocol so:
     network or API keys.
 
 Constructing a real provider's client is **lazy**: imports happen only on
-first use, so installing one of the optional SDKs is not required for
-non-judge code paths.
+first use, so installing one of the optional SDKs (extra ``hfao[judge]``)
+is not required for non-judge code paths.
 """
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from hfao.compute.causal.replay_support import framework_of, is_replay_supported
+from hfao.ingest.body_offload import ReadBackObservation
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
@@ -127,72 +129,62 @@ _PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-4o-mi
 
 
 def select_judge(config: HFAOConfig) -> Judge:
-    """Resolve the configured judge per §16 Q-1 fallback chain.
+    """:func:`select_usable_judge`, or the configured provider's judge when
+    no rung is usable; that one fails on first use, for callers that handle
+    the failure themselves."""
+    return select_usable_judge(config) or _construct(
+        config.judge_provider, _model_for(config.judge_provider, config)
+    )
+
+
+def select_usable_judge(config: HFAOConfig) -> Judge | None:
+    """Resolve the judge per the §16 Q-1 fallback chain, or ``None``.
 
     Order: configured provider → Anthropic → OpenAI → HF Inference Provider.
     A rung is taken only when it is usable now: its SDK is importable and
     its credential is present (``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` /
     a Hugging Face token). SDK clients are still built lazily on first use.
 
-    Each rung gets its own model: ``HFAO_JUDGE_MODEL`` for the configured
-    provider only, otherwise the rung's §8.1 / Q-1 default
-    (``claude-haiku-4-5`` for Anthropic, ``gpt-4o-mini`` for OpenAI). The HF rung has no
-    specified default model (SPEC §16 Q-29), so it is used only when HF is
-    the configured provider and ``HFAO_JUDGE_MODEL`` was set; no model id
-    is invented.
-
-    When no rung is usable, the configured provider's judge is returned
-    unchanged; it fails on first use, so Stage 3 is skipped
-    (``skipped_judge=True``) rather than shipping stub ``LLM_JUDGE`` edges.
-    What should happen in that case is SPEC §16 Q-29 (pending).
+    ``HFAO_JUDGE_MODEL`` goes to the configured provider; an Anthropic or
+    OpenAI fallback uses its §8.1 / Q-1 default. No default model is
+    specified for HF, so that rung is skipped unless ``HFAO_JUDGE_MODEL``
+    was set (§16 Q-29).
     """
-    chain: list[str] = [
-        config.judge_provider,
-        "anthropic",
-        "openai",
-        "hf",
-    ]
+    return _resolve(config)[0]
+
+
+def why_no_judge(config: HFAOConfig) -> str:
+    """For the log: what each rung of the chain lacks."""
+    return "; ".join(_resolve(config)[1])
+
+
+def _resolve(config: HFAOConfig) -> tuple[Judge | None, list[str]]:
+    """The first usable rung's judge, and what the rungs before it lack."""
     seen: set[str] = set()
-    for provider in chain:
-        if provider in seen:
-            continue
-        seen.add(provider)
-        try:
-            return _build_provider(provider, config)
-        except (ImportError, RuntimeError):
-            continue
-    return _construct(config.judge_provider, _model_for(config.judge_provider, config))
-
-
-def select_usable_judge(config: HFAOConfig) -> Judge | None:
-    """Like :func:`select_judge`, but ``None`` when no rung is usable now.
-
-    Callers that have a non-LLM fallback of their own (the §8.4 monitor
-    NL→SQL keyword template) use this so they never hand work to a judge
-    that is certain to fail on first use.
-    """
-    seen: set[str] = set()
+    lacking: list[str] = []
     for provider in (config.judge_provider, "anthropic", "openai", "hf"):
         if provider in seen:
             continue
         seen.add(provider)
         try:
-            return _build_provider(provider, config)
-        except (ImportError, RuntimeError):
-            continue
-    return None
+            return _build_provider(provider, config), lacking
+        except (ImportError, RuntimeError) as exc:
+            lacking.append(str(exc))
+    return None, lacking
 
 
 def _model_overridden(config: HFAOConfig) -> bool:
+    # The shipped compose files always pass HFAO_JUDGE_MODEL, so its presence
+    # says nothing; a value other than the default is an explicit choice.
     return config.judge_model != _DEFAULT_JUDGE_MODEL
 
 
 def _model_for(provider: str, config: HFAOConfig) -> str:
     """Model id for one rung of the chain.
 
-    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so it
-    is only ever handed to that provider; a fallback rung gets its own §8.1
-    / Q-1 default (Anthropic never receives e.g. ``gpt-4o``).
+    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so
+    another rung gets its own §8.1 / Q-1 default (Anthropic never receives
+    e.g. ``gpt-4o``). HF has no default and always gets the configured model.
     """
     if provider == config.judge_provider and (
         provider == "anthropic" or _model_overridden(config)
@@ -203,7 +195,15 @@ def _model_for(provider: str, config: HFAOConfig) -> str:
 
 def _require_sdk(module: str) -> None:
     if importlib.util.find_spec(module) is None:
-        raise ImportError(f"judge SDK {module!r} is not installed")
+        raise ImportError(
+            f"judge SDK {module!r} is not installed; run pip install 'hfao[judge]'"
+        )
+
+
+def load_judge_sdk(module: str) -> Any:
+    """Import ``anthropic`` or ``openai``, both of the ``judge`` extra (§16 Q-51)."""
+    _require_sdk(module)
+    return importlib.import_module(module)
 
 
 def _require_env(var: str) -> None:
@@ -230,7 +230,7 @@ def _build_provider(provider: str, config: HFAOConfig) -> Judge:
         _require_sdk("openai")
         _require_env("OPENAI_API_KEY")
     elif provider == "hf":
-        if provider != config.judge_provider or not _model_overridden(config):
+        if not _model_overridden(config):
             raise RuntimeError("no HF Inference Provider judge model configured")
         from huggingface_hub import get_token
 
@@ -239,18 +239,62 @@ def _build_provider(provider: str, config: HFAOConfig) -> Judge:
     return _construct(provider, _model_for(provider, config))
 
 
+def _counted_transport(sdk: Any, on_request: Callable[[], None] | None) -> dict[str, Any]:
+    """Client arguments that make ``sdk`` announce each HTTP request it sends.
+
+    Both SDKs retry on their own, so one judge call can be several requests.
+    An exception from ``on_request`` keeps that request from being sent.
+    """
+    if on_request is None:
+        return {}
+
+    def hook(_request: object) -> None:
+        on_request()
+
+    return {"http_client": sdk.DefaultHttpxClient(event_hooks={"request": [hook]})}
+
+
+class _CountedJudge:
+    """Any other judge, taken to send one request per call."""
+
+    def __init__(self, judge: Judge, on_request: Callable[[], None]) -> None:
+        self.model = judge.model
+        self._judge = judge
+        self._on_request = on_request
+
+    def attribute(
+        self,
+        observations: Sequence[Observation],
+        candidates: Sequence[Observation],
+    ) -> list[JudgeHypothesis]:
+        self._on_request()
+        return self._judge.attribute(observations, candidates)
+
+
+def count_requests(judge: Judge, on_request: Callable[[], None]) -> Judge:
+    """``judge``, calling ``on_request`` before each request to its provider.
+
+    Retries count as well. What ``on_request`` raises fails the call before
+    the provider is reached (§16 Q-52). The judge must not have been used yet.
+    """
+    if isinstance(judge, (AnthropicJudge, OpenAIJudge, HFJudge)):
+        judge.on_request = on_request
+        return judge
+    return _CountedJudge(judge, on_request)
+
+
 @dataclass
 class AnthropicJudge:
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import anthropic  # type: ignore[import-not-found]  # optional dep
-
-            self._client = anthropic.Anthropic()  # pyright: ignore[reportUnknownMemberType]
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            sdk = load_judge_sdk("anthropic")
+            self._client = sdk.Anthropic(**_counted_transport(sdk, self.on_request))
+        return self._client
 
     def attribute(
         self,
@@ -275,15 +319,15 @@ class AnthropicJudge:
 @dataclass
 class OpenAIJudge:
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import openai  # type: ignore[import-not-found]  # optional dep
-
-            self._client = openai.OpenAI()  # pyright: ignore[reportUnknownMemberType]
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            sdk = load_judge_sdk("openai")
+            self._client = sdk.OpenAI(**_counted_transport(sdk, self.on_request))
+        return self._client
 
     def attribute(
         self,
@@ -304,7 +348,7 @@ class OpenAIJudge:
             ],
             response_format={"type": "json_object"},
         )
-        return resp.choices[0].message.content or "{}"
+        return resp.choices[0].message.content or ""
 
 
 @dataclass
@@ -312,6 +356,7 @@ class HFJudge:
     """HF Inference Provider chat completion."""
 
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
@@ -333,6 +378,8 @@ class HFJudge:
     def complete(self, *, system: str, user: str) -> str:
         """Chat completion (§8.4 monitor NL→SQL uses this)."""
         client = self._ensure_client()
+        if self.on_request is not None:
+            self.on_request()  # this SDK does not retry
         resp = client.chat_completion(
             model=self.model,
             messages=[
@@ -341,7 +388,7 @@ class HFJudge:
             ],
             max_tokens=1024,
         )
-        return resp.choices[0].message.content or "{}"
+        return resp.choices[0].message.content or ""
 
 
 # --------------------------------------------------------------------------- #
@@ -505,6 +552,13 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
     """One trajectory step. ``limit`` bounds input/output/argument excerpts;
     at ``limit == 0`` bodies are dropped and labels cut to a short prefix."""
     label = max(limit, _MIN_FIELD_CHARS)
+    notes: dict[str, object] = {}
+    if isinstance(o, ReadBackObservation):
+        notes = {
+            k: v
+            for k, v in (("input_note", o.input_note), ("output_note", o.output_note))
+            if v is not None
+        }
     return {
         "observation_id": o.observation_id,
         "parent": o.parent_observation_id,
@@ -517,6 +571,7 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
         "model": o.model,
         "input": _excerpt(o.input, limit) if limit else None,
         "output": _excerpt(o.output, limit) if limit else None,
+        **notes,
         "tool_calls": [
             {"name": _excerpt(t.name, label), "arguments": _excerpt(t.arguments, limit)}
             for t in o.tool_calls
@@ -531,9 +586,9 @@ def _render_trace(
     """Compact JSON view of the top-k candidate trajectories (§8.1 Stage 3).
 
     One trajectory per candidate: its ancestor chain from the root down to
-    the candidate, each step with truncated ``status_message`` / inline
-    ``input`` / ``output`` / tool-call arguments (offloaded ``*_ref`` bodies
-    are not dereferenced — compute does no storage I/O). The result is kept
+    the candidate, each step with truncated ``status_message`` / ``input`` /
+    ``output`` / tool-call arguments, and a note on each offloaded body that
+    the pipeline could not read back whole (§16 Q-60). The result is kept
     under ``_MAX_PROMPT_CHARS``: ancestors farthest from each candidate are
     elided first (counted in ``elided``), then excerpts shrink. The
     candidates themselves always survive.
@@ -568,13 +623,16 @@ def _render_trace(
 
 
 def _extract_anthropic_text(response: Any) -> str:
-    """Concatenate text blocks from an Anthropic ``Messages.create`` response."""
+    """Concatenate text blocks from an Anthropic ``Messages.create`` response.
+
+    Empty after a refusal, which is not the same as blaming nothing.
+    """
     pieces: list[str] = []
     for block in getattr(response, "content", []) or []:
         text = getattr(block, "text", None)
         if text:
             pieces.append(text)
-    return "".join(pieces) if pieces else "{}"
+    return "".join(pieces)
 
 
 def _first_json_object(text: str) -> dict[str, object]:
@@ -660,7 +718,10 @@ __all__ = [
     "JudgeHypothesis",
     "OpenAIJudge",
     "TOP_K",
+    "count_requests",
+    "load_judge_sdk",
     "select_judge",
     "select_usable_judge",
     "stage3_judge",
+    "why_no_judge",
 ]

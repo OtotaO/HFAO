@@ -52,12 +52,15 @@ print(result)
 - Every observation carries `session_id = "thread-42"` — the same thread id you
   pass to LangGraph's checkpointer — so a thread's full history stays grouped
   under a single session in Cockpit.
+- The thread id is also stored as `metadata["langgraph.thread_id"]`, which replay
+  resumes from. Use an opaque id: one that looks like a phone number or e-mail
+  address is dropped from the metadata by redaction, but `session_id` keeps it.
 
 ## Optional: hfao.session() wrapping
 
 If your service already opens an HFAO session per user turn, nest LangGraph
-inside it. The innermost session id wins; LangGraph's thread id takes
-precedence only when no HFAO session is active.
+inside it. The HFAO session id wins; LangGraph's thread id is used only when
+no HFAO session is active.
 
 ```python
 with hfao.session(session_id=thread_id, user_id=current_user):

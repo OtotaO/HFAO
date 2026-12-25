@@ -27,7 +27,9 @@ This module supplies two surfaces to close the gap:
   the HFAO :class:`TracerProvider`. The processor reads the context
   key on every new span and stamps ``session.id`` /
   ``gen_ai.conversation.id`` so the §5.2/§5.3 normalizer resolves
-  ``session_id`` for every observation under the thread.
+  ``session_id`` for every observation under the thread. It also stamps
+  ``langgraph.thread_id``, which the normalizer copies into ``metadata``
+  for :class:`LangGraphReplayDriver` to resume from (§16 Q-42).
 
 Safe when ``langgraph`` / ``langchain`` are not importable: both
 surfaces are pure OTel and do not touch LangGraph internals.
@@ -55,6 +57,7 @@ if TYPE_CHECKING:
 
 
 _CTX_THREAD_ID = otel_context.create_key("hfao.langgraph.thread_id")
+_THREAD_ID_ATTR = "langgraph.thread_id"
 _SESSION_ID_ATTR = "session.id"
 _CONVERSATION_ID_ATTR = "gen_ai.conversation.id"
 
@@ -67,6 +70,7 @@ class LangGraphThreadSpanProcessor(SpanProcessor):
         if raw is None:
             return
         thread_id = str(raw)
+        span.set_attribute(_THREAD_ID_ATTR, thread_id)
         existing = span.attributes or {}
         if _SESSION_ID_ATTR not in existing:
             span.set_attribute(_SESSION_ID_ATTR, thread_id)
@@ -115,8 +119,8 @@ def using_thread(thread_id: str) -> Iterator[None]:
 
     Inside the ``with`` block every span opened — including those
     produced by the OpenInference LangChain instrumentor — gets
-    ``session.id`` / ``gen_ai.conversation.id`` set to ``thread_id`` by
-    :class:`LangGraphThreadSpanProcessor`.
+    ``session.id`` / ``gen_ai.conversation.id`` / ``langgraph.thread_id``
+    set to ``thread_id`` by :class:`LangGraphThreadSpanProcessor`.
     """
     ctx = otel_context.set_value(_CTX_THREAD_ID, thread_id)
     token = otel_context.attach(ctx)

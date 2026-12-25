@@ -1,3 +1,4 @@
+{{- if ne .Values.hot.backend "duckdb" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,7 +22,12 @@ spec:
         {{- include "hfao.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: ingest
     spec:
+      # Time to write the spans already accepted.
+      terminationGracePeriodSeconds: 40
       serviceAccountName: {{ include "hfao.serviceAccountName" . }}
+      # Kubernetes would set HFAO_INGEST_PORT to tcp://... for a service that is
+      # named hfao-ingest.
+      enableServiceLinks: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -54,6 +60,14 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.ingest.resources | nindent 12 }}
+          {{- with .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.extraVolumes }}
+      volumes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.ingest.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -66,3 +80,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

@@ -10,11 +10,17 @@ SPEC §6.5. Two layers:
 2. Optional Presidio pass (``pip install hfao[presidio]``). Off by default;
    configurable entity list. Falls back silently if presidio isn't
    installed and ``use_presidio=True`` — a warning is emitted once.
+
+``HFAO_REDACTION_PROFILE`` (§16 Q-46) picks the configuration: ``off``,
+``standard`` (the defaults below) or ``strict`` (adds IP addresses and hashes
+``user_id``). ``standard`` keeps ``user_id`` as sent, because it is a cost and
+filter dimension.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from typing import Any, cast
@@ -22,6 +28,7 @@ from typing import Any, cast
 import msgspec
 from msgspec import Struct, field
 
+from hfao.config import RedactionProfile
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
@@ -46,6 +53,16 @@ class RedactionConfig(Struct, kw_only=True):
     use_presidio: bool = False
     presidio_entities: list[str] = field(default_factory=_default_presidio_entities)
     hash_only: bool = False
+    hash_user_id: bool = False
+
+    @classmethod
+    def for_profile(cls, profile: RedactionProfile) -> RedactionConfig:
+        """The configuration ``HFAO_REDACTION_PROFILE`` names (§16 Q-46)."""
+        if profile == "off":
+            return cls(enabled=False)
+        if profile == "strict":
+            return cls(builtin_kinds=_default_kinds() | {"ip"}, hash_user_id=True)
+        return cls()
 
 
 # Compiled regex registry. Order matters — specific patterns first so they
@@ -62,10 +79,29 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     ),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
-    ("cc", re.compile(r"\b\d(?:[ -]?\d){12,18}\b")),
+    # A whole run of digit groups: a card number may be only part of it.
+    ("cc", re.compile(r"\b\d(?:[ -]?\d){12,}\b")),
     ("phone", re.compile(r"\+[1-9]\d{6,14}\b")),
     ("ip", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
 ]
+
+
+# A literal every match of the pattern must contain. A substring test costs far
+# less than a regex scan, and most bodies hold none of these (§14.3 ingest
+# budget). Kinds without such a literal are always scanned.
+_REQUIRED_LITERAL: dict[str, str] = {
+    "anthropic_key": "sk-ant-api03-",
+    "openai_key": "sk-",
+    "aws_key": "AKIA",
+    "email": "@",
+    "ssn": "-",
+    "phone": "+",
+    "ip": ".",
+}
+
+
+# Metadata a replay driver uses as an identifier (§16 Q-42).
+_RESUME_IDS = ("langgraph.thread_id", "claude_agent_sdk.session_id")
 
 
 _presidio_warned = False
@@ -99,21 +135,80 @@ class Redactor:
     def redact_text(self, text: str) -> str:
         if not self.config.enabled or not text:
             return text
+        out = self._sweep(text)
+        # Inside JSON, ``\\n4111 …`` hides the word boundary the patterns need
+        # and ``\\nbob@…`` would lose half of its escape: sweep decoded strings.
+        if ("\\" in text or out != text) and text.lstrip()[:1] in ("{", "[", '"'):
+            out = self._sweep_json(text, fallback=out)
+        if self._presidio is not None:
+            out = self._presidio_redact(out)
+        return out
+
+    def _sweep_json(self, text: str, *, fallback: str) -> str:
+        """Redact the strings and numbers of a JSON document, keeping it valid.
+
+        Returns ``text`` itself when nothing matched, and ``fallback`` (the
+        sweep over the raw text) when it is not parseable JSON.
+        """
+        duplicate_keys = False
+
+        def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            nonlocal duplicate_keys
+            d = dict(pairs)
+            duplicate_keys = duplicate_keys or len(d) != len(pairs)
+            return d
+
+        try:
+            doc: Any = json.loads(text, object_pairs_hook=_object)
+            clean = self._sweep_value(doc)
+            # A repeated key hides its earlier values from the sweep; writing
+            # the document back drops them.
+            if clean == doc and not duplicate_keys:
+                return text
+            out = json.dumps(clean, ensure_ascii=False)
+            try:
+                out.encode("utf-8")
+            except UnicodeEncodeError:  # an escaped lone surrogate
+                out = json.dumps(clean)
+            return out
+        except (ValueError, RecursionError):
+            return fallback
+
+    def _sweep_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            # Without presidio, which runs once over the whole body.
+            out = self._sweep(value)
+            if ("\\" in value or out != value) and value.lstrip()[:1] in ("{", "[", '"'):
+                return self._sweep_json(value, fallback=out)  # e.g. tool arguments
+            return out
+        if isinstance(value, dict):
+            items = cast("dict[str, Any]", value).items()
+            return {self._sweep(k): self._sweep_value(v) for k, v in items}
+        if isinstance(value, list):
+            return [self._sweep_value(v) for v in cast("list[Any]", value)]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            raw = str(value)
+            out = self._sweep(raw)
+            return value if out == raw else out
+        return value
+
+    def _sweep(self, text: str) -> str:
         out = text
         for kind, pat in _PATTERNS:
             if kind not in self.config.builtin_kinds:
                 continue
+            if _REQUIRED_LITERAL.get(kind, "") not in out:
+                continue
             handler = self._sub_cc if kind == "cc" else self._replacement
             out = pat.sub(_Repl(handler, kind), out)
-        if self._presidio is not None:
-            out = self._presidio_redact(out)
         return out
 
     def redact_observation(self, obs: Observation) -> Observation:
         """Redact every free-text field that can carry user data.
 
-        Bodies, status message, tool-call arguments/results/errors, and the
-        values (not keys) of metadata, model parameters and tool definitions.
+        Bodies, status message, tags, tool-call arguments/results/errors, and
+        the values (not keys) of metadata, model parameters and tool
+        definitions. ``user_id`` is hashed when the configuration asks for it.
         """
         if not self.config.enabled:
             return obs
@@ -122,6 +217,8 @@ class Redactor:
             input=self._opt(obs.input),
             output=self._opt(obs.output),
             status_message=self._opt(obs.status_message),
+            user_id=self._user_id(obs.user_id),
+            tags=[self.redact_text(t) for t in obs.tags],
             tool_calls=[
                 msgspec.structs.replace(
                     tc,
@@ -131,7 +228,7 @@ class Redactor:
                 )
                 for tc in obs.tool_calls
             ],
-            metadata=self._values(obs.metadata),
+            metadata=self._metadata(obs.metadata),
             model_parameters=self._values(obs.model_parameters),
             tool_definitions=self._values(obs.tool_definitions),
         )
@@ -149,8 +246,23 @@ class Redactor:
     def _opt(self, text: str | None) -> str | None:
         return self.redact_text(text) if text else text
 
+    def _user_id(self, user_id: str | None) -> str | None:
+        """Unsalted, so one user keeps one id across processes and time."""
+        if not self.config.hash_user_id or not user_id:
+            return user_id
+        return f"sha256:{hashlib.sha256(user_id.encode('utf-8')).hexdigest()[:32]}"
+
     def _values(self, d: dict[str, str]) -> dict[str, str]:
         return {k: self.redact_text(v) for k, v in d.items()}
+
+    def _metadata(self, md: dict[str, str]) -> dict[str, str]:
+        out = self._values(md)
+        for key in _RESUME_IDS:
+            # Resuming "[REDACTED:phone]" would start a new thread, and its
+            # success would pass for a verified fix (§8.1 Stage 2).
+            if key in out and out[key] != md[key]:
+                del out[key]
+        return out
 
     # ---- internals ----
 
@@ -161,10 +273,13 @@ class Redactor:
         return f"[REDACTED:{kind}]"
 
     def _sub_cc(self, candidate: str, kind: str) -> str:
-        digits = re.sub(r"[ -]", "", candidate)
-        if not _luhn_ok(digits):
-            return candidate  # not a valid card number; keep as-is
-        return self._replacement(candidate, kind)
+        out: list[str] = []
+        pos = 0
+        for start, end in _card_spans(candidate):
+            out.append(candidate[pos:start])
+            out.append(self._replacement(candidate[start:end], kind))
+            pos = end
+        return "".join(out) + candidate[pos:]
 
     def _presidio_redact(self, text: str) -> str:
         presidio: Any = self._presidio
@@ -179,6 +294,35 @@ class Redactor:
         except Exception as e:  # noqa: BLE001
             log.warning("presidio redaction failed; returning pre-presidio text: %s", e)
             return text
+
+
+_MIN_CARD_GROUP = 3
+
+
+def _card_spans(run: str) -> list[tuple[int, int]]:
+    """Where a run of digit groups holds card numbers; overlaps are joined.
+
+    The run can go on past the card, as in ``4111 1111 1111 1111 12/27``, so
+    its parts are tried too, from group to group. Only groups as long as cards
+    are printed in count there: any 13 digits pass the checksum one time in ten.
+    """
+    if _luhn_ok(re.sub(r"[ -]", "", run)):
+        return [(0, len(run))]
+    groups = [m.span() for m in re.finditer(r"\d+", run)]
+    spans: list[tuple[int, int]] = []
+    for i, (start, _) in enumerate(groups):
+        digits = ""
+        for a, b in groups[i : i + 19 // _MIN_CARD_GROUP + 1]:
+            digits += run[a:b]
+            if b - a < _MIN_CARD_GROUP or len(digits) > 19:
+                break
+            if not _luhn_ok(digits):
+                continue
+            if spans and start < spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(b, spans[-1][1]))
+            else:
+                spans.append((start, b))
+    return spans
 
 
 def _luhn_ok(digits: str) -> bool:
@@ -213,9 +357,6 @@ def _load_presidio() -> Any | None:
         "analyzer": presidio_analyzer.AnalyzerEngine(),
         "anonymizer": presidio_anonymizer.AnonymizerEngine(),
     }
-
-
-_ = cast  # silence unused-import when redactor skips the cast path
 
 
 __all__ = ["RedactionConfig", "Redactor"]

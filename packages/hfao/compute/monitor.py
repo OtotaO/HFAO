@@ -28,20 +28,25 @@ agent traces to actionable outbound signals.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import re
+import socket
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
-from urllib.parse import urlsplit
 
 import httpx
 
+from hfao.compute.periodic import ProjectWorker
 from hfao.schema.monitors import Alert, Monitor, MonitorOperator
+from hfao.storage import QueryCancelledError
+from hfao.webhooks import ChannelError, parse_channel, resolve_channel
 
 if TYPE_CHECKING:
     from hfao.compute.causal.judge import Judge
@@ -245,10 +250,11 @@ def _parse_llm_sql(reply: str) -> str | None:
     """Extract and sanity-check ``{"sql": "..."}`` from an LLM reply.
 
     Accepts only a single SELECT / WITH statement; anything else returns
-    ``None`` so the caller falls back to the keyword template.
+    ``None`` so the caller falls back to the keyword template. Anthropic has
+    no JSON mode, so the object may come in a code fence.
     """
     try:
-        parsed: Any = json.loads(reply)
+        parsed: Any = json.loads(reply[reply.find("{") : reply.rfind("}") + 1])
     except (TypeError, ValueError):
         return None
     if not isinstance(parsed, dict):
@@ -336,44 +342,152 @@ class MonitorEvaluation:
     alert: Alert | None
 
 
+# Limits of one webhook delivery: each network operation, and the whole of it.
+_WEBHOOK_OP_TIMEOUT_S = 5.0
+_WEBHOOK_TOTAL_TIMEOUT_S = 10.0
+
+
+class _Cutoff:
+    """Ends a delivery at its deadline by shutting its socket down.
+
+    httpx timeouts restart with every read, so a receiver that sends one byte
+    at a time would otherwise hold the worker for as long as it likes. The
+    socket is learnt from httpx's ``trace`` request extension.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._deadline = time.monotonic() + seconds
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._expired = False
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+
+    def __enter__(self) -> _Cutoff:
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._timer.cancel()
+
+    def remaining(self) -> float:
+        return self._deadline - time.monotonic()
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        if event in ("connection.connect_tcp.complete", "connection.start_tls.complete"):
+            with self._lock:
+                self._sock = info["return_value"].get_extra_info("socket")
+                self._shut()
+
+    def _expire(self) -> None:
+        with self._lock:
+            self._expired = True
+            self._shut()
+
+    def _shut(self) -> None:
+        if self._expired and self._sock is not None:
+            # Already closed, or handed over to TLS (whose handshake has a
+            # total timeout of its own).
+            with contextlib.suppress(OSError):
+                # Not SSLSocket.shutdown, which drops the TLS state the
+                # sending thread is still using.
+                socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+
+
+class _HideWebhookURL(logging.Filter):
+    """Drops httpx's INFO line for requests sent by a webhook delivery.
+
+    It holds the full URL, and a webhook URL is often itself the credential.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sending = threading.local()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not getattr(self._sending, "active", False)
+
+    @contextlib.contextmanager
+    def active(self) -> Iterator[None]:
+        self._sending.active = True
+        try:
+            yield
+        finally:
+            self._sending.active = False
+
+
+_hide_webhook_url = _HideWebhookURL()
+logging.getLogger("httpx").addFilter(_hide_webhook_url)
+
+
 WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 
 
 def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
     """POST ``payload`` as JSON once. Returns ``(ok, error_message)``.
 
-    Only absolute ``http``/``https`` URLs are posted to, redirects are not
-    followed, and only a 2xx response is success. The error is one of
-    ``unsupported channel URL``, ``HTTP <status>``, or ``HTTP request failed``:
-    response bodies and exception text are not copied into
-    ``delivery_errors``. A malformed URL or an IDNA failure in the socket
-    resolver is reported the same way, so one bad channel cannot skip alert
-    recording.
+    Only http(s) URLs are posted to (§16 Q-34), and only when every address
+    of the host is allowed (Q-33). The connection goes to one of the checked
+    addresses, never to a second lookup of the name; the original name stays
+    in the ``Host`` header and in TLS server-name and certificate checks.
+    Environment proxies are not used because a proxy would do its own lookup.
 
-    Destination-address restrictions are SPEC §16 Q-33 (pending). Email
-    channels are SPEC §16 Q-34 (pending).
+    Redirects are not followed, and only a 2xx response is success. The error
+    is ``unsupported channel``, a refused destination, ``HTTP <status>``, or
+    ``HTTP request failed``: response bodies and exception text are not copied
+    into ``delivery_errors``, and one bad channel cannot skip alert recording.
+    The response body is not read, and a delivery that is not answered within
+    ``_WEBHOOK_TOTAL_TIMEOUT_S`` fails, however slowly the receiver sends.
     """
     try:
-        parsed = urlsplit(url)
-        scheme = parsed.scheme.lower()
-        # ``hostname`` can raise UnicodeError while decoding the netloc.
-        hostname = parsed.hostname
-    except (ValueError, UnicodeError):
-        # ``urlsplit`` rejects some broken IPv6 literals (``http://[::1``)
-        # with ValueError. That must not escape: MonitorEngine records the
-        # alert only after every channel returns.
-        return False, "unsupported channel URL"
-    if scheme not in ("http", "https") or not hostname:
-        return False, "unsupported channel URL"
-    try:
-        resp = httpx.post(url, json=payload, timeout=5.0, follow_redirects=False)
-    except (httpx.HTTPError, UnicodeError):
-        # httpcore wraps OSError, not the UnicodeError the resolver raises
-        # for an over-long or empty DNS label.
+        target = parse_channel(url)
+        addresses = resolve_channel(target)
+    except ChannelError as exc:
+        return False, str(exc)
+    except (OSError, UnicodeError):
+        # UnicodeError: an over-long or empty DNS label fails IDNA encoding.
         return False, "HTTP request failed"
-    if not 200 <= resp.status_code < 300:
-        return False, f"HTTP {resp.status_code}"
-    return True, None
+    with _hide_webhook_url.active(), _Cutoff(
+        _WEBHOOK_TOTAL_TIMEOUT_S
+    ) as cutoff, httpx.Client(
+        # Built separately so that SSL_CERT_FILE still applies.
+        verify=httpx.create_ssl_context(),
+        trust_env=False,
+        follow_redirects=False,
+    ) as client:
+        for address in addresses:
+            remaining = cutoff.remaining()
+            if remaining <= 0:
+                break
+            try:
+                with client.stream(
+                    "POST",
+                    target.copy_with(host=address),
+                    json=payload,
+                    headers={"Host": target.netloc.decode("ascii")},
+                    timeout=min(_WEBHOOK_OP_TIMEOUT_S, remaining),
+                    extensions={
+                        "sni_hostname": target.raw_host.decode("ascii"),
+                        "trace": cutoff.trace,
+                    },
+                ) as resp:
+                    status = resp.status_code
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                continue
+            except httpx.HTTPError:
+                break
+            if not 200 <= status < 300:
+                return False, f"HTTP {status}"
+            return True, None
+    return False, "HTTP request failed"
+
+
+# How ``delivery_errors`` ends for a channel without an outcome. The second text
+# also records that the channel has had its second try (Q-59).
+_UNFINISHED = ": delivery not finished"
+_UNFINISHED_AGAIN = ": delivery not finished, sent again after a restart"
+# Older alerts are not sent again.
+_RESEND_MAX_AGE = timedelta(hours=1)
 
 
 class MonitorEngine:
@@ -396,7 +510,7 @@ class MonitorEngine:
         that fans persisted alerts through subscriptions (§16 Q-19). Typed
         ``Any`` to avoid an import cycle with ``compute.routing``."""
         self._backend = backend
-        self._control = control
+        self.control = control
         self._webhook = webhook
         self._router = router
         self._workspace_id = workspace_id
@@ -412,7 +526,7 @@ class MonitorEngine:
         threshold = float(row["threshold"])
         operator = str(row["operator"])
         if actual is None:
-            self._control.mark_monitor_evaluated(
+            self.control.mark_monitor_evaluated(
                 project_id=project_id, monitor_id=monitor_id
             )
             return MonitorEvaluation(
@@ -422,11 +536,10 @@ class MonitorEngine:
                 message="no data (query returned no numeric value) → ok",
                 alert=None,
             )
-        breached = _compare(actual, operator, threshold)
-        self._control.mark_monitor_evaluated(
-            project_id=project_id, monitor_id=monitor_id
-        )
-        if not breached:
+        if not _compare(actual, operator, threshold):
+            self.control.mark_monitor_evaluated(
+                project_id=project_id, monitor_id=monitor_id
+            )
             return MonitorEvaluation(
                 monitor_id=monitor_id,
                 actual_value=actual,
@@ -436,36 +549,16 @@ class MonitorEngine:
                 ),
                 alert=None,
             )
-        # Threshold breached — deliver alerts + record.
+        # Threshold breached. The alert is recorded before anything else: the
+        # monitor is not due again for a whole window, and the process may be
+        # stopped during a delivery.
         message = (
             f"{row['name']!s}: value={actual:.4f} {operator} {threshold:.4f} "
             f"over {row['window']!s}"
         )
         channels = _parse_channels(row.get("channels"))
-        delivered: list[str] = []
-        errors: list[str] = []
-        payload = {
-            "monitor_id": monitor_id,
-            "monitor_name": row["name"],
-            "project_id": project_id,
-            "actual_value": actual,
-            "threshold": threshold,
-            "operator": operator,
-            "window": row["window"],
-            "message": message,
-            "nl_description": row["nl_description"],
-        }
-        for url in channels:
-            try:
-                ok, err = self._webhook(url, payload)
-            except Exception as exc:  # noqa: BLE001 — a raising channel must not lose the alert
-                ok, err = False, f"{type(exc).__name__}: {exc}"
-            if ok:
-                delivered.append(url)
-            else:
-                errors.append(f"{url}: {err or 'delivery failed'}")
         fired_at = datetime.now(timezone.utc).isoformat()
-        record = self._control.record_alert(
+        record = self.control.record_alert(
             project_id=project_id,
             monitor_id=monitor_id,
             fired_at=fired_at,
@@ -473,8 +566,30 @@ class MonitorEngine:
             threshold=threshold,
             operator=operator,
             message=message,
-            channels_notified=delivered,
-            delivery_errors=errors,
+            delivery_errors=[url + _UNFINISHED for url in channels],
+        )
+        self.control.mark_monitor_evaluated(
+            project_id=project_id, monitor_id=monitor_id
+        )
+        delivered: list[str] = []
+        errors: list[str] = []
+        payload = _alert_payload({**record, **row, "monitor_name": row["name"]})
+        for n, url in enumerate(channels, 1):
+            error = self._send(url, payload)
+            if error is None:
+                delivered.append(url)
+            else:
+                errors.append(error)
+            if n < len(channels):
+                # A restart must repeat the unfinished channels only (Q-59).
+                with contextlib.suppress(Exception):  # the last update counts
+                    self.control.update_alert_delivery(
+                        str(record["id"]),
+                        channels_notified=delivered,
+                        delivery_errors=errors + [u + _UNFINISHED for u in channels[n:]],
+                    )
+        record = self.control.update_alert_delivery(
+            str(record["id"]), channels_notified=delivered, delivery_errors=errors
         )
         # Q-19: fan the alert through the subscription router. Alerts route
         # under the implicit kind "threshold_breach_implicit" so subscribers
@@ -498,7 +613,8 @@ class MonitorEngine:
                         "message": message,
                         "fired_at": fired_at,
                     },
-                    workspace_id=self._workspace_id,
+                    workspace_id=self._workspace_id
+                    or self.control.get_project(project_id)["workspace_id"],
                 )
             except Exception:  # noqa: BLE001 — routing never blocks alert persistence
                 log.exception("MonitorEngine: router failed for monitor %s", monitor_id)
@@ -510,6 +626,71 @@ class MonitorEngine:
             alert=_alert_from_row(record),
         )
 
+    def _send(self, url: str, payload: dict[str, Any]) -> str | None:
+        """Deliver to one channel; returns its ``delivery_errors`` entry, if any."""
+        try:
+            ok, err = self._webhook(url, payload)
+        except Exception as exc:  # noqa: BLE001 — a raising channel must not lose the alert
+            ok, err = False, f"{type(exc).__name__}: {exc}"
+        return None if ok else f"{url}: {err or 'delivery failed'}"
+
+    def resend_unfinished(
+        self, *, project_id: str | None = None, stop: threading.Event | None = None
+    ) -> None:
+        """Repeat, once, the deliveries a previous process did not finish (Q-59).
+
+        For start-up, before anything is evaluated: a delivery that is still
+        running looks the same. Each channel is marked before it is sent, so
+        neither another worker nor a later start sends it a third time.
+        """
+        since = datetime.now(timezone.utc) - _RESEND_MAX_AGE
+        for row in self.control.list_undelivered_alerts(since=since, project_id=project_id):
+            alert_id = str(row["id"])
+            payload = _alert_payload(row)
+            delivered = _parse_channels(row["channels_notified"])
+            errors = _parse_channels(row["delivery_errors"])
+            for entry in list(errors):
+                # Another worker may have taken it since the list was read.
+                if not entry.endswith(_UNFINISHED) or entry not in errors:
+                    continue
+                age = datetime.now(timezone.utc) - _parse_iso(row["fired_at"])
+                if (stop is not None and stop.is_set()) or age >= _RESEND_MAX_AGE:
+                    return
+                url = entry.removesuffix(_UNFINISHED)
+                at = errors.index(entry)
+                marked = [*errors[:at], url + _UNFINISHED_AGAIN, *errors[at + 1 :]]
+                if not self.control.swap_alert_delivery(
+                    alert_id, was=errors, channels_notified=delivered, delivery_errors=marked
+                ):
+                    break  # another worker has it
+                log.info("sending alert %s to a channel again", alert_id)
+                delivered, errors = self._record_second_try(
+                    alert_id, url, self._send(url, payload)
+                )
+
+    def _record_second_try(
+        self, alert_id: str, url: str, error: str | None
+    ) -> tuple[list[str], list[str]]:
+        """Replace the mark of a second try by its outcome; returns the new state.
+
+        Another worker may have marked or finished other channels meanwhile, so
+        this starts from the stored state, again until nobody was in between.
+        """
+        while (row := self.control.get_alert(alert_id)) is not None:
+            delivered = _parse_channels(row["channels_notified"])
+            marked = _parse_channels(row["delivery_errors"])
+            if url + _UNFINISHED_AGAIN not in marked:
+                return delivered, marked
+            at = marked.index(url + _UNFINISHED_AGAIN)
+            errors = [*marked[:at], *([] if error is None else [error]), *marked[at + 1 :]]
+            if error is None:
+                delivered.append(url)
+            if self.control.swap_alert_delivery(
+                alert_id, was=marked, channels_notified=delivered, delivery_errors=errors
+            ):
+                return delivered, errors
+        return [], []  # the project was deleted
+
     def evaluate_all_enabled(
         self, *, project_id: str
     ) -> list[MonitorEvaluation]:
@@ -519,13 +700,17 @@ class MonitorEngine:
         table) is logged and skipped; the rest are still evaluated. Only
         monitors that evaluated appear in the result.
         """
-        monitors = self._control.list_monitors(
+        monitors = self.control.list_monitors(
             project_id=project_id, only_enabled=True
         )
         return self._evaluate_each(monitors)
 
     def evaluate_due(
-        self, *, project_id: str, now: datetime | None = None
+        self,
+        *,
+        project_id: str,
+        now: datetime | None = None,
+        stop: threading.Event | None = None,
     ) -> list[MonitorEvaluation]:
         """Evaluate the enabled monitors whose ``window`` has elapsed since
         their ``last_evaluated_at`` (or that were never evaluated).
@@ -533,23 +718,28 @@ class MonitorEngine:
         This is the :class:`MonitorWorker` cadence: the worker ticks every
         ``interval_s`` but each monitor runs at most once per its window, so
         a breached 24h monitor alerts once a day rather than every minute.
+        No further monitor is started once ``stop`` is set.
         """
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
-        monitors = self._control.list_monitors(
+        monitors = self.control.list_monitors(
             project_id=project_id, only_enabled=True
         )
         due = [m for m in monitors if _is_due(m, now)]
-        return self._evaluate_each(due)
+        return self._evaluate_each(due, stop)
 
     def _evaluate_each(
-        self, monitors: list[dict[str, Any]]
+        self, monitors: list[dict[str, Any]], stop: threading.Event | None = None
     ) -> list[MonitorEvaluation]:
         out: list[MonitorEvaluation] = []
         for m in monitors:
+            if stop is not None and stop.is_set():
+                break
             try:
                 out.append(self.evaluate(m))
+            except QueryCancelledError:
+                raise
             except Exception:  # noqa: BLE001 — one bad monitor must not block the rest
                 log.exception("monitor %s evaluation failed; continuing", m.get("id"))
         return out
@@ -564,6 +754,21 @@ class MonitorEngine:
         # Caller may have omitted the alias — take the first column.
         first_key = next(iter(first.keys()))
         return _coerce_float(first[first_key])
+
+
+def _alert_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """What a channel receives, from an alert row and its monitor's fields."""
+    return {
+        "monitor_id": str(row["monitor_id"]),
+        "monitor_name": row["monitor_name"],
+        "project_id": str(row["project_id"]),
+        "actual_value": float(row["actual_value"]),
+        "threshold": float(row["threshold"]),
+        "operator": str(row["operator"]),
+        "window": row["window"],
+        "message": row["message"],
+        "nl_description": row["nl_description"],
+    }
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -720,13 +925,15 @@ def create_monitor(
 # --------------------------------------------------------------------------- #
 
 
-class MonitorWorker:
-    """Periodically evaluate enabled monitors for a project. Best-effort: any
-    individual monitor failure is logged and the loop continues.
+class MonitorWorker(ProjectWorker):
+    """Periodically evaluate enabled monitors, of one project or (without a
+    ``project_id``) of every project. Best-effort: any individual monitor
+    failure is logged and the loop continues.
 
     The worker wakes every ``interval_s`` (tick granularity) but evaluates
     each monitor at most once per its ``window`` via
-    :meth:`MonitorEngine.evaluate_due`."""
+    :meth:`MonitorEngine.evaluate_due`. Its first tick also repeats the
+    deliveries a previous process left unfinished (Q-59)."""
 
     DEFAULT_INTERVAL_S = 60
 
@@ -734,37 +941,29 @@ class MonitorWorker:
         self,
         engine: MonitorEngine,
         *,
-        project_id: str,
+        project_id: str | None = None,
         interval_s: int = DEFAULT_INTERVAL_S,
     ) -> None:
-        self._engine = engine
-        self._project_id = project_id
-        self._interval_s = max(1, int(interval_s))
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="hfao-monitor-worker", daemon=True
+        super().__init__(
+            engine.control,
+            project_id=project_id,
+            name="hfao-monitor-worker",
+            interval_s=max(1, int(interval_s)),
         )
-        self._thread.start()
+        self._engine = engine
+        self._resent = False
 
-    def stop(self, *, timeout: float = 5.0) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def tick(self) -> None:
+        if not self._resent:
             try:
-                self._engine.evaluate_due(project_id=self._project_id)
-            except Exception:  # noqa: BLE001 — log + keep ticking
-                log.exception("monitor worker iteration failed; will retry")
-            self._stop.wait(self._interval_s)
+                self._engine.resend_unfinished(project_id=self._project_id, stop=self._stop)
+                self._resent = True
+            except Exception:  # noqa: BLE001 — the monitors still run
+                log.exception("repeating unfinished deliveries failed; will retry")
+        super().tick()
+
+    def run_project(self, project_id: str) -> None:
+        self._engine.evaluate_due(project_id=project_id, stop=self._stop)
 
 
 __all__ = [

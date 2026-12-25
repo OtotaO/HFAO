@@ -1,6 +1,5 @@
 # hfao is not on PyPI yet: install it from this repository (`uv sync` at the
 # repo root, or `pip install -e .`).
-# SPEC §12.3 uses smolagents' HfApiModel, which smolagents removed in 1.19
-# (renamed InferenceClientModel). Pin to a release that still ships it.
-smolagents>=1.14,<1.19
+# 1.24 is the oldest smolagents the OpenInference instrumentor supports.
+smolagents>=1.24
 openinference-instrumentation-smolagents

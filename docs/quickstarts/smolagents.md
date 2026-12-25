@@ -25,12 +25,12 @@ pip install hfao smolagents openinference-instrumentation-smolagents
 
 ```python
 import hfao
-from smolagents import CodeAgent, HfApiModel
+from smolagents import CodeAgent, InferenceClientModel
 from hfao.instrumentations import transformers_agents_extra
 
 hfao.init(project="smol-demo")
 
-agent = CodeAgent(model=HfApiModel(), tools=[])
+agent = CodeAgent(model=InferenceClientModel(), tools=[])
 
 with hfao.session(user_id="alice"):
     result = agent.run("What is the capital of France?")
@@ -56,8 +56,8 @@ with transformers_agents_extra.using_code_action(code, agent_name="demo") as spa
 - One `CHAIN` observation per reasoning step.
 - One `TOOL` observation per code action with `tool.name="python_interpreter"`,
   `input.value = <code>`, and `hfao.replay_supported = False`.
-- Token usage + cost are populated from the HF Inference Provider response
-  when you use `HfApiModel`.
+- Token usage comes from the HF Inference Provider response when you use
+  `InferenceClientModel`. See [Cost](../cost.md) for where its cost comes from.
 
 ## Replay status
 

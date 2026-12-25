@@ -881,10 +881,6 @@ def test_judge_dedups_repeated_observation_id() -> None:
     assert edges[0].evidence == "strong"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SPEC §16 Q-31 (pending): re-runs upsert and keep stale hypotheses",
-)
 def test_pipeline_rerun_with_different_judge_verdict_replaces_hypothesis(
     backend: DuckDBBackend,
 ) -> None:
@@ -986,7 +982,7 @@ def test_no_judge_available_skips_stage3(
         )
     assert result.skipped_judge is True
     assert result.judge_edge_count == 0
-    assert "stage3 judge failed" in caplog.text
+    assert "no judge provider is available" in caplog.text
 
 
 @pytest.mark.parametrize(

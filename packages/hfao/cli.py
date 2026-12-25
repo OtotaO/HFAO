@@ -6,6 +6,8 @@ this module ships the portfolio-visible demo surface ahead of that work:
   hfao dashboard   — read-only Rich render of storage + ingest health
   hfao ingest send — write a synthetic OTel GenAI span to the configured
                      backend (in-process); prints the trace_id
+  hfao ingest replay-dlq — write dead-lettered batches back to storage
+  hfao worker      — run the background workers (ClickHouse shape)
   hfao query N     — tabulate the most recent N traces from events_current
   hfao --version   — print the installed package version
 
@@ -17,17 +19,24 @@ safe row in the same terminal session without spinning up Granian.
 
 from __future__ import annotations
 
+import itertools
+import logging
 import os
 import random
 import secrets
+import signal
+import sys
+import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
+from ipaddress import ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import msgspec
 import typer
@@ -39,7 +48,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from hfao.config import HFAOConfig
+from hfao.config import HFAOConfig, with_local_paths
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.redact import RedactionConfig, Redactor
@@ -56,6 +65,8 @@ app = typer.Typer(
     help="Hugging Face Agent Observatory — demo CLI.",
     no_args_is_help=True,
     add_completion=False,
+    # The default of older Typer versions prints them, passwords included.
+    pretty_exceptions_show_locals=False,
 )
 
 ingest_app = typer.Typer(
@@ -81,6 +92,12 @@ retention_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(retention_app, name="retention")
+
+user_app = typer.Typer(
+    help="Cockpit logins (SPEC §10.5, §16 Q-39).",
+    no_args_is_help=True,
+)
+app.add_typer(user_app, name="user")
 
 
 # ---- shared helpers ----
@@ -114,37 +131,9 @@ def root_callback(
     """HFAO CLI root — hands off to subcommands (dashboard / ingest / query)."""
 
 
-# Appendix A defaults, read off the config model so they cannot drift.
-_APPENDIX_A_DUCKDB_PATH: str = HFAOConfig().duckdb_path
-_APPENDIX_A_BODIES_PATH: str = HFAOConfig().bodies_path
-
-
-def _resolve_local(
-    env_name: str, value: str, default: str, fallback: Path
-) -> str:
-    """Return ``value`` unless it is the untouched Appendix A default.
-
-    The Appendix A defaults (``/data/...``) need root on most laptops, so
-    the CLI substitutes a cwd-relative path -- but only when the operator
-    did *not* set the variable AND the config value still equals that
-    default. An explicit ``HFAO_DUCKDB_PATH=/data/...`` (docker-compose
-    sets exactly that) is honoured as-is, so the CLI and the ingest server
-    agree on the file; so is a programmatically built
-    ``HFAOConfig(duckdb_path=...)`` with any non-default value.
-    """
-    if env_name in os.environ or value != default:
-        return value
-    return str(fallback)
-
-
 def _duckdb_path_for(cfg: HFAOConfig) -> str:
     """Resolve the DuckDB path (``./hfao.duckdb`` unless set explicitly)."""
-    return _resolve_local(
-        "HFAO_DUCKDB_PATH",
-        cfg.duckdb_path,
-        _APPENDIX_A_DUCKDB_PATH,
-        Path.cwd() / "hfao.duckdb",
-    )
+    return with_local_paths(cfg).duckdb_path
 
 
 def _bodies_root_for(cfg: HFAOConfig) -> Path:
@@ -153,14 +142,7 @@ def _bodies_root_for(cfg: HFAOConfig) -> Path:
     Every command (``ingest send``, ``seed``, ``retention run``) uses this
     one resolver so retention prunes the same tree the CLI writes.
     """
-    return Path(
-        _resolve_local(
-            "HFAO_BODIES_PATH",
-            cfg.bodies_path,
-            _APPENDIX_A_BODIES_PATH,
-            Path.cwd() / "hfao-bodies",
-        )
-    )
+    return Path(with_local_paths(cfg).bodies_path)
 
 
 def _redact_dsn(dsn: str) -> str:
@@ -294,9 +276,9 @@ def _ingest_one(
     for obs in observations:
         processed = offloader.offload(redactor.redact_observation(obs))
         if cost_usd is not None:
-            # The normalizer leaves CostBreakdown empty — OTel GenAI has no
-            # standard cost attribute yet. Demo cost shows the rollup path
-            # works end-to-end and keeps the dashboard column meaningful.
+            # OTel GenAI has no standard cost attribute, so a synthetic span
+            # carries none. Demo cost shows the rollup path works end-to-end
+            # and keeps the dashboard column meaningful.
             processed = msgspec.structs.replace(
                 processed,
                 cost=CostBreakdown(
@@ -338,7 +320,7 @@ def ingest_send(
     console = Console()
     rng = random.Random(seed) if seed is not None else random.Random()
 
-    redactor = Redactor(RedactionConfig())
+    redactor = Redactor(RedactionConfig.for_profile(cfg.redaction_profile))
     store_root = _bodies_root_for(cfg)
     offloader = BodyOffloader(
         LocalBodyStore(store_root),
@@ -367,14 +349,84 @@ def ingest_send(
         console.print(f"[green]ingested[/green] trace_id={obs.trace_id}")
 
 
+@ingest_app.command("replay-dlq")
+def ingest_replay_dlq() -> None:
+    """Write dead-lettered batches back and remove those that succeed (§7.2).
+
+    Reads the ``dead-letter/`` directory next to the DuckDB file and, when
+    ``HFAO_REDIS_URL`` is set, the ``hfao:dlq`` stream. Rows that fail again
+    stay dead-lettered; the exit code is then 1. With DuckDB, stop the ingest
+    server first: one process owns the file.
+    """
+    # Lazy: the ingest server pulls in the OTLP and MCP stacks.
+    from hfao.ingest.buffer import (
+        Rows,
+        file_dead_letters,
+        redis_dead_letters,
+        redis_merge_lock,
+        replay_dead_letter,
+    )
+    from hfao.ingest.messages import no_lock
+    from hfao.ingest.server import store_batch
+    from hfao.storage.duckdb_backend import DuckDBFileLockedError
+
+    cfg = HFAOConfig.from_env()
+    console = Console()
+    offloader = BodyOffloader(
+        LocalBodyStore(_bodies_root_for(cfg)),
+        threshold_bytes=cfg.body_offload_threshold_bytes,
+    )
+    # The ingest workers may be merging messages into the same spans.
+    merge_lock = partial(redis_merge_lock, cfg.redis_url) if cfg.redis_url else no_lock
+    stored = failed = unreadable = 0
+    try:
+        with _open_backend(cfg) as backend:
+
+            def store(rows: Rows) -> Rows:
+                return store_batch(backend, offloader, rows, merge_lock)
+
+            letters = file_dead_letters(Path(_duckdb_path_for(cfg)).parent / "dead-letter")
+            if cfg.redis_url:
+                letters = itertools.chain(letters, redis_dead_letters(cfg.redis_url))
+            for letter in letters:
+                try:
+                    ok, left = replay_dead_letter(letter, store)
+                except ValueError as exc:
+                    unreadable += 1
+                    console.print(f"[yellow]{escape(str(exc))}[/yellow]")
+                    continue
+                stored += ok
+                failed += left
+                console.print(f"{escape(letter.name)}: {ok} row(s) stored, {left} left")
+    except DuckDBFileLockedError as exc:
+        Console(stderr=True).print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"replayed {stored} row(s); {failed} row(s) and {unreadable} unreadable "
+        "batch(es) stay dead-lettered"
+    )
+    if failed or unreadable:
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def up(
     host: Annotated[
-        str, typer.Option("--host", help="Bind host for the cockpit.")
-    ] = "0.0.0.0",
+        str,
+        typer.Option(
+            "--host",
+            help="Bind host, of the MCP server and OTLP ingest too (HFAO_INGEST_HOST "
+            "sets another for ingest). An address other than loopback needs a "
+            "login: create the first user with `hfao user add`, or set "
+            "HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE.",
+        ),
+    ] = "127.0.0.1",
     port: Annotated[
-        int, typer.Option("--port", "-p", min=1, max=65535, help="Bind port.")
+        int, typer.Option("--port", "-p", min=1, max=65535, help="Cockpit port.")
     ] = 7860,
+    mcp_port: Annotated[
+        int, typer.Option("--mcp-port", min=1, max=65535, help="MCP server port (§9.1).")
+    ] = 4319,
     mcp_server: Annotated[
         bool,
         typer.Option(
@@ -384,16 +436,27 @@ def up(
     ] = True,
     share: Annotated[
         bool,
-        typer.Option("--share/--no-share", help="Tunnel via gradio.live for remote demos."),
+        typer.Option(
+            "--share/--no-share",
+            help="Tunnel via gradio.live for remote demos. Needs a login, like --host.",
+        ),
     ] = False,
 ) -> None:
-    """Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1."""
+    """Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.
+
+    With DuckDB (the default) this one process owns the file, so it also
+    serves OTLP on :4318 (HFAO_INGEST_PORT) and runs the background workers.
+    With HFAO_BACKEND=clickhouse, run `python -m hfao.ingest.server` and
+    `hfao worker` beside it. SPEC §1.3, §16 Q-25.
+    """
     # Imported lazily so `hfao --version` / `hfao migrate` don't pay
     # the Gradio import cost on cold start.
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
+    from hfao.auth.hf_oauth import HFOAuthError
+
     try:
-        from apps.cockpit.cockpit import demo
+        from apps.cockpit.cockpit import IN_SPACE, app_kwargs, demo, launch_auth, share_backend
     except ModuleNotFoundError as exc:
         if exc.name is None or not exc.name.startswith("apps"):
             raise
@@ -405,18 +468,199 @@ def up(
             "path)."
         )
         raise typer.Exit(code=1) from exc
+    except HFOAuthError as exc:
+        Console(stderr=True).print(f"[red]hfao up:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    cfg = HFAOConfig.from_env()
+    if not IN_SPACE:
+        # A Space has no passwords; there the row would let in whoever has that
+        # name on Hugging Face.
+        _create_first_owner(cfg)
+
+    auth = launch_auth()
+    if auth is None and not IN_SPACE and (share or not _is_loopback(host)):
+        what = "open a public --share link" if share else f"listen on {escape(host)!r}"
+        Console(stderr=True).print(
+            f"[red]hfao up:[/red] refusing to {what}: the "
+            "cockpit has no users, so anyone who can reach that address could "
+            "read and change every project. Create the first user and start "
+            "again:\n"
+            "  hfao user add NAME --role owner\n"
+            "  docker compose run --rm cockpit user add NAME --role owner"
+            "   (Compose)\n"
+            "or set HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE, or listen on "
+            "this machine only: --host 127.0.0.1, without --share."
+        )
+        raise typer.Exit(code=1)
+
+    from hfao import services
 
     # Gradio doesn't re-export `themes` at top-level; pyright flags the
     # access. Use the canonical attribute path with a strict-mode shim.
     themes_mod = gr.themes  # type: ignore[reportPrivateImportUsage]
     theme = themes_mod.Soft(primary_hue="indigo", secondary_hue="violet")
-    demo.launch(
-        server_name=host,
-        server_port=port,
-        mcp_server=mcp_server,
-        share=share,
-        theme=theme,
-    )
+
+    def start_cockpit(backend: StorageBackend | None) -> Callable[[], None]:
+        share_backend(backend)
+        try:
+            demo.launch(
+                server_name=host,
+                server_port=port,
+                mcp_server=mcp_server,
+                share=share,
+                theme=theme,
+                auth=auth,
+                app_kwargs=app_kwargs(),
+                prevent_thread_lock=True,
+            )
+        except BaseException:
+            demo.close()
+            raise
+        return demo.close
+
+    def on_ready(urls: dict[str, str]) -> None:
+        for name, url in urls.items():
+            typer.echo(f"  {name:<8} {url}")
+        typer.echo("HFAO is ready. Stop it with Ctrl-C.")
+
+    _log_to_stderr()
+    try:
+        with _stop_on_signal() as stop:
+            services.run_up(
+                cfg,
+                host=host,
+                port=port,
+                # `ingest_host` defaults to 0.0.0.0 for the standalone server
+                # (§7.1); here only an explicit choice opens it to the network.
+                ingest_host=cfg.ingest_host if "HFAO_INGEST_HOST" in os.environ else host,
+                mcp_port=mcp_port,
+                start_cockpit=start_cockpit,
+                stop=stop,
+                on_ready=on_ready,
+            )
+    except services.ServiceError as exc:
+        Console(stderr=True).print(f"[red]hfao up:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+
+def _create_first_owner(cfg: HFAOConfig) -> None:
+    """Create ``HFAO_ADMIN_USER`` if the control plane has no user (§16 Q-49).
+
+    Once a user exists the two variables are not looked at, so the password
+    file may be removed.
+    """
+    if cfg.admin_user is None and cfg.admin_password_file is None:
+        return
+    from hfao.auth import users
+    from hfao.storage.control_plane import ControlPlane
+
+    cp = ControlPlane(cfg.control_plane_dsn)
+    try:
+        cp.init_schema()
+        if cp.has_users():
+            return
+        if cfg.admin_user is None or cfg.admin_password_file is None:
+            raise ValueError("set both HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE, or neither")
+        created = users.create_first_owner(
+            cp,
+            username=cfg.admin_user,
+            password=_read_password_file(cfg.admin_password_file),
+        )
+    except ValueError as exc:
+        Console(stderr=True).print(
+            f"[red]hfao up:[/red] cannot create the first owner: {escape(str(exc))}"
+        )
+        raise typer.Exit(code=1) from None
+    finally:
+        cp.close()
+    if created:
+        typer.echo(f"Created the first owner {cfg.admin_user} (HFAO_ADMIN_USER).")
+
+
+def _read_password_file(path: str) -> str:
+    try:
+        # -sig: some Windows editors put a byte order mark in front.
+        password = Path(path).read_text(encoding="utf-8-sig").rstrip("\r\n")
+    except OSError as exc:
+        raise ValueError(
+            f"cannot read HFAO_ADMIN_PASSWORD_FILE {path}: {exc.strerror}"
+        ) from None
+    except UnicodeDecodeError:
+        raise ValueError(f"HFAO_ADMIN_PASSWORD_FILE {path} is not UTF-8 text") from None
+    if not password:
+        raise ValueError(f"HFAO_ADMIN_PASSWORD_FILE {path} is empty")
+    return password
+
+
+@contextmanager
+def _stop_on_signal() -> Iterator[threading.Event]:
+    """An event set by SIGTERM or Ctrl-C; a second signal acts as usual."""
+    stop = threading.Event()
+    signals = (signal.SIGTERM, signal.SIGINT)
+    previous = {s: signal.getsignal(s) for s in signals}
+
+    def restore() -> None:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+    def on_signal(*_: object) -> None:
+        stop.set()
+        restore()
+
+    for s in signals:
+        signal.signal(s, on_signal)
+    try:
+        yield stop
+    finally:
+        restore()
+
+
+def _log_to_stderr() -> None:
+    """Show HFAO's own progress, and only warnings of the libraries."""
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("hfao").setLevel(logging.INFO)
+
+
+@app.command()
+def worker() -> None:
+    """Run the background workers until stopped (SPEC §8, §16 Q-28).
+
+    Cost rollup (60 s), monitors (60 s), anomaly detection (5 min), retention
+    (daily, first pass at start) and causal attribution of failing traces
+    (60 s), for every project of the control plane and the configured default
+    project, and for every project with events while no API key exists. Run
+    one per deployment. With DuckDB, `hfao up` runs them instead.
+    """
+    from hfao.compute.worker import WorkerSet
+    from hfao.storage.control_plane import ControlPlane
+
+    cfg = HFAOConfig.from_env()
+    if cfg.backend == "duckdb":
+        Console(stderr=True).print(
+            "[red]hfao worker:[/red] with DuckDB one process owns the file, and "
+            "`hfao up` already runs the workers in it. Set HFAO_BACKEND=clickhouse "
+            "to run them separately."
+        )
+        raise typer.Exit(code=1)
+    _log_to_stderr()
+    with _stop_on_signal() as stop, _open_backend(cfg) as backend:
+        control = ControlPlane(cfg.control_plane_dsn)
+        try:
+            control.init_schema()
+            workers = WorkerSet(backend, control, cfg, bodies_root=_bodies_root_for(cfg))
+            workers.start()
+            stop.wait()
+            workers.stop()
+        finally:
+            control.close()
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return host == "localhost" or ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @app.command()
@@ -470,7 +714,7 @@ def seed(
     console = Console()
     rng = random.Random(seed)
 
-    redactor = Redactor(RedactionConfig())
+    redactor = Redactor(RedactionConfig.for_profile(cfg.redaction_profile))
     store_root = _bodies_root_for(cfg)
     offloader = BodyOffloader(
         LocalBodyStore(store_root),
@@ -873,7 +1117,8 @@ def parquet_export(
     Reads the closed-hour partitions of events for ``project`` over
     [from, to) and materialises them as Parquet under
     ``{out}/project_id={project}/year={YYYY}/month={MM}/day={DD}/hour={HH}/part-0.parquet``
-    matching the §4.4 partition convention. When ``--hf-bucket`` is set, the
+    matching the §4.4 partition convention, with the project id
+    percent-encoded (``org/app`` becomes ``project_id=org%2Fapp``). When ``--hf-bucket`` is set, the
     same paths are mirrored to ``hf://buckets/{bucket}/hfao/v1/events/...``.
 
     The continuous auto-sync worker (``storage/parquet_sync.py``) is
@@ -957,7 +1202,9 @@ def _export_duckdb_parquet(
     Only *closed* hour partitions (§4.4) that lie fully inside
     ``[start, end)`` are written: a shard never holds rows outside the
     requested window, and the still-open current hour is never exported
-    as if it were final.
+    as if it were final. The project id is percent-encoded as DuckDB and
+    Hive encode partition values, so ``org/app`` stays one path segment
+    that their readers decode back (§16 Q-47).
     """
     start = _as_utc(start)
     end = _as_utc(end)
@@ -971,7 +1218,7 @@ def _export_duckdb_parquet(
         hour_end = cur + timedelta(hours=1)
         partition = (
             out
-            / f"project_id={project_id}"
+            / f"project_id={quote(project_id, safe='')}"
             / f"year={cur.year:04d}"
             / f"month={cur.month:02d}"
             / f"day={cur.day:02d}"
@@ -1029,8 +1276,6 @@ def retention_set(
     enabled: Annotated[bool, typer.Option(help="Enable retention for this project.")] = True,
 ) -> None:
     """Create or update a project's retention policy (§6.4)."""
-    import sqlite3
-
     from hfao.config import HFAOConfig
     from hfao.storage.control_plane import ControlPlane
 
@@ -1051,13 +1296,6 @@ def retention_set(
             f"{escape(project)!s}:[/red] it does not exist in the control plane."
         )
         raise typer.Exit(code=1) from None
-    except sqlite3.IntegrityError as exc:
-        Console(stderr=True).print(
-            f"[red]Cannot save a retention policy for project "
-            f"{escape(project)!s}:[/red] it does not exist in the control plane "
-            f"({escape(str(exc))})."
-        )
-        raise typer.Exit(code=1) from exc
     finally:
         cp.close()
     Console().print(
@@ -1168,6 +1406,57 @@ def retention_show(
                 console.print(p)
     finally:
         cp.close()
+
+
+@user_app.command("add")
+def user_add(
+    username: Annotated[str, typer.Argument(help="Login name.")],
+    role: Annotated[str, typer.Option(help="owner, admin, member or viewer (§13.2).")],
+    workspace: Annotated[
+        str, typer.Option(help="Workspace slug the user belongs to.")
+    ] = "default",
+) -> None:
+    """Create a cockpit user; the cockpit asks for a login once one exists.
+
+    The password is prompted for, or read from the first line of standard
+    input when that is not a terminal. Restart a running `hfao up` after
+    adding the first user.
+    """
+    from hfao.auth import users
+    from hfao.auth.rbac import Role
+    from hfao.storage.control_plane import ControlPlane
+
+    if sys.stdin.isatty():
+        password = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
+    else:
+        password = sys.stdin.readline().rstrip("\r\n")
+
+    cp = ControlPlane(HFAOConfig.from_env().control_plane_dsn)
+    try:
+        cp.init_schema()
+        ws = cp.get_workspace_by_slug(workspace)
+        if ws is None:
+            if workspace != "default":
+                raise ValueError(f"no workspace with slug {workspace!r}")
+            ws = cp.create_workspace(slug="default", name="Default")
+        users.create(
+            cp,
+            username=username,
+            password=password,
+            workspace_id=ws["id"],
+            role=cast(Role, role),
+        )
+    except ValueError as exc:
+        Console(stderr=True).print(
+            f"[red]hfao user add:[/red] {escape(str(exc))}"
+        )
+        raise typer.Exit(code=1) from None
+    finally:
+        cp.close()
+    Console().print(
+        f"[green]Created user[/green] {escape(username)}: "
+        f"role {role}, workspace {escape(workspace)}"
+    )
 
 
 __all__ = ["app", "render_dashboard"]

@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -114,6 +114,7 @@ def test_serve_entrypoint_serves_and_persists(tmp_path: Path) -> None:
         "HFAO_BACKEND": "duckdb",
         "HFAO_DUCKDB_PATH": str(db),
         "HFAO_BODIES_PATH": str(tmp_path / "bodies"),
+        "HFAO_CONTROL_PLANE_DSN": f"sqlite:///{tmp_path / 'control.db'}",
         "HFAO_INGEST_HOST": "127.0.0.1",
         "HFAO_INGEST_PORT": str(port),
     }
@@ -187,6 +188,9 @@ class _RecordingBackend:
         if self.fail:
             raise RuntimeError("storage down")
         self.written.extend(events)
+
+    def get_observations(self, keys: Any, *, started: Any = None) -> list[Observation]:
+        return []
 
     def write_scores(self, scores: list[Score]) -> None:
         if self.fail:
@@ -305,8 +309,14 @@ def redis_url(tmp_path: Path) -> Iterator[str]:
         proc.wait(timeout=10)
 
 
-def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) -> None:
-    buf = RedisBuffer(redis_url, max_len=100)
+def test_redis_buffer_backpressure_tracks_backlog_not_history(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hfao.ingest.buffer as buffer_mod
+
+    monkeypatch.setattr(buffer_mod, "_SPANS_MAX_BYTES", 50_000)  # §16 Q-61
+    monkeypatch.setattr(buffer_mod, "_MEASURE_INTERVAL_S", 0.0)
+    buf = RedisBuffer(redis_url)
     for i in range(95):
         buf.put([_obs(i)], [])
         obs, _ = buf.drain(timeout=0.05)
@@ -330,7 +340,7 @@ def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) ->
 
 
 def test_redis_buffer_put_never_evicts_unconsumed(redis_url: str) -> None:
-    buf = RedisBuffer(redis_url, max_len=10)
+    buf = RedisBuffer(redis_url)
     for i in range(250):
         buf.put([_obs(i)], [])
     seen: list[str] = []
@@ -846,10 +856,10 @@ def test_rejected_spans_reported_in_partial_success(
 
     real = server_mod.normalize
 
-    def flaky(sp: Span, *, default_project_id: str) -> list[Observation]:
+    def flaky(sp: Span, **kwargs: Any) -> list[Observation]:
         if sp.name == "poison":
             raise RuntimeError("boom")
-        return real(sp, default_project_id=default_project_id)
+        return real(sp, **kwargs)
 
     monkeypatch.setattr(server_mod, "normalize", flaky)
     client, buffer = ingest_client
@@ -1090,13 +1100,13 @@ def test_log_score_without_trace_id_rejected(
     assert scores == []
 
 
-def test_log_message_record_not_merged_is_logged(
+def test_log_record_outside_q23_is_logged(
     ingest_client: tuple[TestClient, MemoryBuffer],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     client, buffer = ingest_client
     with caplog.at_level(logging.WARNING, logger="hfao.ingest.server"):
-        r = _post_logs(client, _logs_request(event_name="gen_ai.user.message"))
+        r = _post_logs(client, _logs_request(event_name="gen_ai.other.message"))
     assert r.status_code == 200
     assert "not merged" in caplog.text
     _, scores = _drain_all(buffer)
@@ -1177,7 +1187,7 @@ def test_memory_buffer_near_full_counts_items() -> None:
 
 
 def test_redis_buffer_batch_caps_and_pending_carry(redis_url: str) -> None:
-    buf = RedisBuffer(redis_url, max_len=1_000_000)
+    buf = RedisBuffer(redis_url)
     buf.put(_obs_many("a", 6_000), [])
     buf.put(_obs_many("b", 6_000), [])
     buf.put(_obs_many("c", 25_000), [])
@@ -1325,3 +1335,227 @@ def test_writer_loop_commits_after_successful_flush(redis_url: str) -> None:
     assert int(buf._client.xlen(buf._stream)) == 0  # pyright: ignore[reportPrivateUsage]
     pending: Any = buf._client.xpending(buf._stream, buf._group)  # pyright: ignore[reportPrivateUsage]
     assert int(pending["pending"]) == 0
+
+
+# ---- values no backend column can hold (§4.2, §7.2) -------------------------
+
+
+@pytest.mark.parametrize(
+    ("attributes", "start_offset_s"),
+    [
+        ({"gen_ai.usage.input_tokens": 2**31}, 0),
+        ({"gen_ai.usage.input_tokens": "1" + "0" * 30}, 0),
+        ({"gen_ai.usage.input_tokens": 2**31 - 1, "gen_ai.usage.output_tokens": 9}, 0),
+        ({"hfao.prompt.version": 2**40}, 0),
+        ({"hfao.prompt.version": "9" * 30}, 0),
+        ({}, 40 * 86_400),
+        ({}, -5),
+        ({"metadata": '{"k\\ud800": "\\ud800"}'}, 0),
+        ({"openinference.span.kind": "LLM", "llm.invocation_parameters": '{"a": "\\ud800"}'}, 0),
+    ],
+)
+def test_unstorable_values_do_not_sink_the_batch(
+    attributes: dict[str, object], start_offset_s: int
+) -> None:
+    """One odd span used to 500 the request, or dead-letter every span with it."""
+    end = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    odd = Span(
+        trace_id="t",
+        span_id="odd",
+        name="chat",
+        start_time=end - timedelta(seconds=start_offset_s),
+        end_time=end,
+        attributes={"gen_ai.operation.name": "chat", **attributes},
+    )
+    good = Span(trace_id="t", span_id="good", name="x", start_time=end, end_time=end)
+    buffer = MemoryBuffer()
+    buffer.put([*normalize_mod.normalize(odd), *normalize_mod.normalize(good)], [])
+    observations, _ = buffer.drain(timeout=0.1)
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    try:
+        backend.write_events(observations)
+        stored = {o.observation_id: o for o in backend.get_trace("default", "t")}
+    finally:
+        backend.close()
+    assert set(stored) == {"odd", "good"}
+    if start_offset_s:
+        assert stored["odd"].duration_ms is None
+
+
+def test_openinference_messages_keep_tool_calls_and_text_parts() -> None:
+    """§5.3: ``message.{role,content,tool_calls}`` is reconstructed."""
+    call = "message.tool_calls.0.tool_call"
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    attributes: dict[str, Any] = {
+        "openinference.span.kind": "LLM",
+        "llm.input_messages.0.message.role": "assistant",
+        f"llm.input_messages.0.{call}.id": "c1",
+        f"llm.input_messages.0.{call}.function.name": "weather",
+        f"llm.input_messages.0.{call}.function.arguments": '{"to": "bob@example.com"}',
+        "llm.input_messages.1.message.role": "user",
+        "llm.input_messages.1.message.contents.0.message_content.text": "look",
+        "llm.input_messages.1.message.contents.1.message_content.type": "image",
+        "llm.input_messages.1.message.contents.2.message_content.text": "here",
+        "llm.output_messages.0.message.role": "assistant",
+        f"llm.output_messages.0.{call}.function.name": "search",
+    }
+    span = Span(trace_id="t", span_id="s", name="llm", start_time=now, attributes=attributes)
+    obs = Redactor().redact_observation(normalize(span)[0])
+    assert json.loads(obs.input or "") == [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {"name": "weather", "arguments": '{"to": "[REDACTED:email]"}'},
+                }
+            ],
+        },
+        {"role": "user", "content": "look\nhere"},
+    ]
+    assert json.loads(obs.output or "")[0]["tool_calls"][0]["function"]["name"] == "search"
+    assert obs.tool_call_names == ["search"]  # calls made by this span only
+
+
+def test_redaction_prefilter_never_changes_the_result() -> None:
+    """The literal precheck is an optimisation: same output as scanning always."""
+    import hfao.ingest.redact as redact_mod
+
+    pieces = [
+        "sk-ant-api03-" + "a" * 95, "sk-proj-" + "b" * 24, "AKIA" + "A1" * 8,
+        "bob@example.com", "123-45-6789", "4111 1111 1111 1111", "4111111111111111",
+        "+14155551212", "10.0.0.12", "plain text", "a-b", "x@y", "1.2", "+", "",
+    ]  # fmt: skip
+    texts = [*pieces, *(f"{a} {b}" for a in pieces for b in pieces)]
+    kinds = {k for k, _ in redact_mod._PATTERNS}  # pyright: ignore[reportPrivateUsage]
+    for hash_only in (False, True):
+        redactor = Redactor(RedactionConfig(builtin_kinds=kinds, hash_only=hash_only))
+        fast = [redactor.redact_text(t) for t in texts]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(redact_mod, "_REQUIRED_LITERAL", {})
+            assert [redactor.redact_text(t) for t in texts] == fast
+
+
+@pytest.mark.parametrize(
+    "secret", ["123-45-6789", "4111 1111 1111 1111", "AKIA" + "A1" * 8, "bob@example.com"]
+)
+def test_redaction_reads_json_bodies_through_their_escapes(secret: str) -> None:
+    """§6.5 is always on: a newline before a secret became ``\\n`` in the JSON
+    body, which hid the word boundary, or cost an e-mail half of the escape."""
+    msg = "llm.output_messages.0.message"
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    client_json = json.dumps({"q": f"é\n{secret}", "args": json.dumps({"to": f"\t{secret}"})})
+    attributes: dict[str, Any] = {
+        "openinference.span.kind": "LLM",
+        "input.value": client_json,
+        f"{msg}.contents.0.message_content.text": "see:",
+        f"{msg}.contents.1.message_content.text": secret,
+        f"{msg}.tool_calls.0.tool_call.function.name": "note",
+        f"{msg}.tool_calls.0.tool_call.function.arguments": f"note:\n{secret}",
+    }
+    span = Span(trace_id="t", span_id="s", name="llm", start_time=now, attributes=attributes)
+    obs = Redactor().redact_observation(normalize(span)[0])
+    for body in (obs.input, obs.output):
+        assert body is not None and secret not in body
+        assert "[REDACTED:" in body
+    assert json.loads(obs.output or "")[0]["content"].startswith("see:\n[REDACTED:")
+    given = json.loads(obs.input or "")
+    assert given["q"].startswith("é\n[REDACTED:")
+    assert json.loads(given["args"])["to"].startswith("\t[REDACTED:")
+
+
+def test_json_redaction_edge_cases() -> None:
+    r = Redactor()
+    untouched = '{ "a": 1.0,  "b": "line\\nbreak", "c": NaN }'
+    assert r.redact_text(untouched) == untouched  # formatting survives
+    assert json.loads(r.redact_text('{"card": 4111111111111111}')) == {"card": "[REDACTED:cc]"}
+    # A repeated key hides its first value from the parsed document.
+    assert "bob@" not in r.redact_text('{"a": "\\nbob@example.com", "a": "\\nx"}')
+    # Not JSON after all, too deep, or an over-long integer: raw sweep.
+    for text in (
+        '{"a": bob@example.com',
+        "[" * 100_000 + "bob@example.com",
+        '["bob@example.com", ' + "9" * 5000 + "]",
+    ):
+        assert "bob@" not in r.redact_text(text)
+    # An escaped lone surrogate must stay encodable.
+    r.redact_text('["\\ud800", "\\nbob@example.com"]').encode()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"llm.input_messages.².message.role": "user"},
+        {"llm.input_messages.0.message.contents.².message_content.text": "x"},
+        {"llm.output_messages.².message.tool_calls.².tool_call.function.name": "x"},
+        {"llm.input_messages." + "9" * 5000 + ".message.role": "user"},
+        {"metadata": '{"a": ' + "9" * 5000 + "}"},
+        {"llm.invocation_parameters": '{"a": ' + "9" * 5000 + "}"},
+        {"metadata": "[" * 100_000},
+    ],
+)
+def test_malformed_openinference_attribute_does_not_cost_the_span(extra: dict[str, Any]) -> None:
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    attrs = {"openinference.span.kind": "LLM", "input.value": "hi", **extra}
+    span = Span(trace_id="t", span_id="s", name="llm", start_time=now, attributes=attrs)
+    assert normalize(span)[0].input == "hi"
+
+
+def test_malformed_score_source_falls_back() -> None:
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    event = SpanEvent(
+        name="gen_ai.evaluation.result",
+        timestamp=now,
+        attributes={
+            "gen_ai.evaluation.name": "q",
+            "gen_ai.evaluation.score.value": 1.0,
+            "hfao.score.source": ["HUMAN"],
+        },
+    )
+    span = Span(trace_id="t", span_id="s", name="e", start_time=now, events=[event])
+    assert [s.source for s in normalize_scores(span)] == ["LLM_JUDGE"]
+
+
+def test_every_member_of_a_gzip_body_is_read() -> None:
+    """RFC 1952: a gzip body is a series of members. Later ones were dropped
+    and acknowledged with 200."""
+
+    from hfao.ingest.server import _read_body  # pyright: ignore[reportPrivateUsage]
+    from starlette.requests import Request
+
+    def _read(body: bytes, limit: int = 100) -> Any:
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        scope = {"type": "http", "headers": [(b"content-encoding", b"gzip")]}
+        return asyncio.run(_read_body(Request(scope, receive), limit))
+
+    two = gzip.compress(b"one") + gzip.compress(b"two")
+    assert _read(two) == b"onetwo"
+    assert _read(two, limit=5).status_code == 413  # the limit spans members
+    assert _read(gzip.compress(b"one") + b"junk").status_code == 400
+    assert _read(two[:-3]).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("LLM", "GENERATION"),
+        ("CHAIN", "SPAN"),
+        ("RETRIEVER", "RETRIEVAL"),
+        ("RERANKER", "RETRIEVAL"),
+        ("EMBEDDING", "EMBEDDING"),
+        ("AGENT", "AGENT"),
+        ("TOOL", "TOOL"),
+        ("GUARDRAIL", "GUARDRAIL"),
+        ("EVALUATOR", "EVAL"),
+    ],
+)
+def test_openinference_span_kinds(kind: str, expected: str) -> None:
+    """The whole §5.3 span-kind table."""
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    attrs = {"openinference.span.kind": kind}
+    span = Span(trace_id="t", span_id="s", name="x", start_time=now, attributes=attrs)
+    assert normalize(span)[0].type == expected

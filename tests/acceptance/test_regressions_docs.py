@@ -9,6 +9,7 @@ the command it quotes.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import io
@@ -249,7 +250,9 @@ _STALE: dict[str, tuple[str, ...]] = {
     "experiments.md": ("export the per-run scores if you need an exact",),
     "mcp.md": ("unknown project:",),
     "cockpit.md": ("37 tools", "`_list`", 'no "Add to dataset"'),
-    "auth.md": ("a `viewer` key can call the write tools",),
+    "auth.md": ("a `viewer` key can call the write tools", "There is no users table"),
+    "cost.md": ("leaves `cost` empty",),
+    "ingest.md": ("There is **no authentication**", "parsed but has"),
 }
 
 
@@ -267,10 +270,67 @@ def test_readme_matches_cockpit_and_parquet_export() -> None:
     assert "under `hfao/v1/events/project_id=" not in text
 
 
-def test_known_limitations_points_at_every_pending_question() -> None:
-    text = (DOCS / "known-limitations.md").read_text(encoding="utf-8")
-    for q in range(22, 41):
-        assert f"Q-{q}" in text, f"Q-{q} missing from known-limitations.md"
+def test_no_resolved_question_is_called_pending() -> None:
+    """SPEC §16.1 resolved Q-22 to Q-61; the pages said "pending" or "open"."""
+    spec = (REPO / "SPEC.md").read_text(encoding="utf-8")
+    resolved = set(re.findall(r"^- \*\*(Q-\d+) resolved", spec, re.MULTILINE))
+    for path in (REPO / "README.md", REPO / "CHANGELOG.md", *DOCS.rglob("*.md")):
+        flat = " ".join(path.read_text(encoding="utf-8").split())
+        called = re.findall(r"(Q-\d+)[^.|)]{0,20}\b(?:pending|open)\b", flat)
+        assert not resolved.intersection(called), path
+
+
+def test_open_questions_table_matches_the_spec() -> None:
+    """known-limitations lists every §16 question that has no §16.1 resolution."""
+    spec = (REPO / "SPEC.md").read_text(encoding="utf-8")
+    page = (DOCS / "known-limitations.md").read_text(encoding="utf-8")
+    # Q-21 and older were settled before §16.1 recorded every resolution.
+    asked = {q for q in re.findall(r"^\| (Q-\d+) \|", spec, re.MULTILINE) if int(q[2:]) > 21}
+    resolved = set(re.findall(r"^- \*\*(Q-\d+) resolved", spec, re.MULTILINE))
+    listed = set(re.findall(r"^\| (Q-\d+) \|", page, re.MULTILINE))
+    assert listed == asked - resolved
+
+
+_NO_LONGER_TRUE = (
+    "no shipped entrypoint",
+    "no shipped command starts",
+    "nothing starts the mcp server",
+    "/app/hfao.duckdb",
+    "does not start it",
+    "starts only the cockpit",
+    "starts the cockpit only",
+    "stop ingest before",
+    "stop the ingest server before running cli",
+    "no daemon entrypoint",
+    "never started",
+    "never triggered",
+    "hfapimodel",
+    # Q-49 to Q-61
+    "14,400",
+    "no daily limit",
+    "--share is not refused",
+    "including gen_ai.system.message",
+    "do not read bodies back",
+    "a number of messages",
+)
+
+
+def test_docs_describe_hfao_up_and_hfao_worker() -> None:
+    """§16 Q-25 and Q-28: one process on DuckDB, `hfao worker` on ClickHouse."""
+    for path in (REPO / "README.md", *DOCS.rglob("*.md")):
+        flat = " ".join(path.read_text(encoding="utf-8").replace("*", "").split()).lower()
+        for phrase in _NO_LONGER_TRUE:
+            assert phrase not in flat, f"{path.relative_to(REPO)} still says {phrase!r}"
+
+
+def test_scores_migration_in_the_docs_is_the_tested_one() -> None:
+    """§16 Q-27: test_resolutions_storage runs these statements on ClickHouse."""
+    page = (DOCS / "storage.md").read_text(encoding="utf-8")
+    [sql] = re.findall(r"```sql\n(.*?)```", page, re.DOTALL)
+    documented = [" ".join(s.split()) for s in sql.split(";") if s.strip()]
+    source = (REPO / "tests/acceptance/test_resolutions_storage.py").read_text(encoding="utf-8")
+    [block] = re.findall(r"^_SCORES_MIGRATION = (\(\n.*?^\))", source, re.MULTILINE | re.DOTALL)
+    assert documented == list(ast.literal_eval(block))
 
 
 # --------------------------------------------------------------------------- #

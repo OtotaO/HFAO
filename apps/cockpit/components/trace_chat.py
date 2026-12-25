@@ -84,16 +84,16 @@ def _render_observation(obs: dict[str, Any]) -> tuple[str | None, str | None]:
     if obs_type == "GENERATION":
         raw_user = _extract_user_text(obs)
         return (
-            None if raw_user is None else _literal(raw_user),
+            None if raw_user is None else literal(raw_user),
             _generation_markdown(obs),
         )
     if obs_type == "TOOL":
         return (None, _tool_markdown(obs))
     if obs_type == "AGENT":
-        return (None, f"◆ **agent**: {_inline_code(name)}")
+        return (None, f"◆ **agent**: {inline_code(name)}")
     if obs_type == "HANDOFF":
         target = str(obs.get("handoff_target_agent_id") or "?")
-        return (None, f"→ **handoff** → {_inline_code(target)}")
+        return (None, f"→ **handoff** → {inline_code(target)}")
     if obs_type == "GUARDRAIL":
         return (None, _guardrail_markdown(obs, name))
     if obs_type in ("RETRIEVAL", "EMBEDDING", "EVAL"):
@@ -144,7 +144,7 @@ def _generation_markdown(obs: dict[str, Any]) -> str:
     out: object = obs.get("output")
     total_tokens: object = _as_dict(obs.get("usage")).get("total_tokens")
     cost_total: object = _as_dict(obs.get("cost")).get("total_cost_usd")
-    badge = _inline_code(model)
+    badge = inline_code(model)
     if isinstance(total_tokens, (int, float)) and total_tokens:
         badge += f" · {int(total_tokens)} tok"
     if isinstance(cost_total, (int, float)) and cost_total:
@@ -152,7 +152,7 @@ def _generation_markdown(obs: dict[str, Any]) -> str:
     if not out:
         return f"✨ {badge}\n\n_(no output)_"
     body = out if isinstance(out, str) else json.dumps(out)
-    return f"✨ {badge}\n\n{_literal(body)}"
+    return f"✨ {badge}\n\n{literal(body)}"
 
 
 def _tool_markdown(obs: dict[str, Any]) -> str:
@@ -186,8 +186,8 @@ def _tool_markdown(obs: dict[str, Any]) -> str:
 
 def _guardrail_markdown(obs: dict[str, Any], name: str) -> str:
     triggered: object = _as_dict(obs.get("metadata")).get("guardrail.triggered")
-    suffix = "" if triggered is None else f" (triggered={_literal(str(triggered))})"
-    return f"⛨ **guardrail**: {_inline_code(name)}{suffix}"
+    suffix = "" if triggered is None else f" (triggered={literal(str(triggered))})"
+    return f"⛨ **guardrail**: {inline_code(name)}{suffix}"
 
 
 def _details_accordion(kind: str, name: str, payload: str) -> str:
@@ -236,7 +236,7 @@ def _fence(body: str, lang: str = "") -> str:
     return f"{fence}{lang}\n{body}\n{fence}"
 
 
-def _inline_code(value: str) -> str:
+def inline_code(value: str) -> str:
     """Render ``value`` as one markdown code span, whatever it contains."""
     text = " ".join(value.splitlines()) or "?"
     delim = "`" * (_longest_backtick_run(text) + 1)
@@ -244,7 +244,7 @@ def _inline_code(value: str) -> str:
     return f"{delim}{pad}{text}{pad}{delim}"
 
 
-def _literal(text: str) -> str:
+def literal(text: str) -> str:
     """Render free text literally: no HTML, links, images or markdown markup."""
     escaped = html.escape(text, quote=False)
     # ``html.escape`` produced ``&lt;`` etc.; escape the remaining markdown
@@ -258,4 +258,4 @@ def _literal(text: str) -> str:
     return "".join(out)
 
 
-__all__ = ["build_messages", "ChatTurn", "assistant", "user"]
+__all__ = ["build_messages", "ChatTurn", "assistant", "inline_code", "literal", "user"]

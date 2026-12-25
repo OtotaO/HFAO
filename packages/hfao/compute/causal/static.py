@@ -1,10 +1,10 @@
 """Stage 1 — static dataflow extraction (SPEC §8.1).
 
-Builds a directed multigraph of :class:`CausalEdge` records from a single
-trace's observations, using only static lexical/structural analysis (no
+Builds the static :class:`CausalEdge` records of a single trace's
+observations, using only static lexical/structural analysis (no
 LLM, no replay). The five edge classes per §8.1:
 
-  * **parent/child span** — always emitted, low base confidence.
+  * **parent/child span** — always found, low base confidence.
   * **HANDOFF** — explicit ``handoff_target_agent_id`` set, or the OTel-GenAI
     handoff operation, or A2A task lineage from ``metadata['a2a.task_id']``.
   * **TOOL_DEPENDENCY** — tool args contain a substring (``≥ MIN_LEN`` chars)
@@ -14,6 +14,10 @@ LLM, no replay). The five edge classes per §8.1:
   * **DATAFLOW (retrieval→generation)** — a ``RETRIEVAL``'s output appears in
     the next ``GENERATION``'s input.
 
+Several classes can link the same pair of observations. The ``causal_edges``
+key holds one STATIC row per (source, target), so they are collapsed to one
+edge: the highest-confidence class, with the evidence of all (§16 Q-30).
+
 Tunables per §8.1:
 
   * ``MIN_LEN`` — substring match length, 32 chars.
@@ -22,7 +26,7 @@ Tunables per §8.1:
     unless an embedding hook is wired (Phase 2).
 
 Output is deterministic given an input observation list: edges are returned
-sorted by ``(source_observation_id, target_observation_id, edge_type)``.
+sorted by ``(source_observation_id, target_observation_id)``.
 
 ``replay_supported`` is set per edge from the framework of the edge's
 target — the same key and predicate Stage 2's ``rank_for_replay`` uses.
@@ -37,6 +41,8 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
+
+import msgspec
 
 from hfao.compute.causal.replay_support import framework_of, is_replay_supported
 from hfao.schema.causal import CausalEdge
@@ -90,11 +96,20 @@ def stage1_static(observations: list[Observation]) -> list[CausalEdge]:
     edges.extend(_prompt_conditioning(observations, ctx))
     edges.extend(_retrieval_to_generation(observations, ctx))
 
-    # Stable sort for deterministic test assertions + reproducible writes.
-    edges.sort(
-        key=lambda e: (e.source_observation_id, e.target_observation_id, e.edge_type)
-    )
-    return edges
+    return _collapse(edges)
+
+
+def _collapse(edges: list[CausalEdge]) -> list[CausalEdge]:
+    """One edge per (source, target), sorted by that pair (§16 Q-30)."""
+    pairs: dict[tuple[str, str], list[CausalEdge]] = {}
+    for e in edges:
+        pairs.setdefault((e.source_observation_id, e.target_observation_id), []).append(e)
+    out: list[CausalEdge] = []
+    for _, group in sorted(pairs.items()):
+        group.sort(key=lambda e: (-e.confidence, e.edge_type))
+        evidence = "; ".join(dict.fromkeys(e.evidence for e in group))
+        out.append(msgspec.structs.replace(group[0], evidence=evidence))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -400,18 +415,13 @@ def _match_views(text: str, min_len: int = MIN_LEN) -> list[str]:
     match never spans two leaves. Decoding never lengthens a string, so the
     raw-length pre-checks stay valid.
     """
-    views = [text]
+    leaves: list[str] = []
     if text[:1] in ("{", "[", '"'):
         try:
-            decoded: object = json.loads(text)
-        except ValueError:
-            return views
-        leaves: list[str] = []
-        _json_string_leaves(decoded, leaves)
-        for leaf in leaves:
-            if len(leaf) >= min_len and leaf not in views:
-                views.append(leaf)
-    return views
+            _json_string_leaves(json.loads(text), leaves)
+        except (ValueError, RecursionError):  # not JSON, or nested too deeply
+            return [text]
+    return list(dict.fromkeys([text, *(leaf for leaf in leaves if len(leaf) >= min_len)]))
 
 
 def _block_len(min_len: int) -> int:
@@ -429,23 +439,51 @@ def _aligned_blocks(text: str, k: int) -> dict[str, list[int]]:
     return blocks
 
 
+class _Needle:
+    """The texts that windows of ``min_len`` chars are looked up in."""
+
+    # A search reads the whole text, an index costs about 500 searches. Most
+    # needles need a few searches or none, and lists of the same ids in another
+    # order need one for nearly every window.
+    _SEARCHES = 64
+
+    __slots__ = ("_min_len", "_searches", "_views", "_windows", "grams")
+
+    def __init__(self, views: Sequence[str], min_len: int) -> None:
+        self._views = views
+        self._min_len = min_len
+        self._searches = 0
+        self._windows: set[str] | None = None
+        self.grams = _all_grams(views, _block_len(min_len))
+
+    def __contains__(self, window: str) -> bool:
+        if self._windows is None:
+            if self._searches < self._SEARCHES:
+                self._searches += 1
+                return any(window in v for v in self._views)
+            self._windows = _all_grams(self._views, self._min_len)
+        return window in self._windows
+
+
 def _match_indexed(
     haystack: str,
     hay_blocks: dict[str, list[int]],
-    needle_views: Sequence[str],
-    needle_grams: set[str],
+    needle: _Needle,
     min_len: int,
 ) -> bool:
     """Exact test: does ``haystack`` share a ``min_len``-char substring with
-    any of ``needle_views``?
+    any text of ``needle``?
 
     With ``k = min_len // 2`` any shared run of ``≥ min_len`` chars contains a
     whole haystack block aligned at a multiple of ``k``, and that block is a
     k-gram of the needle — so no match is missed by probing aligned blocks
     only. For each hit block at offset ``p`` the ``min_len`` haystack windows
     containing it (start in ``[p + k - min_len, p]``) are tested for
-    membership in the needle, which rules out false positives.
+    membership in the needle, which rules out false positives. That test is
+    kept for windows whose first and last ``k`` chars are k-grams of the needle
+    too.
     """
+    needle_grams = needle.grams
     k = _block_len(min_len)
     hits = hay_blocks.keys() & needle_grams
     if not hits:
@@ -457,10 +495,12 @@ def _match_indexed(
             hi = min(p, len(haystack) - min_len)
             for s in range(lo, hi + 1):
                 window = haystack[s : s + min_len]
+                if window[:k] not in needle_grams or window[-k:] not in needle_grams:
+                    continue
                 if window in checked:
                     continue
                 checked.add(window)
-                if any(window in v for v in needle_views):
+                if window in needle:
                     return True
     return False
 
@@ -474,12 +514,12 @@ class _Body:
     on block hits — instead of an ``O(len(needle) * len(haystack))`` scan.
     """
 
-    __slots__ = ("_blocks", "_grams", "_views", "raw")
+    __slots__ = ("_blocks", "_needle", "_views", "raw")
 
     def __init__(self, raw: str) -> None:
         self.raw = raw
         self._views: list[str] | None = None
-        self._grams: set[str] | None = None
+        self._needle: _Needle | None = None
         self._blocks: list[tuple[str, dict[str, list[int]]]] | None = None
 
     @property
@@ -489,10 +529,10 @@ class _Body:
         return self._views
 
     @property
-    def grams(self) -> set[str]:
-        if self._grams is None:
-            self._grams = _all_grams(self.views, _block_len(MIN_LEN))
-        return self._grams
+    def needle(self) -> _Needle:
+        if self._needle is None:
+            self._needle = _Needle(self.views, MIN_LEN)
+        return self._needle
 
     @property
     def blocks(self) -> list[tuple[str, dict[str, list[int]]]]:
@@ -508,7 +548,7 @@ def _shares_body(haystack: _Body, needle: _Body) -> bool:
     if len(haystack.raw) < MIN_LEN or len(needle.raw) < MIN_LEN:
         return False
     return any(
-        _match_indexed(hv, hb, needle.views, needle.grams, MIN_LEN)
+        _match_indexed(hv, hb, needle.needle, MIN_LEN)
         for hv, hb in haystack.blocks
     )
 
@@ -526,8 +566,7 @@ def shares_substring(haystack: str, needle: str, min_len: int) -> bool:
     return _match_indexed(
         haystack,
         _aligned_blocks(haystack, k),
-        [needle],
-        _all_grams([needle], k),
+        _Needle([needle], min_len),
         min_len,
     )
 

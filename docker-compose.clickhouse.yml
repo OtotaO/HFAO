@@ -5,21 +5,41 @@
 #
 #     docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml up
 #
-# Reconfigures the cockpit + ingest containers to talk to the external
-# services. The shared ``hfao-data`` volume from the base compose stays for
-# the body offload (§6.6) only.
+# For the first cockpit user, set HFAO_ADMIN_USER and HFAO_ADMIN_PASSWORD_FILE as
+# in the base file, or run its ``user add`` command with the same two -f options.
+#
+# The base file's one container becomes three: the cockpit (with the MCP
+# server), ingest and the background workers. The shared ``hfao-data`` volume
+# holds the offloaded bodies (§6.6), which ingest writes, the cockpit and the
+# worker read, and the worker's retention pass prunes. Run a single worker: two would send alerts twice.
+#
+# Needs Docker Compose 2.24.4 or later for ``!override``.
 #
 # HFAO talks to ClickHouse over its HTTP interface (clickhouse-connect), so
 # HFAO_CLICKHOUSE_DSN uses port 8123 (8443 with clickhouses:// for TLS /
 # ClickHouse Cloud), never the native-protocol port 9000.
 #
-# The Postgres control plane is not implemented yet: ControlPlane accepts
-# SQLite only (SPEC §16 Q-26, pending), so this shape does not start as is.
-#
 # Defaults are dev-grade. For production:
 #   - replace clickhouse-server with ClickHouse Cloud (set HFAO_CLICKHOUSE_DSN)
 #   - replace postgres with managed Postgres (set HFAO_CONTROL_PLANE_DSN)
-#   - replace redis with a managed cluster (set HFAO_REDIS_URL)
+#   - replace redis with a managed cluster (set HFAO_REDIS_URL); give it clearly
+#     more than 512 MiB, ingest limits its two streams to 256 MiB each (§16 Q-61)
+
+x-stores: &stores
+  HFAO_PROJECT: ${HFAO_PROJECT:-default}
+  HFAO_BACKEND: clickhouse
+  HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:8123/hfao
+  HFAO_CONTROL_PLANE_DSN: postgresql://hfao:hfao@postgres:5432/hfao_control
+  HFAO_REDIS_URL: redis://redis:6379/0
+  HFAO_BODIES_PATH: /data/bodies
+
+x-wait-for-stores: &wait-for-stores
+  clickhouse:
+    condition: service_healthy
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
 
 services:
   clickhouse:
@@ -79,36 +99,51 @@ services:
       retries: 30
     restart: unless-stopped
 
-  # Reconfigure the cockpit container to use ClickHouse + Postgres + Redis.
+  # The rest of its settings, the judge's included, come from the base file.
   cockpit:
-    environment:
-      HFAO_BACKEND: clickhouse
-      HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:8123/hfao
-      HFAO_CONTROL_PLANE_DSN: postgresql://hfao:hfao@postgres:5432/hfao_control
-      HFAO_REDIS_URL: redis://redis:6379/0
-      HFAO_BODIES_PATH: /data/bodies
-    depends_on:
-      clickhouse:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    ports: !override
+      - "7860:7860"   # Gradio cockpit (§10.1)
+      - "4319:4319"   # MCP Streamable HTTP at /mcp (§9.1)
+    environment: *stores
+    depends_on: *wait-for-stores
 
   ingest:
+    build:
+      context: .
+      dockerfile: docker/ingest.Dockerfile
+    image: ghcr.io/f8n-ai/hfao-ingest:edge
+    container_name: hfao-ingest
+    ports:
+      - "4318:4318"   # OTLP/HTTP (§5.1)
     environment:
-      HFAO_BACKEND: clickhouse
-      HFAO_CLICKHOUSE_DSN: clickhouse://hfao:hfao@clickhouse:8123/hfao
-      HFAO_CONTROL_PLANE_DSN: postgresql://hfao:hfao@postgres:5432/hfao_control
-      HFAO_REDIS_URL: redis://redis:6379/0
-      HFAO_BODIES_PATH: /data/bodies
-    depends_on:
-      clickhouse:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      <<: *stores
+      HFAO_REDACTION_PROFILE: ${HFAO_REDACTION_PROFILE:-standard}
+      HFAO_PRICES_PATH: ${HFAO_PRICES_PATH:-}
+    volumes:
+      - hfao-data:/data
+    stop_grace_period: 40s
+    restart: unless-stopped
+    depends_on: *wait-for-stores
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    image: ghcr.io/f8n-ai/hfao-worker:edge
+    container_name: hfao-worker
+    environment:
+      <<: *stores
+      HFAO_WEBHOOK_ALLOW_PRIVATE: ${HFAO_WEBHOOK_ALLOW_PRIVATE:-false}
+      HFAO_JUDGE_PROVIDER: ${HFAO_JUDGE_PROVIDER:-anthropic}
+      HFAO_JUDGE_MODEL: ${HFAO_JUDGE_MODEL:-claude-haiku-4-5}
+      HFAO_AUTO_JUDGE_DAILY_LIMIT: ${HFAO_AUTO_JUDGE_DAILY_LIMIT:-200}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - hfao-data:/data
+    restart: unless-stopped
+    depends_on: *wait-for-stores
 
 volumes:
   clickhouse-data:

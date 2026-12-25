@@ -45,8 +45,8 @@ def backend(tmp_path: Path) -> Iterator[DuckDBBackend]:
 
 
 @pytest.fixture
-def control(tmp_path: Path) -> Iterator[ControlPlane]:
-    c = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def control(control_dsn: str) -> Iterator[ControlPlane]:
+    c = ControlPlane(control_dsn)
     c.init_schema()
     yield c
     c.close()
@@ -178,8 +178,8 @@ def test_control_plane_valid_dsns_still_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(NotImplementedError):
-        ControlPlane("postgresql://u@h/db")
+    with pytest.raises(ValueError, match="Unsupported control-plane DSN"):
+        ControlPlane("mysql://u@h/db")
     ControlPlane("sqlite:///:memory:").close()
     rel = ControlPlane("sqlite:///x.db")
     rel.init_schema()
@@ -189,3 +189,71 @@ def test_control_plane_valid_dsns_still_work(
     absolute.init_schema()
     absolute.close()
     assert (tmp_path / "a" / "b.db").exists()
+
+
+def test_bodies_of_a_slashed_project_id_are_pruned(
+    backend: DuckDBBackend, control: ControlPlane, tmp_path: Path
+) -> None:
+    """§6.4/§6.6: ``org/app`` bodies live under ``org%2Fapp`` and expire too.
+    Older ones are under ``org_app`` and expire as well, but never at the
+    expense of another project sharing that directory."""
+    from hfao.ingest.body_offload import LocalBodyStore
+
+    root = tmp_path / "bodies"
+    store = LocalBodyStore(root)
+
+    def _old_body(project: str) -> Path:
+        uri = store.put(
+            project_id=project, trace_id="t", observation_id=project[:1], field="input", body="x"
+        )
+        path = Path(uri.removeprefix("file://"))
+        ten_days_ago = _ANCHOR.timestamp() - 10 * 86_400
+        os.utime(path, (ten_days_ago, ten_days_ago))
+        return path
+
+    _project(control, "org/app")
+    control.upsert_retention_policy(project_id="org/app", bodies_days=5)
+    body = _old_body("org/app")
+    assert body.parent.parent.name == "org%2Fapp"
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 1
+    assert not body.exists()
+
+    body = _old_body("org_app")  # where a body of org/app was put before
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 1
+    body = _old_body("org_app")
+    control.create_project_with_id(
+        project_id="org_app",
+        workspace_id=control.get_project("org/app")["workspace_id"],
+        slug="org_app",
+        name="org_app",
+    )
+    # The other project has no policy, then a longer one: its files are kept.
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 0
+    control.upsert_retention_policy(project_id="org_app", bodies_days=30)
+    for only in (None, "org/app"):
+        result = run_once(backend, control, now=_ANCHOR, bodies_root=root, project_id=only)
+        assert result.bodies_pruned == 0
+    assert body.exists()
+    control.upsert_retention_policy(project_id="org_app", bodies_days=7)
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 1
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_shared_body_directory_of_a_project_without_policy_is_kept(
+    backend: DuckDBBackend, control: ControlPlane, tmp_path: Path, registered: bool
+) -> None:
+    """``a/b_c`` and ``a_b/c`` both had their bodies under ``a_b_c``."""
+    root = tmp_path / "bodies"
+    old = root / "a_b_c" / "t" / "o-input.txt"
+    old.parent.mkdir(parents=True)
+    old.write_text("x")
+    long_ago = _ANCHOR.timestamp() - 30 * 86_400
+    os.utime(old, (long_ago, long_ago))
+    _project(control, "a/b_c")
+    control.upsert_retention_policy(project_id="a/b_c", bodies_days=5)
+    if registered:
+        _project(control, "a_b/c")
+    else:
+        backend.write_events([_obs("a_b/c", "o", age_days=30)])
+    assert run_once(backend, control, now=_ANCHOR, bodies_root=root).bodies_pruned == 0
+    assert old.exists()

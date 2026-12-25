@@ -102,7 +102,9 @@ def test_every_module_level_import_is_a_declared_dependency() -> None:
         for mod in sorted(_module_level_imports(path)):
             owner = _owning_dist(mod)
             assert owner is not None, f"{path}: cannot resolve installed module {mod!r}"
-            if owner not in declared:
+            # fastmcp ships its code in fastmcp-slim, which it pins: declaring the
+            # distribution named like the package is enough.
+            if owner not in declared and mod.split(".")[0] not in declared:
                 undeclared.append(f"{path.relative_to(REPO)}: {mod} (from {owner})")
     assert not undeclared, (
         "imported at module level but not in [project.dependencies]:\n  "
@@ -136,6 +138,9 @@ def _entrypoint(dockerfile: Path) -> list[str]:
     assert len(eps) == 1, f"{dockerfile.name}: expected exactly one ENTRYPOINT"
     argv = json.loads(eps[0])
     assert isinstance(argv, list)
+    for op, args in _instructions(dockerfile):  # default arguments, if any
+        if op == "CMD":
+            argv += json.loads(args)
     return [str(a) for a in argv]
 
 
@@ -197,7 +202,7 @@ def _strip_uv_run(argv: list[str]) -> list[str]:
     return rest
 
 
-@pytest.mark.parametrize("name", ["cockpit", "ingest"])
+@pytest.mark.parametrize("name", PY_DOCKERFILES)
 def test_dockerfile_entrypoint_runs_a_real_command(name: str) -> None:
     """The cockpit image ran `python -m hfao.cli up`; cli.py has no
     `__main__` block, so the container printed nothing, exited 0 and
@@ -213,17 +218,6 @@ def test_dockerfile_entrypoint_runs_a_real_command(name: str) -> None:
         assert cmd[0] == "hfao", f"{name}: unexpected entrypoint {cmd}"
         res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
         assert res.exit_code == 0, f"{name}: `{' '.join(cmd)}` is not a CLI command"
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="`hfao worker` does not exist: SPEC §16 Q-28 (where workers run) is pending",
-)
-def test_worker_dockerfile_entrypoint_is_a_real_command() -> None:
-    cmd = _strip_uv_run(_entrypoint(REPO / "docker" / "worker.Dockerfile"))
-    assert cmd[0] == "hfao"
-    res = CliRunner().invoke(cli_app, [*cmd[1:], "--help"])
-    assert res.exit_code == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -272,7 +266,7 @@ def test_compose_overlay_waits_for_healthy_backends() -> None:
     services = _yaml(REPO / "docker-compose.clickhouse.yml")["services"]
     for dep in ("clickhouse", "postgres", "redis"):
         assert "healthcheck" in services[dep], f"{dep}: no healthcheck"
-    for svc in ("cockpit", "ingest"):
+    for svc in ("cockpit", "ingest", "worker"):
         for dep, cond in services[svc]["depends_on"].items():
             assert cond == {"condition": "service_healthy"}, (svc, dep, cond)
 
@@ -439,36 +433,37 @@ def _readme_section(heading: str) -> str:
     return text[start : end if end != -1 else len(text)]
 
 
-def test_readme_quickstart_does_not_run_ingest_and_cockpit_on_one_duckdb_at_once() -> None:
-    """The Quickstart ran `hfao up` and `python -m hfao.ingest.server` side by
-    side with no HFAO_DUCKDB_PATH: ingest opened /data/hfao.duckdb (absent on a
-    dev machine), the cockpit fell back to ./hfao.duckdb, and with one shared
-    path the cockpit's per-call connect hits the lock ingest holds. SPEC §6.1,
-    Appendix A; ownership is SPEC §16 Q-25 (pending)."""
-    section = _readme_section("Quickstart")
-    quick = section.split("\n### ", 1)[0]
-    lines = [
-        line.split("#", 1)[0].strip()
-        for block in _code_blocks(quick)
-        for line in block.splitlines()
-    ]
-    lines = [ln for ln in lines if ln]
-    ingest_at = [i for i, ln in enumerate(lines) if "hfao.ingest.server" in ln]
-    up_at = [i for i, ln in enumerate(lines) if re.search(r"\bhfao up\b", ln)]
-    if ingest_at:
-        export_at = [
-            i for i, ln in enumerate(lines) if re.match(r"(export\s+)?HFAO_DUCKDB_PATH=", ln)
+def test_readme_quickstart_starts_one_process() -> None:
+    """§16 Q-25: `hfao up` owns the DuckDB file and serves ingest and MCP too, so
+    the quickstart may start neither beside it."""
+    quick = _readme_section("Quickstart").split("\n### ", 1)[0]
+    code = "\n".join(_code_blocks(quick))
+    assert len(re.findall(r"\bhfao up\b", code)) == 1
+    assert "hfao.ingest.server" not in code
+    assert "serve_mcp" not in code
+
+
+def test_readme_quickstart_programs_compile() -> None:
+    quick = _readme_section("Quickstart")
+    programs = re.findall(r"```python\n(.*?)```", quick, re.DOTALL)
+    assert len(programs) == 2
+    for program in programs:
+        compile(program, "README.md", "exec")
+
+
+def test_container_docs_create_the_first_user_with_compose_up() -> None:
+    """§16 Q-39, Q-49: without a user the container exits, ingest included."""
+    for page in (README, REPO / "docs" / "storage.md", REPO / "docs" / "DOGFOOD_CLAUDE_CODE.md"):
+        blocks = [
+            b
+            for b in _code_blocks(page.read_text())
+            if re.search(r"\bdocker compose .*\bup\b", b)
         ]
-        assert export_at and export_at[0] < ingest_at[0], (
-            "README Quickstart starts ingest on the /data default DuckDB path"
-        )
-    if ingest_at and up_at:
-        assert up_at[0] > ingest_at[0], "README Quickstart opens the cockpit while ingest runs"
-        stops = [i for i, ln in enumerate(lines) if re.match(r"kill\b", ln)]
-        assert any(ingest_at[0] < s < up_at[0] for s in stops), (
-            "README Quickstart does not stop ingest before opening the cockpit"
-        )
-    assert "appear in the cockpit within a couple of seconds" not in quick
+        assert blocks, page.name
+        for block in blocks:
+            before = block[: block.index("docker compose")]
+            assert "HFAO_ADMIN_USER=" in before, page.name
+            assert "HFAO_ADMIN_PASSWORD_FILE=" in before, page.name
 
 
 def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> str:
@@ -479,6 +474,7 @@ def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> 
     env = compose["services"]["cockpit"]["environment"]
     import msgspec
 
+    monkeypatch.setenv("HFAO_DUCKDB_PATH", env["HFAO_DUCKDB_PATH"])
     monkeypatch.setattr(
         cockpit,
         "CONFIG",
@@ -507,28 +503,10 @@ def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> 
     return opened[0]
 
 
-def test_duckdb_compose_docs_describe_the_cockpit_path_fallback(
+def test_compose_cockpit_opens_the_file_on_the_volume(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """docker-compose.yml, README and docs said both containers open one DuckDB
-    file and the second fails on its lock. The cockpit swaps the Appendix A
-    default /data/hfao.duckdb for ./hfao.duckdb (WORKDIR /app), so it reads an
-    empty file off the volume instead. SPEC §6.1, Appendix A, §16 Q-25."""
-    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text())
-    ingest_path = compose["services"]["ingest"]["environment"]["HFAO_DUCKDB_PATH"]
-    cockpit_path = _compose_cockpit_duckdb_path(monkeypatch, tmp_path)
-    if cockpit_path == ingest_path:
-        pytest.skip("the cockpit opens the ingest file; a lock conflict is the real failure")
-    docs = {
-        "docker-compose.yml": (REPO / "docker-compose.yml").read_text(),
-        "README.md": README.read_text(),
-        "docs/known-limitations.md": (REPO / "docs/known-limitations.md").read_text(),
-        "docs/storage.md": (REPO / "docs/storage.md").read_text(),
-    }
-    for name, text in docs.items():
-        flat = " ".join(re.sub(r"^#\s?", "", text, flags=re.M).split())
-        assert "second opener fails" not in flat, name
-        assert "file-lock conflict between its two containers" not in flat, name
-        assert "mounts one DuckDB file into both" not in flat, name
-    for name in ("docker-compose.yml", "docs/known-limitations.md"):
-        assert "/app/hfao.duckdb" in docs[name], f"{name}: cockpit path fallback undocumented"
+    """It swapped the Appendix A default /data/hfao.duckdb for ./hfao.duckdb
+    even when the variable was set, and so lost its data with the container."""
+    assert _compose_cockpit_duckdb_path(monkeypatch, tmp_path) == "/data/hfao.duckdb"
+

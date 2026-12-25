@@ -21,8 +21,8 @@ boundary for data: every row in the hot tier carries a `project_id`. A
 scores and causal edges live in the hot tier.
 
 `project_id` on an observation is a free string taken from the span (see
-[Ingest](../ingest.md#project-resolution)). It is not checked against the control
-plane at ingest time. The MCP server and the dataset/prompt/monitor tables do
+[Ingest](../ingest.md#project-resolution)). Ingest checks it against the control
+plane only when [API keys](../ingest.md#authentication) are in use. The MCP server and the dataset/prompt/monitor tables do
 require a matching `projects` row.
 
 ## Observation
@@ -112,17 +112,16 @@ print(backend.execute_readonly_sql("demo", "SELECT count(*) AS n FROM events"))
 [{'n': 2}]
 ```
 
-The ingest normalizer currently stamps every observation with
-`event_version=1`, so a span re-sent over OTLP replaces the stored row instead
-of adding a version. Bumping the version is only possible when writing
-`Observation`s through a backend directly, as above. (SPEC §7.4 describes a
-per-process counter; that is not implemented.)
+The ingest normalizer gives every observation a higher `event_version` than the
+one before, in steps of 16, starting from the time the process started. A span
+sent again over OTLP therefore supersedes the stored one. Merging
+[log messages](../ingest.md#logs) into a span uses the values in between.
 
 ### Large bodies
 
 An `input` or `output` longer than the offload threshold (64 KiB by default) is
 written to the body store; the column is set to an empty string and
-`input_ref` / `output_ref` holds the URI. See
+`input_ref` / `output_ref` holds the URI. SQL sees the empty string. See
 [Storage](../storage.md#body-offload).
 
 ## Score
@@ -161,13 +160,13 @@ a trace relate.
 | `judge_model`, `computed_at` | provenance |
 
 No code path emits `SPECTRUM`; it is reserved in the type. The primary key is
-`(project_id, trace_id, source, target, method)`, so re-running attribution
-updates edges rather than duplicating them. See
+`(project_id, trace_id, source, target, method)`, and re-running attribution
+replaces the edges of the stages that ran. See
 [Causal attribution](../causal/index.md).
 
 ## Control-plane objects
 
-These live in the SQLite control plane and are read and written through
+These live in the control plane (SQLite or Postgres) and are read and written through
 `hfao.storage.control_plane.ControlPlane`, which returns plain dictionaries.
 
 | Struct | Module | Purpose |
@@ -182,7 +181,7 @@ These live in the SQLite control plane and are read and written through
 | `Insight` | `schema/insights.py` | A detected anomaly. Append-only. |
 | `Subscription` | `schema/subscriptions.py` | A routing rule for insights and alerts. |
 
-The control plane also holds `workspaces`, `projects`, `api_keys` and an
+The control plane also holds `workspaces`, `projects`, `api_keys`, `users` and an
 `audit_log` table; see [Auth & RBAC](../auth.md).
 
 ## Hot-tier tables
@@ -209,6 +208,8 @@ dimensions. The DDL is in `packages/hfao/storage/ddl/duckdb.sql` and
 ```
 project_id={project}/year={YYYY}/month={MM}/day={DD}/hour={HH}/part-0.parquet
 ```
+
+The project id is percent-encoded (`org/app` becomes `project_id=org%2Fapp`).
 
 This is the partition convention from SPEC §4.4. See
 [Retention & warm tier](../retention.md#warm-tier).

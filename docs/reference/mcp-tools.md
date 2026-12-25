@@ -6,7 +6,7 @@ Read back from the server that `hfao.mcp_server.build_server` constructs (`packa
 
 | Tool | Description |
 | :-- | :-- |
-| [`list_traces`](#list_traces) | List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; the backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses). |
+| [`list_traces`](#list_traces) | List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; it selects traces with at least one matching observation, and each summary covers the whole trace. The backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses). |
 | [`get_trace`](#get_trace) | Return a trace's observations + scores + causal edges. |
 | [`search_traces`](#search_traces) | Keyword search over trace input/output bodies and span names. |
 | [`get_causal_attribution`](#get_causal_attribution) | Ranked decisive-error hypotheses with evidence and a ``replay_supported`` flag per edge. NOTE: hypotheses, not verdicts. |
@@ -26,7 +26,7 @@ Read back from the server that `hfao.mcp_server.build_server` constructs (`packa
 
 ### `list_traces`
 
-List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; the backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses).
+List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; it selects traces with at least one matching observation, and each summary covers the whole trace. The backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses).
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |
@@ -36,7 +36,7 @@ List trace summaries for a project. ``where`` is a SQL WHERE fragment over the p
 
 ### `get_trace`
 
-Return a trace's observations + scores + causal edges.
+Return a trace's observations + scores + causal edges. Large bodies are read back up to 1 MiB per trace. An observation whose body was cut or cannot be read says so in ``input_note`` or ``output_note``; the notes are HFAO's, not trace content.
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |
@@ -45,7 +45,7 @@ Return a trace's observations + scores + causal edges.
 
 ### `search_traces`
 
-Keyword search over trace input/output bodies and span names.
+Keyword search over trace input/output bodies and span names. Case-insensitive literal substring match on the whole query; ``%`` and ``_`` are not wildcards. There is no semantic search.
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |
@@ -84,7 +84,7 @@ Side-by-side comparison of two traces (spans, cost, status, scores).
 
 ### `run_eval`
 
-Launch an offline eval run against a dataset. Calls :func:`hfao.compute.eval.runner.run_eval`, which iterates the dataset, invokes the runtime (HTTP if ``runtime_url`` is provided, echo runtime otherwise), runs each evaluator, and persists scores with the new ``eval_run_id`` so the cockpit Evals tab + MCP queries can aggregate them. Gated by ``HFAO_MCP_READ_ONLY``; requires ``eval:run``.
+Launch an offline eval run against a dataset. Calls :func:`hfao.compute.eval.runner.run_eval`, which iterates the dataset, invokes the runtime (HTTP if ``runtime_url`` is provided, echo runtime otherwise), runs each evaluator, and persists scores with the new ``eval_run_id`` so the cockpit Evals tab + MCP queries can aggregate them. ``runtime_url`` makes the server send each item's input and metadata in HTTP requests to that caller-chosen host; hosts are not restricted. Writes scores, so it is refused when ``HFAO_MCP_READ_ONLY`` is set and needs the member role or above (``eval:run``).
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |
@@ -164,7 +164,7 @@ List routing subscriptions for ``project`` (§16 Q-19).
 
 ### `create_subscription`
 
-Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``.
+Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``. ``channels`` are http(s) webhook URLs. Private addresses are refused unless ``HFAO_WEBHOOK_ALLOW_PRIVATE`` is set.
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |

@@ -96,6 +96,7 @@ def ingest_server(tmp_path: Path) -> Iterator[_Server]:
         HFAO_BACKEND="duckdb",
         HFAO_DUCKDB_PATH=str(tmp_path / "hfao.duckdb"),
         HFAO_BODIES_PATH=str(tmp_path / "bodies"),
+        HFAO_CONTROL_PLANE_DSN=f"sqlite:///{tmp_path / 'control.db'}",
         HFAO_PROJECT=PERF_PROJECT,
         HFAO_INGEST_HOST="127.0.0.1",
         HFAO_INGEST_PORT=str(port),

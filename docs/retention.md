@@ -20,7 +20,10 @@ you create one.
 
 1. For every enabled policy with `hot_days > 0`, calls
    `backend.purge_old(project_id, before=now - hot_days)`, which deletes from
-   `events`, `scores` and `causal_edges` and returns a count per table.
+   `events`, `scores` and `causal_edges` and returns a count per table. The
+   daily [cost totals](cost.md#the-daily-rollup) of those events are kept. On
+   ClickHouse this first runs an `ALTER TABLE … UPDATE` on `events` and waits for
+   it, which can take long on a very large table.
 2. If `bodies_root` is given, walks `{bodies_root}/{project_id}/` and unlinks
    files whose modification time is older than `bodies_days`, then removes
    empty directories.
@@ -49,9 +52,14 @@ none; without `--project` every enabled policy is processed.
 
 ### Scheduling
 
-`RetentionWorker` wraps `run_once` in a daemon thread with a 24-hour default
-interval. No shipped entrypoint starts it. Until one does, schedule
-`hfao retention run` yourself (cron, a Kubernetes CronJob, …).
+The [background workers](storage.md#background-workers) run a pass when they
+start and then every 24 hours, for all projects with an enabled policy. That is
+safe to repeat: a pass only deletes what is already past its period.
+`hfao retention run` does one pass now. With DuckDB, stop `hfao up` first.
+
+On ClickHouse the worker prunes offloaded bodies only if it sees the directory
+ingest writes to. The Compose overlay shares a volume for that; the Helm chart
+does not ([Storage](storage.md#kubernetes-helm-not-run)).
 
 ## Warm tier
 
@@ -72,6 +80,13 @@ SPEC §4.4:
 ```text
 warm/project_id=demo/year=2026/month=12/day=09/hour=23/part-0.parquet
 ```
+
+The project id is percent-encoded in the path, as Hive and DuckDB do: `org/app`
+is written to `project_id=org%2Fapp/`. `read_parquet` with
+`hive_partitioning = true` decodes it back to `org/app`. Older versions wrote
+`project_id=org/app/`. Before you export again into a directory that holds such
+shards, delete the old `project_id=org/` tree, or a `**/*.parquet` glob reads
+the rows twice.
 
 The shard was read back with DuckDB's `read_parquet` and held the three
 observations that had been ingested. Shards contain the current version of
