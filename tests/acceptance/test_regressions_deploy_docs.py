@@ -266,7 +266,7 @@ def test_compose_overlay_waits_for_healthy_backends() -> None:
     services = _yaml(REPO / "docker-compose.clickhouse.yml")["services"]
     for dep in ("clickhouse", "postgres", "redis"):
         assert "healthcheck" in services[dep], f"{dep}: no healthcheck"
-    for svc in ("cockpit", "ingest"):
+    for svc in ("cockpit", "ingest", "worker"):
         for dep, cond in services[svc]["depends_on"].items():
             assert cond == {"condition": "service_healthy"}, (svc, dep, cond)
 
@@ -473,6 +473,7 @@ def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> 
     env = compose["services"]["cockpit"]["environment"]
     import msgspec
 
+    monkeypatch.setenv("HFAO_DUCKDB_PATH", env["HFAO_DUCKDB_PATH"])
     monkeypatch.setattr(
         cockpit,
         "CONFIG",
@@ -501,28 +502,10 @@ def _compose_cockpit_duckdb_path(monkeypatch: pytest.MonkeyPatch, cwd: Path) -> 
     return opened[0]
 
 
-def test_duckdb_compose_docs_describe_the_cockpit_path_fallback(
+def test_compose_cockpit_opens_the_file_on_the_volume(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """docker-compose.yml, README and docs said both containers open one DuckDB
-    file and the second fails on its lock. The cockpit swaps the Appendix A
-    default /data/hfao.duckdb for ./hfao.duckdb (WORKDIR /app), so it reads an
-    empty file off the volume instead. SPEC §6.1, Appendix A, §16 Q-25."""
-    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text())
-    ingest_path = compose["services"]["ingest"]["environment"]["HFAO_DUCKDB_PATH"]
-    cockpit_path = _compose_cockpit_duckdb_path(monkeypatch, tmp_path)
-    if cockpit_path == ingest_path:
-        pytest.skip("the cockpit opens the ingest file; a lock conflict is the real failure")
-    docs = {
-        "docker-compose.yml": (REPO / "docker-compose.yml").read_text(),
-        "README.md": README.read_text(),
-        "docs/known-limitations.md": (REPO / "docs/known-limitations.md").read_text(),
-        "docs/storage.md": (REPO / "docs/storage.md").read_text(),
-    }
-    for name, text in docs.items():
-        flat = " ".join(re.sub(r"^#\s?", "", text, flags=re.M).split())
-        assert "second opener fails" not in flat, name
-        assert "file-lock conflict between its two containers" not in flat, name
-        assert "mounts one DuckDB file into both" not in flat, name
-    for name in ("docker-compose.yml", "docs/known-limitations.md"):
-        assert "/app/hfao.duckdb" in docs[name], f"{name}: cockpit path fallback undocumented"
+    """It swapped the Appendix A default /data/hfao.duckdb for ./hfao.duckdb
+    even when the variable was set, and so lost its data with the container."""
+    assert _compose_cockpit_duckdb_path(monkeypatch, tmp_path) == "/data/hfao.duckdb"
+

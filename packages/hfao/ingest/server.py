@@ -563,7 +563,8 @@ async def _handle_logs(
     return _otlp_response(resp, content_type)
 
 
-def _build_backend(config: HFAOConfig) -> StorageBackend:
+def open_backend(config: HFAOConfig) -> StorageBackend:
+    """The configured backend, with its schema in place."""
     from hfao.storage.clickhouse_backend import ClickHouseBackend  # noqa: PLC0415
     from hfao.storage.duckdb_backend import DuckDBBackend  # noqa: PLC0415
 
@@ -619,10 +620,11 @@ def serve(config: HFAOConfig) -> None:
 _SERVE_CONFIG: list[HFAOConfig | None] = [None]
 
 
-def granian_app() -> Starlette:
-    """Granian worker factory: build the full ingest stack in this process."""
-    config = _SERVE_CONFIG[0] or HFAOConfig.from_env()
-    backend = _build_backend(config)
+def build_app(config: HFAOConfig, backend: StorageBackend) -> Starlette:
+    """The ingest app with its buffer and running writer.
+
+    Shutting down its ASGI lifespan writes every span accepted so far.
+    """
     # §7.2: batches that exhaust retries go to ``dead-letter/`` next to
     # the single-binary data file (Redis shapes use ``hfao:dlq``).
     buffer = make_buffer(
@@ -633,18 +635,25 @@ def granian_app() -> Starlette:
     # Drain and stop the writer when the worker shuts down: the ASGI
     # lifespan shutdown is the normal path, atexit the fallback.
     atexit.register(writer.stop)
-    # Collector pauses land on requests (§14.3 p99). Everything built so far
-    # lives as long as the worker, so keep it out of later collections; spans
-    # are acyclic and freed by reference count, so collect far less often.
-    gc.collect()
-    gc.freeze()
-    gc.set_threshold(*_GC_THRESHOLD)
     return create_app(
         backend=backend,
         buffer=buffer,
         config=config,
         on_shutdown=writer.stop,
     )
+
+
+def granian_app() -> Starlette:
+    """Granian worker factory: build the full ingest stack in this process."""
+    config = _SERVE_CONFIG[0] or HFAOConfig.from_env()
+    app = build_app(config, open_backend(config))
+    # Collector pauses land on requests (§14.3 p99). Everything built so far
+    # lives as long as the worker, so keep it out of later collections; spans
+    # are acyclic and freed by reference count, so collect far less often.
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(*_GC_THRESHOLD)
+    return app
 
 
 def _worker_count(config: HFAOConfig) -> int:
@@ -672,7 +681,9 @@ def _run_granian(config: HFAOConfig) -> None:
 
 __all__ = [
     "IngestWriter",
+    "build_app",
     "create_app",
+    "open_backend",
     "serve",
     "store_batch",
 ]

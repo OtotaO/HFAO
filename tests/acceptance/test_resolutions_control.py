@@ -409,8 +409,10 @@ def load_cockpit(cli_dsn: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Call
 
 
 def _up(cockpit: Any, monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[Any, list[Any]]:
+    """`hfao up` with only the cockpit started, and that one recorded."""
     launched: list[Any] = []
     monkeypatch.setattr(cockpit.demo, "launch", lambda **kw: launched.append(kw))
+    monkeypatch.setattr("hfao.services.run_up", lambda _, **kw: kw["start_cockpit"](None))
     return CliRunner().invoke(app, ["up", *args]), launched
 
 

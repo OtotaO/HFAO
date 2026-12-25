@@ -167,21 +167,6 @@ def backend(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[StorageB
     b.close()
 
 
-@pytest.fixture
-def redis_url() -> Iterator[str]:
-    url = os.environ.get("HFAO_TEST_REDIS_URL")
-    if not url:
-        pytest.skip("HFAO_TEST_REDIS_URL not set")
-    import redis
-
-    client: Any = redis.Redis.from_url(url)
-    streams = ("hfao:ingest", "hfao:messages", "hfao:dlq")
-    client.delete(*streams)
-    yield url
-    client.delete(*streams)
-    client.close()
-
-
 @pytest.fixture(params=["memory", "redis"])
 def buffer(request: pytest.FixtureRequest, tmp_path: Path) -> IngestBuffer:
     if request.param == "redis":

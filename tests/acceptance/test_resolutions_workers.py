@@ -7,12 +7,17 @@ live ClickHouse. The process tests start the real commands.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import os
+import signal
+import socket
+import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -21,7 +26,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 import hfao.compute.worker as worker_mod
+import httpx
 import pytest
+from hfao import services
 from hfao.cli import app as cli_app
 from hfao.compute.causal.pipeline import AttributionResult
 from hfao.compute.monitor import MonitorEngine, MonitorWorker
@@ -34,6 +41,7 @@ from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from typer.testing import CliRunner
 
 REPO = Path(__file__).resolve().parents[2]
@@ -433,3 +441,340 @@ def test_rerun_button_replaces_the_edges_of_stages_that_ran(cockpit: Any) -> Non
         f.name == "cockpit_read_trace_detail" and f.trigger_after == button._id
         for f in cockpit.demo.fns.values()
     )
+
+
+# --------------------------------------------------------------------------- #
+# Q-25, Q-28: the real processes
+# --------------------------------------------------------------------------- #
+
+
+
+def _run_up(tmp_path: Path, start_cockpit: Any, *, ports: list[int], stop: Any = None) -> None:
+    config = HFAOConfig(
+        duckdb_path=str(tmp_path / "h.duckdb"),
+        bodies_path=str(tmp_path / "bodies"),
+        control_plane_dsn=f"sqlite:///{tmp_path / 'cp.db'}",
+        ingest_port=ports[1],
+    )
+    services.run_up(
+        config, host="127.0.0.1", port=ports[0], ingest_host="127.0.0.1", mcp_port=ports[2],
+        start_cockpit=start_cockpit, stop=stop or threading.Event(), on_ready=lambda _: None,
+    )
+
+
+def _assert_nothing_runs(tmp_path: Path, ports: list[int]) -> None:
+    assert not [t.name for t in threading.enumerate() if t.name.startswith("hfao-")]
+    for port in ports:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", port))
+    DuckDBBackend(str(tmp_path / "h.duckdb")).close()
+
+
+@pytest.mark.parametrize(
+    ("taken", "message"),
+    [
+        (0, "the cockpit cannot listen on .*--port"),
+        (1, "OTLP ingest cannot listen on .*HFAO_INGEST_PORT"),
+        (2, "the MCP server cannot listen on .*--mcp-port"),
+    ],
+)
+def test_up_names_the_port_that_is_taken(tmp_path: Path, taken: int, message: str) -> None:
+    ports = _free_ports(3)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", ports[taken]))
+        s.listen()
+        with pytest.raises(services.ServiceError, match=message):
+            _run_up(tmp_path, lambda _: pytest.fail("started"), ports=ports)
+    # Checked before anything is opened.
+    assert not list(tmp_path.iterdir())
+    _assert_nothing_runs(tmp_path, ports)
+
+
+def test_up_leaves_nothing_running_when_the_cockpit_fails(tmp_path: Path) -> None:
+    ports = _free_ports(3)
+
+    def broken(_: Any) -> Any:
+        assert _healthy(ports[1])
+        raise RuntimeError("no cockpit today")
+
+    with pytest.raises(services.ServiceError, match="no cockpit today"):
+        _run_up(tmp_path, broken, ports=ports)
+    _assert_nothing_runs(tmp_path, ports)
+
+
+def test_up_stops_when_a_server_dies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    servers: list[Any] = []
+    init = services._Server.__init__  # pyright: ignore[reportPrivateUsage]
+
+    def record(self: Any, *a: Any) -> None:
+        init(self, *a)
+        servers.append(self)
+
+    monkeypatch.setattr(services._Server, "__init__", record)  # pyright: ignore[reportPrivateUsage]
+    ports = _free_ports(3)
+    closed: list[str] = []
+
+    def cockpit(_: Any) -> Any:
+        servers[0]._server.should_exit = True
+        return lambda: closed.append("cockpit")
+
+    with pytest.raises(services.ServiceError, match="the MCP server stopped"):
+        _run_up(tmp_path, cockpit, ports=ports)
+    assert closed == ["cockpit"]
+    _assert_nothing_runs(tmp_path, ports)
+
+
+def test_cockpit_uses_the_backend_it_is_given(cockpit: Any, duck: DuckDBBackend) -> None:
+    cockpit.share_backend(duck)
+    duck.write_events(_family("t1"))
+    assert "2 " in cockpit.cockpit_trace_detail("p1", "t1")["summary"]
+    with cockpit._open_backend() as b:
+        assert b is duck
+    assert duck.get_trace("p1", "t1")  # still open
+    cockpit.share_backend(None)
+    with cockpit._open_backend() as b:
+        assert b is not duck
+
+
+# The command under test, with the waits of the workers cut to a second.
+_CHILD = """
+import sys
+from datetime import timedelta
+import hfao.compute.worker as w
+from hfao.compute.periodic import PeriodicWorker
+from hfao.cli import app
+init = PeriodicWorker.__init__
+PeriodicWorker.__init__ = lambda self, *, name, interval_s: init(self, name=name, interval_s=1)
+w.CAUSAL_QUIET = timedelta(seconds=1)
+app(sys.argv[1:])
+"""
+
+
+def _free_ports(n: int) -> list[int]:
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
+class _Process:
+    def __init__(self, args: list[str], env: dict[str, str], cwd: Path) -> None:
+        self.log = cwd / f"{args[-1].rpartition('.')[2]}-{uuid.uuid4().hex[:6]}.log"
+        with self.log.open("wb") as out:
+            self.proc = subprocess.Popen(
+                [sys.executable, *args], env=env, cwd=cwd, stdout=out, stderr=out
+            )
+
+    def output(self) -> str:
+        return self.log.read_text(errors="replace")
+
+    def wait_for(self, text: str) -> None:
+        def ready() -> bool:
+            assert self.proc.poll() is None, self.output()
+            return text in self.output()
+
+        _wait(ready, 60)
+
+    def stop(self) -> None:
+        self.proc.send_signal(signal.SIGTERM)
+        assert self.proc.wait(40) == 0, self.output()
+
+
+@pytest.fixture
+def spawn(tmp_path: Path) -> Iterator[Callable[..., _Process]]:
+    started: list[_Process] = []
+
+    def start(*args: str, **env: str) -> _Process:
+        base = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("HFAO_", "ANTHROPIC_", "OPENAI_")) and k != "HF_TOKEN"
+        }
+        base["PYTHONPATH"] = os.pathsep.join([str(REPO / "packages"), str(REPO)])
+        base["GRADIO_ANALYTICS_ENABLED"] = "False"
+        started.append(_Process([*args], {**base, **env}, tmp_path))
+        return started[-1]
+
+    yield start
+    for p in started:  # after a failure: SIGKILL alone would orphan Granian's workers
+        if p.proc.poll() is None:
+            p.proc.terminate()
+            try:
+                p.proc.wait(20)
+            except subprocess.TimeoutExpired:
+                p.proc.kill()
+                p.proc.wait()
+
+
+def _export(port: int, token: str, trace: str, spans: range, *, failing: bool) -> None:
+    """One root and its children, the last of which failed."""
+    req = trace_service_pb2.ExportTraceServiceRequest()
+    rs = req.resource_spans.add()
+    rs.resource.attributes.add(key="hfao.project_id").value.string_value = "app"
+    now = time.time_ns()
+    for i in spans:
+        span = rs.scope_spans.add().spans.add(
+            trace_id=bytes.fromhex(trace),
+            span_id=(i + 1).to_bytes(8, "big"),
+            parent_span_id=(1).to_bytes(8, "big") if i else b"",
+            name=f"step {i}",
+            start_time_unix_nano=now + i,
+            end_time_unix_nano=now + i + 1_000_000,
+        )
+        span.attributes.add(key="gen_ai.operation.name").value.string_value = "chat"
+        span.attributes.add(key="llm.cost.total").value.double_value = 0.25
+        if failing and i == spans[-1]:
+            span.status.code = 2
+    r = httpx.post(
+        f"http://127.0.0.1:{port}/v1/traces",
+        content=req.SerializeToString(),
+        headers={
+            "content-type": "application/x-protobuf",
+            "authorization": f"Bearer {token}",
+        },
+    )
+    assert r.status_code == 200, r.text
+
+
+def _mcp_trace(port: int, token: str, trace: str) -> dict[str, Any]:
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    async def go() -> Any:
+        transport = StreamableHttpTransport(
+            url=f"http://127.0.0.1:{port}/mcp", headers={"Authorization": f"Bearer {token}"}
+        )
+        async with Client(transport) as client:
+            res = await client.call_tool("get_trace", {"project": "app", "trace_id": trace})
+            return res.structured_content
+
+    return asyncio.run(go())
+
+
+def _exercise(
+    *, ingest: int, mcp: int, cockpit: int, token: str, stop: Callable[[], None]
+) -> tuple[str, int]:
+    """Send, read back through each server, stop. Returns a late trace's size."""
+    from gradio_client import Client
+
+    failing, late = uuid.uuid4().hex, uuid.uuid4().hex
+    _export(ingest, token, failing, range(3), failing=True)
+    seen = _wait(
+        lambda: (t := _mcp_trace(mcp, token, failing))["causal_edges"] and t, 30
+    )
+    assert len(seen["observations"]) == 3
+    assert {e["method"] for e in seen["causal_edges"]} == {"STATIC"}
+
+    ui = Client(f"http://127.0.0.1:{cockpit}", verbose=False)
+    detail = ui.predict("app", failing, api_name="/cockpit.read.trace_detail")
+    assert ">error<" in detail[0]
+    assert detail[4]["data"]
+
+    # Accepted right before the signal, so mostly still in the buffer.
+    for n in range(20):
+        _export(ingest, token, late, range(n * 50, n * 50 + 50), failing=False)
+    stop()
+    return late, 1000
+
+
+def _check_stored(backend: StorageBackend, late: str, count: int) -> None:
+    try:
+        assert len(backend.get_trace("app", late)) == count
+        day = timedelta(days=1)
+        now = datetime.now(timezone.utc)
+        [row] = backend.cost_rollup(
+            "app", date_from=now - day, date_to=now + day, group_by=["model"]
+        )
+        assert row["total_cost_usd"] >= 0.75
+    finally:
+        backend.close()
+
+
+def _new_key(dsn: str) -> str:
+    cp = ControlPlane(dsn)
+    cp.init_schema()
+    cp.ensure_project("app")
+    token, _ = cp.issue_api_key(
+        workspace_id=cp.get_project("app")["workspace_id"], role="admin", name="t"
+    )
+    cp.close()
+    return token
+
+
+def test_up_serves_everything_on_one_duckdb_file(
+    spawn: Callable[..., _Process], tmp_path: Path
+) -> None:
+    dsn = f"sqlite:///{tmp_path / 'cp.db'}"
+    token = _new_key(dsn)
+    cockpit, ingest, mcp = _free_ports(3)
+    args = ("-c", _CHILD, "up", "--port", str(cockpit), "--mcp-port", str(mcp))
+    env = {
+        "HFAO_PROJECT": "app",
+        "HFAO_CONTROL_PLANE_DSN": dsn,
+        "HFAO_INGEST_PORT": str(ingest),
+    }
+    up = spawn(*args, **env)
+    up.wait_for("HFAO is ready")
+
+    # A second one changes nothing and says which port is taken.
+    second = spawn(*args, **env)
+    assert second.proc.wait(60) == 1
+    said = " ".join(second.output().split())
+    assert f"the cockpit cannot listen on 127.0.0.1:{cockpit}" in said and "--port" in said
+    assert "Traceback" not in said
+
+    late = _exercise(
+        ingest=ingest, mcp=mcp, cockpit=cockpit, token=token, stop=up.stop
+    )
+    # (The MCP SDK logs a traceback of its own per client that disconnects.)
+    assert "ERROR hfao" not in up.output()
+    # Same directory: no /data here, so the file is ./hfao.duckdb.
+    _check_stored(DuckDBBackend(str(tmp_path / "hfao.duckdb")), *late)
+
+
+def test_separate_processes_share_clickhouse(
+    spawn: Callable[..., _Process], postgres_dsn: str, redis_url: str, tmp_path: Path
+) -> None:
+    ch = _clickhouse_dsn("hfao_processes")
+    dsn = postgres_dsn
+    token = _new_key(dsn)
+    cockpit, ingest, mcp = _free_ports(3)
+    env = {
+        "HFAO_PROJECT": "app",
+        "HFAO_BACKEND": "clickhouse",
+        "HFAO_CLICKHOUSE_DSN": ch,
+        "HFAO_CONTROL_PLANE_DSN": dsn,
+        "HFAO_REDIS_URL": redis_url,
+        "HFAO_BODIES_PATH": str(tmp_path / "bodies"),
+        "HFAO_INGEST_HOST": "127.0.0.1",
+        "HFAO_INGEST_PORT": str(ingest),
+    }
+    processes = [
+        spawn("-c", _CHILD, "up", "--port", str(cockpit), "--mcp-port", str(mcp), **env),
+        spawn("-m", "hfao.ingest.server", **env),
+        spawn("-c", _CHILD, "worker", **env),
+    ]
+    processes[0].wait_for("HFAO is ready")
+    processes[2].wait_for("background workers ready")
+    assert "OTLP" not in processes[0].output()  # ingest is a process of its own
+    _wait(lambda: _healthy(ingest), 60)
+
+    def stop() -> None:
+        for p in processes:
+            p.stop()
+
+    late = _exercise(
+        ingest=ingest, mcp=mcp, cockpit=cockpit, token=token, stop=stop
+    )
+    _check_stored(ClickHouseBackend(ch), *late)
+
+
+def _healthy(port: int) -> bool:
+    try:
+        return httpx.get(f"http://127.0.0.1:{port}/health").status_code == 200
+    except httpx.TransportError:
+        return False

@@ -1,19 +1,12 @@
-# HFAO single-binary shape (SPEC §6.1).
+# HFAO single-binary shape (SPEC §6.1, §16 Q-25).
 #
-# DuckDB embedded, SQLite control plane, local body offload. Two containers:
-#
-#   * cockpit  — Gradio UI on :7860 (`hfao up`). Port 4319 is published for
-#                the §9.1 MCP server, but the cockpit entrypoint does not
-#                start it yet; see docs/mcp.md ("Starting it").
-#   * ingest   — Granian OTLP/HTTP server on :4318, writing DuckDB at
-#                /data/hfao.duckdb on the named volume.
-#
-# The Docker-Compose shape uses an in-memory buffer (HFAO_REDIS_URL unset)
-# rather than Redis Streams. Step up to ``docker-compose.clickhouse.yml`` to
-# get the Postgres control plane + ClickHouse hot tier + Redis buffer.
+# One container, because one process must own the DuckDB file. `hfao up` runs
+# all of it: the cockpit, the MCP server, OTLP ingest and the background
+# workers, with a SQLite control plane and an in-memory ingest buffer.
+# Everything it stores is on the hfao-data volume.
 #
 # Create the first cockpit user (it asks for a password), then boot. Without
-# a user the cockpit container exits and is restarted until one exists:
+# a user the container exits and is restarted until one exists:
 #
 #     docker compose run --rm cockpit user add admin --role owner
 #     docker compose up
@@ -24,14 +17,11 @@
 #         -H 'content-type: application/json' --data @your-otlp-batch.json
 #     open http://localhost:7860            # cockpit
 #
-# Known gaps (docs/known-limitations.md): the cockpit does not read the
-# ingest container's traces. Its backend swaps the default
-# HFAO_DUCKDB_PATH=/data/hfao.duckdb for ./hfao.duckdb, i.e. /app/hfao.duckdb
-# on the cockpit container's own filesystem, so it shows an empty store that
-# is lost when the container is recreated. Pointing both containers at one
-# file instead would fail on DuckDB's single-process lock. Which process owns
-# the file is SPEC §16 Q-25 (pending). Nothing listens on :4319 until the MCP
-# server is started.
+# Ingest accepts unauthenticated writes until the first API key is issued
+# (§16 Q-22).
+#
+# Add ``docker-compose.clickhouse.yml`` for the multi-container shape:
+# ClickHouse, Postgres and Redis, with ingest and the workers on their own.
 
 services:
   cockpit:
@@ -42,13 +32,16 @@ services:
     container_name: hfao-cockpit
     ports:
       - "7860:7860"   # Gradio cockpit (§10.1)
-      - "4319:4319"   # MCP Streamable HTTP (§9.1); not started by `hfao up` yet
+      - "4318:4318"   # OTLP/HTTP (§5.1)
+      - "4319:4319"   # MCP Streamable HTTP at /mcp (§9.1)
     environment:
       HFAO_PROJECT: ${HFAO_PROJECT:-default}
       HFAO_BACKEND: duckdb
       HFAO_DUCKDB_PATH: /data/hfao.duckdb
       HFAO_BODIES_PATH: /data/bodies
       HFAO_CONTROL_PLANE_DSN: sqlite:////data/control.db
+      HFAO_REDACTION_PROFILE: ${HFAO_REDACTION_PROFILE:-standard}
+      HFAO_WEBHOOK_ALLOW_PRIVATE: ${HFAO_WEBHOOK_ALLOW_PRIVATE:-false}
       HFAO_JUDGE_PROVIDER: ${HFAO_JUDGE_PROVIDER:-anthropic}
       HFAO_JUDGE_MODEL: ${HFAO_JUDGE_MODEL:-claude-haiku-4-5}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -56,30 +49,9 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
     volumes:
       - hfao-data:/data
+    # Time to write the spans already accepted.
+    stop_grace_period: 40s
     restart: unless-stopped
-
-  ingest:
-    build:
-      context: .
-      dockerfile: docker/ingest.Dockerfile
-    image: ghcr.io/f8n-ai/hfao-ingest:edge
-    container_name: hfao-ingest
-    ports:
-      - "4318:4318"   # OTLP/HTTP (§5.1)
-    environment:
-      HFAO_PROJECT: ${HFAO_PROJECT:-default}
-      HFAO_BACKEND: duckdb
-      HFAO_DUCKDB_PATH: /data/hfao.duckdb
-      HFAO_BODIES_PATH: /data/bodies
-      HFAO_CONTROL_PLANE_DSN: sqlite:////data/control.db
-      HFAO_INGEST_HOST: 0.0.0.0
-      HFAO_INGEST_PORT: "4318"
-    volumes:
-      - hfao-data:/data
-    restart: unless-stopped
-    depends_on:
-      cockpit:
-        condition: service_started
 
 volumes:
   hfao-data:

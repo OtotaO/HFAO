@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 import random
 import secrets
 import signal
 import sys
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -411,13 +412,17 @@ def up(
         str,
         typer.Option(
             "--host",
-            help="Bind host for the cockpit. An address other than loopback needs "
-            "a login: create the first user with `hfao user add`.",
+            help="Bind host, of the MCP server and OTLP ingest too (HFAO_INGEST_HOST "
+            "sets another for ingest). An address other than loopback needs a "
+            "login: create the first user with `hfao user add`.",
         ),
     ] = "127.0.0.1",
     port: Annotated[
-        int, typer.Option("--port", "-p", min=1, max=65535, help="Bind port.")
+        int, typer.Option("--port", "-p", min=1, max=65535, help="Cockpit port.")
     ] = 7860,
+    mcp_port: Annotated[
+        int, typer.Option("--mcp-port", min=1, max=65535, help="MCP server port (§9.1).")
+    ] = 4319,
     mcp_server: Annotated[
         bool,
         typer.Option(
@@ -430,13 +435,19 @@ def up(
         typer.Option("--share/--no-share", help="Tunnel via gradio.live for remote demos."),
     ] = False,
 ) -> None:
-    """Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1."""
+    """Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.
+
+    With DuckDB (the default) this one process owns the file, so it also
+    serves OTLP on :4318 (HFAO_INGEST_PORT) and runs the background workers.
+    With HFAO_BACKEND=clickhouse, run `python -m hfao.ingest.server` and
+    `hfao worker` beside it. SPEC §1.3, §16 Q-25.
+    """
     # Imported lazily so `hfao --version` / `hfao migrate` don't pay
     # the Gradio import cost on cold start.
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
     try:
-        from apps.cockpit.cockpit import IN_SPACE, demo, launch_auth
+        from apps.cockpit.cockpit import IN_SPACE, demo, launch_auth, share_backend
     except ModuleNotFoundError as exc:
         if exc.name is None or not exc.name.startswith("apps"):
             raise
@@ -463,18 +474,54 @@ def up(
         )
         raise typer.Exit(code=1)
 
+    from hfao import services
+
     # Gradio doesn't re-export `themes` at top-level; pyright flags the
     # access. Use the canonical attribute path with a strict-mode shim.
     themes_mod = gr.themes  # type: ignore[reportPrivateImportUsage]
     theme = themes_mod.Soft(primary_hue="indigo", secondary_hue="violet")
-    demo.launch(
-        server_name=host,
-        server_port=port,
-        mcp_server=mcp_server,
-        share=share,
-        theme=theme,
-        auth=auth,
-    )
+
+    def start_cockpit(backend: StorageBackend | None) -> Callable[[], None]:
+        share_backend(backend)
+        try:
+            demo.launch(
+                server_name=host,
+                server_port=port,
+                mcp_server=mcp_server,
+                share=share,
+                theme=theme,
+                auth=auth,
+                prevent_thread_lock=True,
+            )
+        except BaseException:
+            demo.close()
+            raise
+        return demo.close
+
+    def on_ready(urls: dict[str, str]) -> None:
+        for name, url in urls.items():
+            typer.echo(f"  {name:<8} {url}")
+        typer.echo("HFAO is ready. Stop it with Ctrl-C.")
+
+    cfg = HFAOConfig.from_env()
+    _log_to_stderr()
+    try:
+        with _stop_on_signal() as stop:
+            services.run_up(
+                cfg,
+                host=host,
+                port=port,
+                # `ingest_host` defaults to 0.0.0.0 for the standalone server
+                # (§7.1); here only an explicit choice opens it to the network.
+                ingest_host=cfg.ingest_host if "HFAO_INGEST_HOST" in os.environ else host,
+                mcp_port=mcp_port,
+                start_cockpit=start_cockpit,
+                stop=stop,
+                on_ready=on_ready,
+            )
+    except services.ServiceError as exc:
+        Console(stderr=True).print(f"[red]hfao up:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
 
 @contextmanager

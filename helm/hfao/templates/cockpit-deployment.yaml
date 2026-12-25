@@ -6,7 +6,15 @@ metadata:
     {{- include "hfao.labels" . | nindent 4 }}
     app.kubernetes.io/component: cockpit
 spec:
+  {{- if eq .Values.hot.backend "duckdb" }}
+  # One process owns the DuckDB file, so the old pod must be gone before a
+  # new one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  {{- else }}
   replicas: {{ .Values.cockpit.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "hfao.selectorLabels" . | nindent 6 }}
@@ -21,6 +29,8 @@ spec:
         {{- include "hfao.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: cockpit
     spec:
+      # Time to write the spans already accepted.
+      terminationGracePeriodSeconds: 40
       serviceAccountName: {{ include "hfao.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -37,6 +47,11 @@ spec:
             - name: mcp
               containerPort: 4319
               protocol: TCP
+            {{- if eq .Values.hot.backend "duckdb" }}
+            - name: otlp-http
+              containerPort: 4318
+              protocol: TCP
+            {{- end }}
           env:
             {{- include "hfao.envCommon" . | nindent 12 }}
           readinessProbe:
@@ -53,6 +68,15 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.cockpit.resources | nindent 12 }}
+          {{- if eq .Values.hot.backend "duckdb" }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "hfao.fullname" . }}-data
+      {{- end }}
       {{- with .Values.cockpit.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

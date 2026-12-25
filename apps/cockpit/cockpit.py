@@ -55,7 +55,7 @@ from gradio.utils import get_space
 from hfao.auth import users
 from hfao.auth.rbac import Permission, Role, can, require_permission
 from hfao.compute.causal.pipeline import attribute_failure
-from hfao.config import HFAOConfig
+from hfao.config import HFAOConfig, with_local_paths
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
@@ -75,14 +75,30 @@ IN_SPACE = get_space() is not None
 # ---- backend lifecycle ---------------------------------------------------
 
 
+_shared_backend: StorageBackend | None = None
+
+
+def share_backend(backend: StorageBackend | None) -> None:
+    """Make every handler use ``backend`` instead of opening its own.
+
+    ``hfao up`` passes the DuckDB backend that ingest, MCP and the workers of
+    this process use too (§16 Q-25). ``None`` undoes it.
+    """
+    global _shared_backend
+    _shared_backend = backend
+
+
 @contextlib.contextmanager
 def _open_backend() -> Iterator[StorageBackend]:
-    """Open the configured backend for a single handler invocation.
+    """The shared backend, or the configured one opened for this call.
 
     Per Appendix A: ``HFAO_BACKEND=duckdb`` (default) → DuckDB at
     ``HFAO_DUCKDB_PATH``; ``HFAO_BACKEND=clickhouse`` → ClickHouse via
     ``HFAO_CLICKHOUSE_DSN``.
     """
+    if _shared_backend is not None:
+        yield _shared_backend
+        return
     if CONFIG.backend == "clickhouse":
         if not CONFIG.clickhouse_dsn:
             raise RuntimeError("HFAO_BACKEND=clickhouse requires HFAO_CLICKHOUSE_DSN")
@@ -102,19 +118,8 @@ def _open_backend() -> Iterator[StorageBackend]:
 
 
 def _resolved_duckdb_path() -> str:
-    """The DuckDB file the cockpit actually opens.
-
-    The Appendix A default ``/data/hfao.duckdb`` needs root, so (like
-    ``hfao.cli``) an unset ``HFAO_DUCKDB_PATH`` falls back to
-    ``./hfao.duckdb`` in the working directory. The env default itself is
-    unchanged; Settings reports this resolved path.
-    """
-    from pathlib import Path
-
-    path = CONFIG.duckdb_path
-    if path == "/data/hfao.duckdb":
-        return str(Path.cwd() / "hfao.duckdb")
-    return path
+    """The DuckDB file the cockpit actually opens, as Settings reports it."""
+    return with_local_paths(CONFIG).duckdb_path
 
 
 def _redact_dsn(dsn: str | None) -> str:

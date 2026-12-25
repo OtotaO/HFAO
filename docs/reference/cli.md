@@ -19,7 +19,7 @@ $ hfao --help
 │ --help             Show this message and exit.                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
-│ up         Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1.                         │
+│ up         Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.                │
 │ worker     Run the background workers until stopped (SPEC §8, §16 Q-28).                         │
 │ migrate    Initialize storage schemas for the configured backend + control plane.                │
 │ seed       Seed the configured backend with synthetic traces for the cockpit demo.               │
@@ -39,16 +39,25 @@ $ hfao --help
 $ hfao up --help
  Usage: hfao up [OPTIONS]
 
- Boot the HFAO Cockpit (apps/cockpit/cockpit.py) — SPEC §10.1.
+ Boot the observatory: cockpit, MCP server and, on DuckDB, OTLP ingest.
+
+ With DuckDB (the default) this one process owns the file, so it also
+ serves OTLP on :4318 (HFAO_INGEST_PORT) and runs the background workers.
+ With HFAO_BACKEND=clickhouse, run `python -m hfao.ingest.server` and
+ `hfao worker` beside it. SPEC §1.3, §16 Q-25.
 
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --host                               TEXT                         Bind host for the cockpit. An  │
-│                                                                   address other than loopback    │
-│                                                                   needs a login: create the      │
-│                                                                   first user with `hfao user     │
-│                                                                   add`.                          │
+│ --host                               TEXT                         Bind host, of the MCP server   │
+│                                                                   and OTLP ingest too            │
+│                                                                   (HFAO_INGEST_HOST sets another │
+│                                                                   for ingest). An address other  │
+│                                                                   than loopback needs a login:   │
+│                                                                   create the first user with     │
+│                                                                   `hfao user add`.               │
 │                                                                   [default: 127.0.0.1]           │
-│ --port        -p                     INTEGER RANGE [1<=x<=65535]  Bind port. [default: 7860]     │
+│ --port        -p                     INTEGER RANGE [1<=x<=65535]  Cockpit port. [default: 7860]  │
+│ --mcp-port                           INTEGER RANGE [1<=x<=65535]  MCP server port (§9.1).        │
+│                                                                   [default: 4319]                │
 │ --mcp-server      --no-mcp-server                                 Mount Gradio's auto-MCP export │
 │                                                                   (cockpit.read.* /              │
 │                                                                   cockpit.write.*).              │

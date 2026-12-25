@@ -43,8 +43,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default .Chart.AppVersion .Values.imageIngest.tag -}}
 {{- end -}}
 
+{{- define "hfao.workerImageTag" -}}
+{{- default .Chart.AppVersion .Values.imageWorker.tag -}}
+{{- end -}}
+
 {{/*
-Shared env block for both cockpit and ingest pods.
+Shared env block for the cockpit, ingest and worker pods.
 Reads HFAO Appendix A env vars from `.Values`.
 */}}
 {{- define "hfao.envCommon" -}}
@@ -58,9 +62,16 @@ Reads HFAO Appendix A env vars from `.Values`.
 - name: HFAO_CLICKHOUSE_DSN
   value: {{ .Values.hot.clickhouseDsn | quote }}
 {{- end }}
+{{- if eq .Values.hot.backend "duckdb" }}
+- name: HFAO_DUCKDB_PATH
+  value: /data/hfao.duckdb
+{{- end }}
 {{- if .Values.control.dsn }}
 - name: HFAO_CONTROL_PLANE_DSN
   value: {{ .Values.control.dsn | quote }}
+{{- else if eq .Values.hot.backend "duckdb" }}
+- name: HFAO_CONTROL_PLANE_DSN
+  value: sqlite:////data/control.db
 {{- end }}
 {{- if .Values.redis.url }}
 - name: HFAO_REDIS_URL
@@ -69,6 +80,9 @@ Reads HFAO Appendix A env vars from `.Values`.
 {{- if .Values.bodies.path }}
 - name: HFAO_BODIES_PATH
   value: {{ .Values.bodies.path | quote }}
+{{- else if eq .Values.hot.backend "duckdb" }}
+- name: HFAO_BODIES_PATH
+  value: /data/bodies
 {{- end }}
 {{- if .Values.hfBucket }}
 - name: HFAO_HF_BUCKET

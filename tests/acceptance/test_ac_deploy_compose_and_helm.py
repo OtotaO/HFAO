@@ -17,7 +17,11 @@ Pure-Python sanity for the v1 deployment artefacts: ``docker-compose.yml``,
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -37,38 +41,64 @@ def _load_yaml(path: Path) -> dict:
     return data
 
 
-def test_compose_single_binary_shape_declares_cockpit_and_ingest() -> None:
+def _published(service: dict) -> set[str]:
+    return {str(p).split(":", 1)[0] for p in service.get("ports", [])}
+
+
+def test_compose_single_binary_shape_is_one_service() -> None:
+    """One process owns the DuckDB file (§16 Q-25) and serves all ports."""
     doc = _load_yaml(REPO / "docker-compose.yml")
-    services = doc["services"]
-    assert set(services.keys()) == {"cockpit", "ingest"}
-    # Both pods share the named volume so the DuckDB + body offload align.
-    for svc in services.values():
-        volumes = svc.get("volumes") or []
-        assert any("hfao-data" in str(v) for v in volumes), (
-            f"single-binary shape: every service must mount hfao-data; got {volumes}"
-        )
-    # Cockpit publishes the two HFAO ports the cockpit binds.
-    cockpit_ports = doc["services"]["cockpit"]["ports"]
-    published = {str(p).split(":", 1)[0] for p in cockpit_ports}
-    assert published == {"7860", "4319"}
-    # Ingest publishes :4318 OTLP/HTTP.
-    ingest_ports = doc["services"]["ingest"]["ports"]
-    assert any(str(p).startswith("4318:") for p in ingest_ports)
+    [cockpit] = doc["services"].values()
+    assert _published(cockpit) == {"7860", "4318", "4319"}
+    assert "hfao-data:/data" in cockpit["volumes"]
+    env = cockpit["environment"]
+    for name in ("HFAO_DUCKDB_PATH", "HFAO_BODIES_PATH", "HFAO_CONTROL_PLANE_DSN"):
+        assert "/data/" in env[name], f"{name} is not on the volume"
 
 
 def test_compose_clickhouse_overlay_adds_managed_services() -> None:
     doc = _load_yaml(REPO / "docker-compose.clickhouse.yml")
     services = doc["services"]
-    # New services for the K8s/Docker shape.
-    assert {"clickhouse", "postgres", "redis"} <= set(services.keys())
-    # Overlay must reconfigure cockpit + ingest to point at the new backends.
-    for svc_name in ("cockpit", "ingest"):
-        svc = services[svc_name]
-        env = svc["environment"]
+    hfao = {"cockpit", "ingest", "worker"}
+    assert set(services) == hfao | {"clickhouse", "postgres", "redis"}
+    for name in hfao:
+        env = services[name]["environment"]
         assert env["HFAO_BACKEND"] == "clickhouse"
         assert "clickhouse://" in env["HFAO_CLICKHOUSE_DSN"]
         assert "postgresql://" in env["HFAO_CONTROL_PLANE_DSN"]
         assert "redis://" in env["HFAO_REDIS_URL"]
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs the Docker CLI")
+def test_compose_merges_the_overlay_into_separate_containers(tmp_path: Path) -> None:
+    """What Compose makes of both files: :4318 moves from cockpit to ingest."""
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "ANTHROPIC_API_KEY": "k"}
+    if "DOCKER_CONFIG" in os.environ:
+        env["DOCKER_CONFIG"] = os.environ["DOCKER_CONFIG"]
+    if subprocess.run(["docker", "compose", "version"], env=env, capture_output=True).returncode:
+        pytest.skip("needs the Docker Compose plugin")
+    res = subprocess.run(
+        ["docker", "compose", "-f", "docker-compose.yml", "-f",
+         "docker-compose.clickhouse.yml", "config", "--format", "json"],
+        cwd=REPO, env=env, capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    services = json.loads(res.stdout)["services"]
+    ports = {
+        name: {p["published"] for p in svc.get("ports", [])} for name, svc in services.items()
+    }
+    assert ports["cockpit"] == {"7860", "4319"}
+    assert ports["ingest"] == {"4318"}
+    assert ports["worker"] == set()
+    for name in ("cockpit", "ingest", "worker"):
+        assert services[name]["environment"]["HFAO_BACKEND"] == "clickhouse"
+        # Ingest writes the offloaded bodies, the cockpit reads them and the
+        # worker prunes them.
+        assert services[name]["volumes"][0]["source"] == "hfao-data"
+        assert services[name]["environment"]["HFAO_BODIES_PATH"] == "/data/bodies"
+    # The judge runs in the worker, and in the cockpit on request.
+    assert services["worker"]["environment"]["ANTHROPIC_API_KEY"] == "k"
+    assert "ANTHROPIC_API_KEY" not in services["ingest"]["environment"]
 
 
 def test_compose_files_use_same_volume_name() -> None:
@@ -152,14 +182,16 @@ def test_chart_templates_are_non_empty_and_have_yaml_headers() -> None:
         )
 
 
-def test_chart_ships_the_two_required_components() -> None:
-    """The HFAO Helm chart must include a Deployment + Service pair for
-    both cockpit and ingest per the K8s shape."""
+def test_chart_ships_the_required_components() -> None:
+    """A Deployment + Service pair for cockpit and ingest, a Deployment for
+    the worker, and the volume of the DuckDB shape."""
     expected = {
         "cockpit-deployment.yaml",
         "cockpit-service.yaml",
         "ingest-deployment.yaml",
         "ingest-service.yaml",
+        "worker-deployment.yaml",
+        "data-pvc.yaml",
     }
     have = {p.name for p in (CHART_DIR / "templates").glob("*.yaml")}
     missing = expected - have
@@ -179,10 +211,62 @@ def test_helpers_template_defines_required_partials() -> None:
         "hfao.envCommon",
         "hfao.imageTag",
         "hfao.ingestImageTag",
+        "hfao.workerImageTag",
     ):
         assert f'define "{partial}"' in text, (
             f"_helpers.tpl missing required partial: {partial}"
         )
+
+
+_IF_DUCKDB = '{{- if eq .Values.hot.backend "duckdb" }}'
+
+
+def test_chart_duckdb_shape_is_one_pod() -> None:
+    """One process owns the DuckDB file (§16 Q-25): one replica, the old pod
+    gone before the new one starts, and nothing else deployed."""
+    templates = CHART_DIR / "templates"
+    for name in ("ingest-deployment.yaml", "worker-deployment.yaml"):
+        text = (templates / name).read_text()
+        assert text.startswith('{{- if ne .Values.hot.backend "duckdb" -}}'), name
+        assert text.endswith("{{- end }}\n"), name
+
+    cockpit = (templates / "cockpit-deployment.yaml").read_text()
+    duckdb_only = "".join(
+        part.split("{{- else }}")[0].split("{{- end }}")[0]
+        for part in cockpit.split(_IF_DUCKDB)[1:]
+    )
+    assert "replicas: 1\n" in duckdb_only
+    assert "type: Recreate" in duckdb_only
+    assert "containerPort: 4318" in duckdb_only
+    assert "mountPath: /data" in duckdb_only
+
+    pvc = (templates / "data-pvc.yaml").read_text()
+    assert pvc.startswith('{{- if eq .Values.hot.backend "duckdb" -}}')
+    claim = '{{ include "hfao.fullname" . }}-data'
+    assert f"name: {claim}" in pvc and f"claimName: {claim}" in cockpit
+    # The OTLP service then reaches the cockpit pod.
+    selector = '{{ if eq .Values.hot.backend "duckdb" }}cockpit{{ else }}ingest{{ end }}'
+    assert selector in (templates / "ingest-service.yaml").read_text()
+    helpers = (templates / "_helpers.tpl").read_text()
+    for path in ("/data/hfao.duckdb", "sqlite:////data/control.db", "/data/bodies"):
+        assert path in helpers
+
+
+def test_chart_runs_a_single_worker() -> None:
+    """Two would send every alert twice."""
+    text = (CHART_DIR / "templates" / "worker-deployment.yaml").read_text()
+    assert "replicas: 1\n" in text and "type: Recreate" in text
+    assert ".Values.imageWorker.repository" in text
+    assert "Probe" not in text and "containerPort" not in text  # it serves nothing
+
+
+def test_chart_template_blocks_are_balanced() -> None:
+    for tpl in (CHART_DIR / "templates").rglob("*"):
+        if tpl.is_file():
+            text = re.sub(r"\{\{-?/\*.*?\*/-?\}\}", "", tpl.read_text(), flags=re.S)
+            opened = re.findall(r"\{\{-?\s*(?:if|with|range|define)\b", text)
+            closed = re.findall(r"\{\{-?\s*end\b", text)
+            assert len(opened) == len(closed), tpl.name
 
 
 # --------------------------------------------------------------------------- #

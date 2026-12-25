@@ -1,3 +1,4 @@
+{{- if ne .Values.hot.backend "duckdb" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,6 +22,8 @@ spec:
         {{- include "hfao.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: ingest
     spec:
+      # Time to write the spans already accepted.
+      terminationGracePeriodSeconds: 40
       serviceAccountName: {{ include "hfao.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -66,3 +69,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
