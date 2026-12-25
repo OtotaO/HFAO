@@ -13,6 +13,7 @@ from typing import Any
 
 import hfao
 import pytest
+from hfao.cli import app as cli_app
 from hfao.compute.causal.static import stage1_static
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
@@ -29,6 +30,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Tracer
 from starlette.testclient import TestClient
+from typer.testing import CliRunner
 
 _NOW = datetime(2026, 4, 20, tzinfo=timezone.utc)
 
@@ -145,3 +147,68 @@ def test_openai_agents_handoff_yields_edge_to_the_target_agent(
     assert [(e.source_observation_id, e.target_observation_id) for e in edges] == [
         (hand.observation_id, second.observation_id)
     ]
+
+
+# ---- Q-46: redaction profiles ----------------------------------------------
+
+
+def _ingest_pii(tmp_path: Path, profile: str) -> Observation:
+    """One PII-laden span posted to a server started with ``profile``."""
+    exp = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exp))
+    with provider.get_tracer("app").start_as_current_span("llm") as span:
+        span.set_attributes(
+            {
+                "openinference.span.kind": "LLM",
+                "input.value": "bob@example.com from 10.1.2.3",
+                "user.id": "bob@example.com",
+                "tag.tags": ["prod", "owner:bob@example.com", "10.1.2.3"],
+            }
+        )
+    [obs] = _ingest(exp, tmp_path, redaction_profile=profile)
+    return obs
+
+
+def test_redaction_profile_off_stores_everything_as_sent(tmp_path: Path) -> None:
+    obs = _ingest_pii(tmp_path, "off")
+    assert obs.input == "bob@example.com from 10.1.2.3"
+    assert obs.user_id == "bob@example.com"
+    assert obs.tags == ["prod", "owner:bob@example.com", "10.1.2.3"]
+
+
+def test_redaction_profile_standard_redacts_tags_but_keeps_user_id(tmp_path: Path) -> None:
+    obs = _ingest_pii(tmp_path, "standard")
+    assert obs.input == "[REDACTED:email] from 10.1.2.3"
+    assert obs.user_id == "bob@example.com"
+    assert obs.tags == ["prod", "owner:[REDACTED:email]", "10.1.2.3"]
+
+
+def test_redaction_profile_strict_adds_ip_and_hashes_user_id(tmp_path: Path) -> None:
+    obs = _ingest_pii(tmp_path, "strict")
+    assert obs.input == "[REDACTED:email] from [REDACTED:ip]"
+    assert obs.tags == ["prod", "owner:[REDACTED:email]", "[REDACTED:ip]"]
+    assert obs.user_id is not None and obs.user_id.startswith("sha256:")
+    assert "bob" not in obs.user_id
+    # Grouping by user still works: the same id always gives the same digest.
+    assert _ingest_pii(tmp_path, "strict").user_id == obs.user_id
+
+
+def test_unknown_redaction_profile_fails_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HFAO_REDACTION_PROFILE", "paranoid")
+    with pytest.raises(ValueError, match="HFAO_REDACTION_PROFILE"):
+        HFAOConfig.from_env()
+
+
+def test_cli_ingest_applies_the_redaction_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "hfao.duckdb"
+    monkeypatch.setenv("HFAO_DUCKDB_PATH", str(db))
+    monkeypatch.setenv("HFAO_BODIES_PATH", str(tmp_path / "bodies"))
+    monkeypatch.setenv("HFAO_REDACTION_PROFILE", "strict")
+    assert CliRunner().invoke(cli_app, ["ingest", "send"]).exit_code == 0
+    backend = DuckDBBackend(str(db))
+    rows = backend.execute_readonly_sql("default", "SELECT user_id FROM events")
+    backend.close()
+    assert [str(r["user_id"])[:7] for r in rows] == ["sha256:"]

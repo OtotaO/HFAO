@@ -40,7 +40,7 @@ from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import IngestBuffer, make_buffer
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_log_spans, parse_traces
-from hfao.ingest.redact import Redactor
+from hfao.ingest.redact import RedactionConfig, Redactor
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
@@ -133,7 +133,7 @@ def create_app(
     body_offloader: BodyOffloader | None = None,
     on_shutdown: Callable[[], None] | None = None,
 ) -> Starlette:
-    redactor = redactor or Redactor()
+    redactor = redactor or Redactor(RedactionConfig.for_profile(config.redaction_profile))
     body_offloader = body_offloader or BodyOffloader(
         LocalBodyStore(config.bodies_path),
         threshold_bytes=config.body_offload_threshold_bytes,

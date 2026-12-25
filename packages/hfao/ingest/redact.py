@@ -10,6 +10,11 @@ SPEC §6.5. Two layers:
 2. Optional Presidio pass (``pip install hfao[presidio]``). Off by default;
    configurable entity list. Falls back silently if presidio isn't
    installed and ``use_presidio=True`` — a warning is emitted once.
+
+``HFAO_REDACTION_PROFILE`` (§16 Q-46) picks the configuration: ``off``,
+``standard`` (the defaults below) or ``strict`` (adds IP addresses and hashes
+``user_id``). ``standard`` keeps ``user_id`` as sent, because it is a cost and
+filter dimension.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from typing import Any, cast
 import msgspec
 from msgspec import Struct, field
 
+from hfao.config import RedactionProfile
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
@@ -47,6 +53,16 @@ class RedactionConfig(Struct, kw_only=True):
     use_presidio: bool = False
     presidio_entities: list[str] = field(default_factory=_default_presidio_entities)
     hash_only: bool = False
+    hash_user_id: bool = False
+
+    @classmethod
+    def for_profile(cls, profile: RedactionProfile) -> RedactionConfig:
+        """The configuration ``HFAO_REDACTION_PROFILE`` names (§16 Q-46)."""
+        if profile == "off":
+            return cls(enabled=False)
+        if profile == "strict":
+            return cls(builtin_kinds=_default_kinds() | {"ip"}, hash_user_id=True)
+        return cls()
 
 
 # Compiled regex registry. Order matters — specific patterns first so they
@@ -185,8 +201,9 @@ class Redactor:
     def redact_observation(self, obs: Observation) -> Observation:
         """Redact every free-text field that can carry user data.
 
-        Bodies, status message, tool-call arguments/results/errors, and the
-        values (not keys) of metadata, model parameters and tool definitions.
+        Bodies, status message, tags, tool-call arguments/results/errors, and
+        the values (not keys) of metadata, model parameters and tool
+        definitions. ``user_id`` is hashed when the configuration asks for it.
         """
         if not self.config.enabled:
             return obs
@@ -195,6 +212,8 @@ class Redactor:
             input=self._opt(obs.input),
             output=self._opt(obs.output),
             status_message=self._opt(obs.status_message),
+            user_id=self._user_id(obs.user_id),
+            tags=[self.redact_text(t) for t in obs.tags],
             tool_calls=[
                 msgspec.structs.replace(
                     tc,
@@ -221,6 +240,12 @@ class Redactor:
 
     def _opt(self, text: str | None) -> str | None:
         return self.redact_text(text) if text else text
+
+    def _user_id(self, user_id: str | None) -> str | None:
+        """Unsalted, so one user keeps one id across processes and time."""
+        if not self.config.hash_user_id or not user_id:
+            return user_id
+        return f"sha256:{hashlib.sha256(user_id.encode('utf-8')).hexdigest()[:32]}"
 
     def _values(self, d: dict[str, str]) -> dict[str, str]:
         return {k: self.redact_text(v) for k, v in d.items()}

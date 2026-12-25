@@ -346,7 +346,7 @@ def ingest_send(
     console = Console()
     rng = random.Random(seed) if seed is not None else random.Random()
 
-    redactor = Redactor(RedactionConfig())
+    redactor = Redactor(RedactionConfig.for_profile(cfg.redaction_profile))
     store_root = _bodies_root_for(cfg)
     offloader = BodyOffloader(
         LocalBodyStore(store_root),
@@ -505,7 +505,7 @@ def seed(
     console = Console()
     rng = random.Random(seed)
 
-    redactor = Redactor(RedactionConfig())
+    redactor = Redactor(RedactionConfig.for_profile(cfg.redaction_profile))
     store_root = _bodies_root_for(cfg)
     offloader = BodyOffloader(
         LocalBodyStore(store_root),
