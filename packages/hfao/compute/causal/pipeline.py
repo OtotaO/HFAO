@@ -34,6 +34,7 @@ from hfao.compute.causal.judge import (
     Judge,
     select_usable_judge,
     stage3_judge,
+    why_no_judge,
 )
 from hfao.compute.causal.static import stage1_static
 from hfao.ingest.body_offload import read_back
@@ -166,7 +167,9 @@ def attribute_failure(
     if judge_obj is None:
         if not skip_judge:
             log.warning(
-                "stage3 skipped for trace %s: no judge provider is available", trace_id
+                "stage3 skipped for trace %s: no judge provider is available (%s)",
+                trace_id,
+                why_no_judge(config),
             )
     else:
         try:

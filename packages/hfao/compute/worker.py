@@ -34,7 +34,12 @@ from hfao.compute.anomaly import (
     ReplayVerifiedScanner,
     default_detectors,
 )
-from hfao.compute.causal.judge import Judge, count_requests, select_usable_judge
+from hfao.compute.causal.judge import (
+    Judge,
+    count_requests,
+    select_usable_judge,
+    why_no_judge,
+)
 from hfao.compute.causal.pipeline import attribute_failure
 from hfao.compute.cost import CostRollupWorker
 from hfao.compute.monitor import MonitorEngine, MonitorWorker
@@ -301,7 +306,7 @@ class WorkerSet:
             if judge is not None
             else "off, static edges only"
             if limit <= 0
-            else "none usable, static edges only",
+            else f"none usable, static edges only: {why_no_judge(self._config)}",
         )
 
     def stop(self) -> None:

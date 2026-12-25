@@ -18,12 +18,13 @@ The judge backend is a :class:`Judge` protocol so:
     network or API keys.
 
 Constructing a real provider's client is **lazy**: imports happen only on
-first use, so installing one of the optional SDKs is not required for
-non-judge code paths.
+first use, so installing one of the optional SDKs (extra ``hfao[judge]``)
+is not required for non-judge code paths.
 """
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import math
@@ -149,16 +150,27 @@ def select_usable_judge(config: HFAOConfig) -> Judge | None:
     specified for HF, so that rung is skipped unless ``HFAO_JUDGE_MODEL``
     was set (§16 Q-29).
     """
+    return _resolve(config)[0]
+
+
+def why_no_judge(config: HFAOConfig) -> str:
+    """For the log: what each rung of the chain lacks."""
+    return "; ".join(_resolve(config)[1])
+
+
+def _resolve(config: HFAOConfig) -> tuple[Judge | None, list[str]]:
+    """The first usable rung's judge, and what the rungs before it lack."""
     seen: set[str] = set()
+    lacking: list[str] = []
     for provider in (config.judge_provider, "anthropic", "openai", "hf"):
         if provider in seen:
             continue
         seen.add(provider)
         try:
-            return _build_provider(provider, config)
-        except (ImportError, RuntimeError):
-            continue
-    return None
+            return _build_provider(provider, config), lacking
+        except (ImportError, RuntimeError) as exc:
+            lacking.append(str(exc))
+    return None, lacking
 
 
 def _model_overridden(config: HFAOConfig) -> bool:
@@ -183,7 +195,15 @@ def _model_for(provider: str, config: HFAOConfig) -> str:
 
 def _require_sdk(module: str) -> None:
     if importlib.util.find_spec(module) is None:
-        raise ImportError(f"judge SDK {module!r} is not installed")
+        raise ImportError(
+            f"judge SDK {module!r} is not installed; run pip install 'hfao[judge]'"
+        )
+
+
+def load_judge_sdk(module: str) -> Any:
+    """Import ``anthropic`` or ``openai``, both of the ``judge`` extra (§16 Q-51)."""
+    _require_sdk(module)
+    return importlib.import_module(module)
 
 
 def _require_env(var: str) -> None:
@@ -272,12 +292,9 @@ class AnthropicJudge:
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import anthropic  # type: ignore[import-not-found]  # optional dep
-
-            self._client = anthropic.Anthropic(  # pyright: ignore[reportUnknownMemberType]
-                **_counted_transport(anthropic, self.on_request)
-            )
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            sdk = load_judge_sdk("anthropic")
+            self._client = sdk.Anthropic(**_counted_transport(sdk, self.on_request))
+        return self._client
 
     def attribute(
         self,
@@ -308,12 +325,9 @@ class OpenAIJudge:
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import openai  # type: ignore[import-not-found]  # optional dep
-
-            self._client = openai.OpenAI(  # pyright: ignore[reportUnknownMemberType]
-                **_counted_transport(openai, self.on_request)
-            )
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            sdk = load_judge_sdk("openai")
+            self._client = sdk.OpenAI(**_counted_transport(sdk, self.on_request))
+        return self._client
 
     def attribute(
         self,
@@ -334,7 +348,7 @@ class OpenAIJudge:
             ],
             response_format={"type": "json_object"},
         )
-        return resp.choices[0].message.content or "{}"
+        return resp.choices[0].message.content or ""
 
 
 @dataclass
@@ -374,7 +388,7 @@ class HFJudge:
             ],
             max_tokens=1024,
         )
-        return resp.choices[0].message.content or "{}"
+        return resp.choices[0].message.content or ""
 
 
 # --------------------------------------------------------------------------- #
@@ -609,13 +623,16 @@ def _render_trace(
 
 
 def _extract_anthropic_text(response: Any) -> str:
-    """Concatenate text blocks from an Anthropic ``Messages.create`` response."""
+    """Concatenate text blocks from an Anthropic ``Messages.create`` response.
+
+    Empty after a refusal, which is not the same as blaming nothing.
+    """
     pieces: list[str] = []
     for block in getattr(response, "content", []) or []:
         text = getattr(block, "text", None)
         if text:
             pieces.append(text)
-    return "".join(pieces) if pieces else "{}"
+    return "".join(pieces)
 
 
 def _first_json_object(text: str) -> dict[str, object]:
@@ -702,7 +719,9 @@ __all__ = [
     "OpenAIJudge",
     "TOP_K",
     "count_requests",
+    "load_judge_sdk",
     "select_judge",
     "select_usable_judge",
     "stage3_judge",
+    "why_no_judge",
 ]

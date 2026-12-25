@@ -249,10 +249,11 @@ def _parse_llm_sql(reply: str) -> str | None:
     """Extract and sanity-check ``{"sql": "..."}`` from an LLM reply.
 
     Accepts only a single SELECT / WITH statement; anything else returns
-    ``None`` so the caller falls back to the keyword template.
+    ``None`` so the caller falls back to the keyword template. Anthropic has
+    no JSON mode, so the object may come in a code fence.
     """
     try:
-        parsed: Any = json.loads(reply)
+        parsed: Any = json.loads(reply[reply.find("{") : reply.rfind("}") + 1])
     except (TypeError, ValueError):
         return None
     if not isinstance(parsed, dict):
