@@ -36,7 +36,7 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
@@ -391,6 +391,32 @@ class _Cutoff:
                 socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
 
 
+class _HideWebhookURL(logging.Filter):
+    """Drops httpx's INFO line for requests sent by a webhook delivery.
+
+    It holds the full URL, and a webhook URL is often itself the credential.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sending = threading.local()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not getattr(self._sending, "active", False)
+
+    @contextlib.contextmanager
+    def active(self) -> Iterator[None]:
+        self._sending.active = True
+        try:
+            yield
+        finally:
+            self._sending.active = False
+
+
+_hide_webhook_url = _HideWebhookURL()
+logging.getLogger("httpx").addFilter(_hide_webhook_url)
+
+
 WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 
 
@@ -418,7 +444,9 @@ def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
     except (OSError, UnicodeError):
         # UnicodeError: an over-long or empty DNS label fails IDNA encoding.
         return False, "HTTP request failed"
-    with _Cutoff(_WEBHOOK_TOTAL_TIMEOUT_S) as cutoff, httpx.Client(
+    with _hide_webhook_url.active(), _Cutoff(
+        _WEBHOOK_TOTAL_TIMEOUT_S
+    ) as cutoff, httpx.Client(
         # Built separately so that SSL_CERT_FILE still applies.
         verify=httpx.create_ssl_context(),
         trust_env=False,

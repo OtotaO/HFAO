@@ -10,6 +10,7 @@ The ``backend`` fixture runs a test on DuckDB and, when
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import socket
 import ssl
@@ -296,3 +297,16 @@ def test_webhook_with_slow_headers_fails_at_the_deadline(
         assert result == (False, "HTTP request failed")
         assert 0.9 < time.monotonic() - start < 5
         assert server.gone.wait(5)
+
+
+@pytest.mark.usefixtures("private_ok")
+def test_webhook_url_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    with _Server(lambda c: c.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")) as server:
+        url = f"http://user:hunter2@127.0.0.1:{server.port}/services/T0/SECRET?k=TOKEN"
+        assert http_webhook(url, {}) == (True, None)
+    for secret in ("hunter2", "SECRET", "TOKEN"):
+        assert secret not in caplog.text
+    # Other httpx users keep their request log.
+    logging.getLogger("httpx").info("still here")
+    assert "still here" in caplog.text
