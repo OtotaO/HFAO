@@ -14,6 +14,7 @@ from msgspec import Struct
 
 Backend = Literal["duckdb", "clickhouse"]
 JudgeProvider = Literal["anthropic", "openai", "hf"]
+RedactionProfile = Literal["off", "standard", "strict"]
 
 
 class HFAOConfig(Struct, frozen=True, kw_only=True):
@@ -36,7 +37,12 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
     judge_provider: JudgeProvider = "anthropic"
     judge_model: str = "claude-haiku-4-5"
 
-    redaction_profile: str = "standard"
+    redaction_profile: RedactionProfile = "standard"
+
+    # Q-33: let webhooks reach loopback and RFC 1918 addresses.
+    webhook_allow_private: bool = False
+    # Q-43: operator-supplied JSON price file.
+    prices_path: str | None = None
 
     oidc_issuer_url: str | None = None
     oidc_client_id: str | None = None
@@ -72,6 +78,13 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
                 f"got: {judge_provider_raw!r}"
             )
 
+        redaction_raw = os.environ.get("HFAO_REDACTION_PROFILE", "standard").lower()
+        if redaction_raw not in ("off", "standard", "strict"):
+            raise ValueError(
+                f"HFAO_REDACTION_PROFILE must be off/standard/strict, "
+                f"got: {redaction_raw!r}"
+            )
+
         return cls(
             base_url=os.environ.get("HFAO_BASE_URL", "http://localhost:4318"),
             api_key=os.environ.get("HFAO_API_KEY"),
@@ -89,7 +102,9 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
             mcp_read_only=_bool("HFAO_MCP_READ_ONLY", False),
             judge_provider=judge_provider_raw,
             judge_model=os.environ.get("HFAO_JUDGE_MODEL", "claude-haiku-4-5"),
-            redaction_profile=os.environ.get("HFAO_REDACTION_PROFILE", "standard"),
+            redaction_profile=redaction_raw,
+            webhook_allow_private=_bool("HFAO_WEBHOOK_ALLOW_PRIVATE", False),
+            prices_path=os.environ.get("HFAO_PRICES_PATH") or None,
             oidc_issuer_url=os.environ.get("HFAO_OIDC_ISSUER_URL"),
             oidc_client_id=os.environ.get("HFAO_OIDC_CLIENT_ID"),
             oidc_client_secret=os.environ.get("HFAO_OIDC_CLIENT_SECRET"),
@@ -102,4 +117,4 @@ class HFAOConfig(Struct, frozen=True, kw_only=True):
         )
 
 
-__all__ = ["HFAOConfig", "Backend", "JudgeProvider"]
+__all__ = ["HFAOConfig", "Backend", "JudgeProvider", "RedactionProfile"]
