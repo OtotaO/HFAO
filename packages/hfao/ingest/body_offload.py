@@ -12,7 +12,10 @@ the Docker/K8s shapes will plug in S3/R2/HF Bucket stores later.
 from __future__ import annotations
 
 import os
+import sys
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -21,7 +24,13 @@ import zstandard
 
 from hfao.schema.events import Observation
 
+if sys.platform != "win32":
+    import fcntl
+
 _KEY_SEP = "/"
+
+# Called with the stored body, or ``None`` if there is none.
+MayReplace = Callable[[str | None], None]
 
 
 @runtime_checkable
@@ -34,15 +43,16 @@ class BodyStore(Protocol):
         observation_id: str,
         field: str,
         body: str,
-    ) -> str: ...
+        may_replace: MayReplace | None = None,
+    ) -> str:
+        """Store ``body`` and return its URI.
+
+        ``may_replace`` is called with the body now under this key and raises
+        to keep it. No other ``put`` gets between the call and the write.
+        """
+        ...
 
     def get(self, uri: str) -> str: ...
-
-    def find(
-        self, *, project_id: str, trace_id: str, observation_id: str, field: str
-    ) -> str | None:
-        """The body stored under this key, or ``None``."""
-        ...
 
 
 class LocalBodyStore:
@@ -66,6 +76,7 @@ class LocalBodyStore:
         observation_id: str,
         field: str,
         body: str,
+        may_replace: MayReplace | None = None,
     ) -> str:
         path = self._path(project_id, trace_id, observation_id, field)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,7 +87,10 @@ class LocalBodyStore:
         tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
         try:
             tmp.write_bytes(data)
-            os.replace(tmp, path)
+            with _locked(path.parent):
+                if may_replace is not None:
+                    may_replace(_read(path) if path.exists() else None)
+                os.replace(tmp, path)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -90,16 +104,24 @@ class LocalBodyStore:
             / f"{safe_component(observation_id)}.{field}.json.zst"
         )
 
-    def find(
-        self, *, project_id: str, trace_id: str, observation_id: str, field: str
-    ) -> str | None:
-        try:
-            return _read(self._path(project_id, trace_id, observation_id, field))
-        except FileNotFoundError:
-            return None
-
     def get(self, uri: str) -> str:
         return read_body(uri)
+
+
+@contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    """Shut out other threads and processes that replace a body in ``directory``."""
+    if sys.platform == "win32":
+        yield
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        # Some network file systems have no locks; bodies must be stored all the same.
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def read_body(uri: str) -> str:
@@ -136,19 +158,10 @@ class BodyOffloader:
         """Read back a body that :meth:`offload` stored."""
         return self._store.get(ref)
 
-    def stored_body(self, obs: Observation, field: str) -> str | None:
-        """What the store holds where :meth:`offload` would put this body."""
-        return self._store.find(
-            project_id=obs.project_id,
-            trace_id=obs.trace_id,
-            observation_id=obs.observation_id,
-            field=field,
-        )
-
     def exceeds(self, body: str) -> bool:
         return len(body.encode("utf-8")) > self._threshold
 
-    def offload(self, obs: Observation) -> Observation:
+    def offload(self, obs: Observation, *, may_replace: MayReplace | None = None) -> Observation:
         input_val = obs.input
         output_val = obs.output
         input_ref = obs.input_ref
@@ -161,6 +174,7 @@ class BodyOffloader:
                 observation_id=obs.observation_id,
                 field="input",
                 body=input_val,
+                may_replace=may_replace,
             )
             input_val = ""
 
@@ -171,6 +185,7 @@ class BodyOffloader:
                 observation_id=obs.observation_id,
                 field="output",
                 body=output_val,
+                may_replace=may_replace,
             )
             output_val = ""
 
@@ -187,4 +202,11 @@ _ = Any  # retained for plugin-store subclasses that may widen types
 _ = _KEY_SEP  # reserved for S3-style stores
 
 
-__all__ = ["BodyStore", "LocalBodyStore", "BodyOffloader", "read_body", "safe_component"]
+__all__ = [
+    "BodyOffloader",
+    "BodyStore",
+    "LocalBodyStore",
+    "MayReplace",
+    "read_body",
+    "safe_component",
+]

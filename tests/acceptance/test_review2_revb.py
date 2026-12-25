@@ -211,7 +211,7 @@ def test_a_slow_write_keeps_the_merge_lock(
     assert _contents(row) == ["from a", "from b"]
 
 
-@pytest.mark.parametrize("size", [10])
+@pytest.mark.parametrize("size", [10, 5_000])
 def test_a_worker_that_lost_the_merge_lock_writes_nothing(
     workers: tuple[Callable[[], RedisBuffer], dict[str, str], Any],
     offloader: BodyOffloader,
@@ -239,3 +239,38 @@ def test_a_worker_that_lost_the_merge_lock_writes_nothing(
     [row] = db.get_observations([("p", "t1", "o1")])
     assert _contents(row, offloader) == ["b" * size]
     assert store_messages(db, offloader, of_a, a.merge_lock) == ["written"]
+
+
+def test_a_merge_never_replaces_a_body_received_meanwhile(
+    offloader: BodyOffloader, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The newer copy of the span arrives just as the merged body is written."""
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    v1 = _obs("p")
+    db.write_events([v1])
+    assert store_messages(db, offloader, [_message("p", "x" * 5_000)]) == ["written"]
+    own = json.dumps([{"role": "user", "content": "own" * 1_000}])
+    received: list[Observation] = []
+    real = os.replace
+
+    def receive() -> None:
+        copy = msgspec.structs.replace(v1, event_version=32, input=own)
+        other = BodyOffloader(LocalBodyStore(tmp_path / "bodies"), threshold_bytes=2_000)
+        received.append(other.offload(copy))
+
+    handler = threading.Thread(target=receive)
+
+    def replace(src: Any, dst: Any) -> None:
+        if threading.current_thread() is not handler:
+            handler.start()
+            handler.join(0.3)  # locked out until the merge is done
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    store_messages(db, offloader, [_message("p", "y" * 5_000, second=1)])
+    monkeypatch.undo()
+    handler.join()
+    assert store_batch(db, offloader, (received, [], [])) == _NONE_LEFT
+    [row] = db.get_observations([("p", "t1", "o1")])
+    assert offloader.load(row.input_ref or "") == own

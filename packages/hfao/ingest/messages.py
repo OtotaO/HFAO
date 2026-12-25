@@ -117,7 +117,10 @@ def message_body(name: str, attributes: dict[str, Any]) -> str:
 
 
 def merge_events(
-    obs: Observation, events: list[MessageEvent], offloader: BodyOffloader
+    obs: Observation,
+    events: list[MessageEvent],
+    offloader: BodyOffloader,
+    still_held: StillHeld = lambda: None,
 ) -> Observation | None:
     """``obs`` with ``events`` added, or ``None`` when there is nothing to add."""
     new_input = _merge_body(
@@ -128,8 +131,15 @@ def merge_events(
     )
     if new_input is None and new_output is None:
         return None
-    _spare_newer_copy(obs, "input", new_input, offloader)
-    _spare_newer_copy(obs, "output", new_output, offloader)
+
+    def may_replace(stored: str | None) -> None:
+        # Bodies are offloaded when a span is received, under a key that all
+        # copies of the span share (§6.6), so a body the span itself carried may
+        # belong to a copy still in the buffer. It takes precedence once stored.
+        still_held()
+        if stored is not None and _parse_merged(stored) is None:
+            raise _NewerCopyPendingError
+
     return offloader.offload(
         msgspec.structs.replace(
             obs,
@@ -143,24 +153,9 @@ def merge_events(
             end_time=_utc(obs.end_time) if obs.end_time is not None else None,
             event_version=rewrite_version(obs.event_version),
             ingested_at=datetime.now(timezone.utc),
-        )
+        ),
+        may_replace=may_replace,
     )
-
-
-def _spare_newer_copy(
-    obs: Observation, field: str, merged: str | None, offloader: BodyOffloader
-) -> None:
-    """Raise if writing ``merged`` would replace a body the span itself carried.
-
-    Bodies are offloaded when a span is received, under a key that all copies of
-    the span share (§6.6), so the one there may belong to a copy that is still
-    in the buffer. That copy takes precedence once it is stored.
-    """
-    if merged is None or not offloader.exceeds(merged):
-        return
-    there = offloader.stored_body(obs, field)
-    if there is not None and _parse_merged(there) is None:
-        raise _NewerCopyPendingError(field)
 
 
 def store_messages(
@@ -198,9 +193,11 @@ def _merge_group(
     for parent in backend.get_observations(by_parent.keys()):
         idxs = by_parent[_key(parent)]
         try:
-            merged = merge_events(parent, [events[i] for i in idxs], offloader)
+            merged = merge_events(parent, [events[i] for i in idxs], offloader, still_held)
         except _NewerCopyPendingError:
             continue
+        except ConnectionError:  # the lock is lost
+            raise
         except Exception:  # noqa: BLE001 — one bad body must not stop the rest
             log.exception("cannot merge messages into observation %s", parent.observation_id)
             continue
