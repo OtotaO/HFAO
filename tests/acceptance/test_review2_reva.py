@@ -420,3 +420,22 @@ def test_a_trace_without_edges_is_tried_again_when_it_grows(
     assert calls == ["t1", "t1"]
     assert storage_backend.get_causal_edges("p1", "t1")
     control.close()
+
+
+# --------------------------------------------------------------------------- #
+# §6.1, Appendix A: the deployment files
+# --------------------------------------------------------------------------- #
+
+_CHART = Path(__file__).resolve().parents[2] / "helm" / "hfao"
+
+
+@pytest.mark.parametrize("name", ["cockpit", "ingest", "worker"])
+def test_chart_pods_ignore_the_service_variables(name: str) -> None:
+    """A service named ``hfao-ingest`` makes Kubernetes set HFAO_INGEST_PORT to a URL."""
+    text = (_CHART / "templates" / f"{name}-deployment.yaml").read_text()
+    assert "\n      enableServiceLinks: false\n" in text
+
+
+def test_chart_notes_ignore_the_service_variables() -> None:
+    notes = (_CHART / "templates" / "NOTES.txt").read_text()
+    assert notes.count("kubectl run") == notes.count('"enableServiceLinks": false') == 2

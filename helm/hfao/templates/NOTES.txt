@@ -9,6 +9,7 @@ a user. Create one with the cockpit image (it asks for a password):
   kubectl scale deployment/{{ include "hfao.fullname" . }}-cockpit --replicas=0
   kubectl run hfao-user-add --rm -it --restart=Never \
       --image={{ .Values.image.repository }}:{{ include "hfao.imageTag" . }} --overrides='{"spec": {
+        "enableServiceLinks": false,
         "containers": [{"name": "hfao-user-add", "stdin": true, "tty": true,
           "image": "{{ .Values.image.repository }}:{{ include "hfao.imageTag" . }}",
           "args": ["user", "add", "NAME", "--role", "owner"],
@@ -20,6 +21,7 @@ a user. Create one with the cockpit image (it asks for a password):
 {{ else }}
   kubectl run hfao-user-add --rm -it --restart=Never \
       --image={{ .Values.image.repository }}:{{ include "hfao.imageTag" . }} \
+      --overrides='{"spec": {"enableServiceLinks": false}}' \
       --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
 {{ end }}
 Local access (port-forward):

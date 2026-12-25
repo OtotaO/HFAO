@@ -25,6 +25,9 @@ spec:
       # Time to write the spans already accepted.
       terminationGracePeriodSeconds: 40
       serviceAccountName: {{ include "hfao.serviceAccountName" . }}
+      # Kubernetes would set HFAO_INGEST_PORT to tcp://... for a service that is
+      # named hfao-ingest.
+      enableServiceLinks: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
