@@ -21,8 +21,8 @@ import msgspec
 from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
+from hfao.storage import QueryCancelledError, edges_in_scope
 from hfao.storage import _sql_guard as guard
-from hfao.storage import edges_in_scope
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +129,8 @@ class DuckDBBackend:
     def cancel_queries(self) -> None:
         """Fail every query now running or waiting for its turn.
 
+        They raise :class:`~hfao.storage.QueryCancelledError`.
+
         For a stopping process, whose last writes would wait behind them.
         Writes of rows are left alone; rollups and purges are atomic, and are
         repeated by the next process.
@@ -150,10 +152,14 @@ class DuckDBBackend:
         cancelled = self._cancelled
         with self._lock:
             if cancelled != self._cancelled:
-                raise duckdb.InterruptException("cancelled: HFAO is stopping")
+                raise QueryCancelledError("cancelled: HFAO is stopping")
             outer, self._running = self._running, cancelled
             try:
                 yield
+            except duckdb.Error as e:
+                if cancelled == self._cancelled:
+                    raise
+                raise QueryCancelledError("cancelled: HFAO is stopping") from e
             finally:
                 self._running = outer
 

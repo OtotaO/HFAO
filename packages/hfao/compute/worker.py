@@ -46,6 +46,7 @@ from hfao.compute.monitor import MonitorEngine, MonitorWorker
 from hfao.compute.periodic import PeriodicWorker
 from hfao.compute.retention import RetentionWorker
 from hfao.compute.routing import InsightRouter
+from hfao.storage import QueryCancelledError
 
 if TYPE_CHECKING:
     from hfao.config import HFAOConfig
@@ -169,6 +170,8 @@ class CausalAttributionWorker(PeriodicWorker):
                 # Enough to reach past every trace already tried.
                 limit=CAUSAL_BATCH + tried,
             )
+        except QueryCancelledError:
+            raise
         except Exception:  # noqa: BLE001 — the other projects still run
             log.exception("causal scan of project %s failed; will retry", project_id)
             return []
@@ -199,6 +202,8 @@ class CausalAttributionWorker(PeriodicWorker):
                 judge=judge,
                 skip_judge=judge is None,
             )
+        except QueryCancelledError:
+            raise
         except Exception:  # noqa: BLE001 — the other traces still run
             log.exception("attribution of trace %s (%s) failed", trace_id, project_id)
             return

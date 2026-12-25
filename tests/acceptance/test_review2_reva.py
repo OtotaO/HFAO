@@ -32,7 +32,7 @@ from hfao.ingest.buffer import MemoryBuffer, file_dead_letters
 from hfao.ingest.messages import MessageEvent, MessageMerger
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
-from hfao.storage import StorageBackend
+from hfao.storage import QueryCancelledError, StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
@@ -171,7 +171,7 @@ def test_cancelled_queries_let_the_next_write_through() -> None:
     db.cancel_queries()
     for t in queries:
         t.join(5)
-    assert [type(e) for e in errors] == [duckdb.InterruptException] * 3
+    assert [type(e) for e in errors] == [QueryCancelledError] * 3
     assert db.write_events([_obs()]) == 1
     assert len(db.get_trace("p1", "t1")) == 1
     db.close()

@@ -41,6 +41,7 @@ from hfao.schema.insights import (
     InsightKind,
     InsightSeverity,
 )
+from hfao.storage import QueryCancelledError
 
 if TYPE_CHECKING:
     from hfao.storage import StorageBackend
@@ -382,6 +383,8 @@ class ReplayVerifiedScanner:
         )
         try:
             rows = backend.execute_readonly_sql(project_id, sql)
+        except QueryCancelledError:
+            raise
         except Exception:  # noqa: BLE001 — non-fatal: skip on backend hiccup
             log.exception("ReplayVerifiedScanner: backend read failed")
             return []
@@ -589,6 +592,8 @@ class AnomalyEngine:
         for probe in self.probes:
             try:
                 rows = self.backend.execute_readonly_sql(project_id, probe.sql)
+            except QueryCancelledError:
+                raise
             except Exception:  # noqa: BLE001 — engine never crashes on probe error
                 log.exception(
                     "AnomalyEngine: probe %r failed for project %s",
@@ -604,6 +609,8 @@ class AnomalyEngine:
                         project_id, probe.baseline_sql
                     )
                     baseline = _series_from_rows(base_rows)
+                except QueryCancelledError:
+                    raise
                 except Exception:  # noqa: BLE001
                     log.exception(
                         "AnomalyEngine: baseline probe %r failed", probe.name

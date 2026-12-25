@@ -6,6 +6,8 @@ import logging
 import threading
 from typing import TYPE_CHECKING
 
+from hfao.storage import QueryCancelledError
+
 if TYPE_CHECKING:
     from hfao.storage.control_plane import ControlPlane
 
@@ -16,7 +18,8 @@ class PeriodicWorker:
     """Calls :meth:`tick` at once and then every ``interval_s`` seconds.
 
     A tick that raises is logged and the next one still runs, so one worker's
-    failure reaches neither its own schedule nor the other workers.
+    failure reaches neither its own schedule nor the other workers. A cancelled
+    query ends the tick and is no failure: the process is stopping.
     """
 
     def __init__(self, *, name: str, interval_s: int) -> None:
@@ -45,6 +48,8 @@ class PeriodicWorker:
         while not self._stop.is_set():
             try:
                 self.tick()
+            except QueryCancelledError:
+                log.debug("%s: tick cancelled", self._name)
             except Exception:  # noqa: BLE001 — log and keep ticking
                 log.exception("%s: tick failed; will retry", self._name)
             self._stop.wait(self._interval_s)
@@ -80,6 +85,8 @@ class ProjectWorker(PeriodicWorker):
                 return
             try:
                 self.run_project(project_id)
+            except QueryCancelledError:
+                raise
             except Exception:  # noqa: BLE001 — the other projects still run
                 log.exception("%s: project %s failed; will retry", self._name, project_id)
 

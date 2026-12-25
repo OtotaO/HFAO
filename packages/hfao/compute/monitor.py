@@ -45,6 +45,7 @@ import httpx
 
 from hfao.compute.periodic import ProjectWorker
 from hfao.schema.monitors import Alert, Monitor, MonitorOperator
+from hfao.storage import QueryCancelledError
 from hfao.webhooks import ChannelError, parse_channel, resolve_channel
 
 if TYPE_CHECKING:
@@ -719,6 +720,8 @@ class MonitorEngine:
                 break
             try:
                 out.append(self.evaluate(m))
+            except QueryCancelledError:
+                raise
             except Exception:  # noqa: BLE001 — one bad monitor must not block the rest
                 log.exception("monitor %s evaluation failed; continuing", m.get("id"))
         return out

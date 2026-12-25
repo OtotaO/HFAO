@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from hfao.compute.periodic import PeriodicWorker
 from hfao.ingest.body_offload import legacy_safe_component, safe_component
+from hfao.storage import QueryCancelledError
 
 if TYPE_CHECKING:
     from hfao.storage import StorageBackend
@@ -89,6 +90,8 @@ def run_once(
         try:
             counts = backend.purge_old(project_id, before=before)
             per_project[project_id] = counts
+        except QueryCancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 — best-effort, never crash
             errors.append(f"{project_id}: {exc!s}")
             log.exception("retention purge failed for project %s", project_id)

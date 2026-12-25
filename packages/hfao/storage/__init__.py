@@ -16,6 +16,14 @@ from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
 
+class QueryCancelledError(Exception):
+    """The backend gave up a query because the process is stopping.
+
+    Not a failure: whoever handles one project or probe at a time lets it
+    pass, so that no further query starts.
+    """
+
+
 @runtime_checkable
 class StorageBackend(Protocol):
     def init_schema(self) -> None: ...
@@ -185,4 +193,4 @@ def edges_in_scope(
     return out
 
 
-__all__ = ["StorageBackend", "edges_in_scope"]
+__all__ = ["QueryCancelledError", "StorageBackend", "edges_in_scope"]
