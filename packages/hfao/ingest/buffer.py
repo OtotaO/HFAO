@@ -12,7 +12,8 @@ the storage flush loop (readers) with a bounded buffer:
   drain the same stream without duplication.
 
 Message log records (§16 Q-23) wait for their parent observation in a queue of
-their own (in Redis: the ``hfao:messages`` stream), so they never hold up spans.
+their own (in Redis: the ``hfao:messages`` stream) with a limit of its own, so
+they never hold up spans: refusing the spans they wait for would keep it full.
 
 Both buffers round-trip through msgspec msgpack for compactness. The DLQ
 is part of the buffer so a failing writer can persist its batch without
@@ -32,7 +33,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import msgspec
 
@@ -57,6 +58,11 @@ _CLAIM_INTERVAL_S = 30.0
 
 _DLQ_STREAM = "hfao:dlq"
 _MESSAGES_PER_TAKE = 10_000
+# A message can be as large as a request body, so a count alone would not bound
+# the memory of the in-process queue.
+_MESSAGES_MAX_BYTES = 256 * 1024 * 1024
+_MESSAGE_OVERHEAD_BYTES = 500
+
 
 
 def _no_messages() -> list[MessageEvent]:
@@ -112,7 +118,13 @@ class IngestBuffer(Protocol):
         """Whether unacknowledged messages outlive this process."""
         ...
 
-    def near_full(self) -> bool: ...
+    def near_full(self) -> bool:
+        """Whether the spans and scores waiting to be stored call for a 429."""
+        ...
+
+    def messages_near_full(self) -> bool:
+        """The same for the messages waiting for their parent."""
+        ...
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None: ...
 
@@ -162,6 +174,7 @@ class MemoryBuffer:
         self._queued_items = 0
         self._messages: list[MessageEvent] = []
         self._messages_held = 0  # taken, not acknowledged
+        self._messages_bytes = 0  # waiting or held
         self._cond = threading.Condition()
         self._dlq_lock = threading.Lock()
         self._dlq_dir = dlq_dir
@@ -172,8 +185,15 @@ class MemoryBuffer:
 
     def near_full(self) -> bool:
         with self._cond:
-            queued = self._queued_items + len(self._messages) + self._messages_held
+            queued = self._queued_items
         return queued / max(self._capacity, 1) >= _BACKPRESSURE_PCT
+
+    def messages_near_full(self) -> bool:
+        with self._cond:
+            count = len(self._messages) + self._messages_held
+            size = self._messages_bytes
+        fill = max(count / max(self._capacity, 1), size / _MESSAGES_MAX_BYTES)
+        return fill >= _BACKPRESSURE_PCT
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
@@ -225,16 +245,18 @@ class MemoryBuffer:
     def put_messages(self, messages: list[MessageEvent]) -> None:
         with self._cond:
             self._messages.extend(messages)
+            self._messages_bytes += sum(map(_message_size, messages))
 
     def take_messages(self) -> list[tuple[object, MessageEvent]]:
         with self._cond:
             taken, self._messages = self._messages, []
             self._messages_held += len(taken)
-        return [(None, m) for m in taken]
+        return [(_message_size(m), m) for m in taken]
 
     def ack_messages(self, tokens: list[object]) -> None:
         with self._cond:
             self._messages_held -= len(tokens)
+            self._messages_bytes -= sum(cast("list[int]", tokens))
 
     def put_dlq(
         self,
@@ -268,6 +290,10 @@ class MemoryBuffer:
         with self._dlq_lock:
             in_memory = len(self._dlq_obs) + len(self._dlq_scores) + len(self._dlq_messages)
             return in_memory + self._dlq_file_rows
+
+
+def _message_size(m: MessageEvent) -> int:
+    return len(m.message) + _MESSAGE_OVERHEAD_BYTES
 
 
 def _write_dlq_file(dlq_dir: Path, payload: bytes) -> None:
@@ -333,10 +359,15 @@ class RedisBuffer:
                 raise
 
     def near_full(self) -> bool:
-        pending: Any = self._client.xlen(self._stream)
-        messages: Any = self._client.xlen(self._message_stream)
+        return self._over_limit(self._stream)
+
+    def messages_near_full(self) -> bool:
+        return self._over_limit(self._message_stream)
+
+    def _over_limit(self, stream: str) -> bool:
+        length: Any = self._client.xlen(stream)
         try:
-            depth = int(pending) + int(messages)
+            depth = int(length)
         except (TypeError, ValueError):
             return False
         return depth / max(self._max_len, 1) >= _BACKPRESSURE_PCT

@@ -391,6 +391,26 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server_mod, "_BATCH_MAX_AGE_S", 0.1)
 
 
+def test_messages_without_a_parent_do_not_hold_up_spans(
+    tmp_path: Path, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    buf = MemoryBuffer(capacity=10)
+    s = _Stack(db, buf, tmp_path)  # not started: what is queued stays queued
+    assert s.post("/v1/logs", _logs(project, *"12345678")) == 200
+    assert s.post("/v1/logs", _logs(project, "9")) == 429
+    assert s.post("/v1/traces", _traces(project)) == 200
+    # Few but large messages reach a limit as well, and leave it again.
+    big = MemoryBuffer()
+    monkeypatch.setattr(buffer_mod, "_MESSAGES_MAX_BYTES", 10_000)
+    big.put_messages([_message("p", "t", "x" * 9_000)])
+    taken = big.take_messages()
+    assert big.messages_near_full() and not big.near_full()
+    big.ack_messages([token for token, _ in taken])
+    assert not big.messages_near_full()
+
+
 def test_get_observations_returns_the_latest_versions(
     backend: StorageBackend, project: str
 ) -> None:

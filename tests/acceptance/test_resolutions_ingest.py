@@ -716,7 +716,7 @@ def test_redis_messages_of_a_dead_worker_are_taken_over(
     assert RedisBuffer(redis_url).take_messages() == []
 
 
-def test_message_backlog_counts_towards_backpressure(buffer: IngestBuffer) -> None:
+def test_message_backlog_has_a_limit_of_its_own(buffer: IngestBuffer) -> None:
     small = (
         MemoryBuffer(capacity=10)
         if isinstance(buffer, MemoryBuffer)
@@ -731,11 +731,12 @@ def test_message_backlog_counts_towards_backpressure(buffer: IngestBuffer) -> No
         message="{}",
     )
     small.put_messages([event] * 8)
-    assert small.near_full()
+    assert small.messages_near_full()
+    assert not small.near_full()  # spans the messages wait for still get in
     taken = small.take_messages()
-    assert small.near_full()  # taken, still held in memory
+    assert small.messages_near_full()  # taken, still held in memory
     small.ack_messages([token for token, _ in taken])
-    assert not small.near_full()
+    assert not small.messages_near_full()
 
 
 # --------------------------------------------------------------------------
@@ -848,6 +849,7 @@ def test_connection_failure_dead_letters_the_batch_whole(
 ) -> None:
     monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
     db = DuckDBBackend(":memory:")
+    db.init_schema()
     calls: list[int] = []
 
     def down(events: list[Observation]) -> int:

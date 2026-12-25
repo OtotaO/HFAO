@@ -473,7 +473,7 @@ async def _handle_logs(
     redactor: Redactor,
 ) -> Response:
     identity = await auth.identify(request.headers.get("authorization"))
-    if buffer.near_full():
+    if buffer.near_full() or buffer.messages_near_full():
         return _too_busy()
     body = await _read_body(request, config.ingest_max_body_bytes)
     if isinstance(body, Response):
@@ -538,7 +538,7 @@ async def _handle_logs(
     if foreign and not allowed:
         raise IngestDenied(403, _foreign(denied, identity))
     # No await between here and the puts.
-    if buffer.near_full():
+    if buffer.near_full() or buffer.messages_near_full():
         return _too_busy()
     buffer.put([], [s for _, scs, _ in allowed for s in scs])
     buffer.put_messages([m for _, _, msgs in allowed for m in msgs])
