@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hfao.ingest.body_offload import LocalBodyStore
+from hfao.ingest.buffer import MemoryBuffer
+from hfao.ingest.flush import is_connection_error
 from hfao.ingest.redact import Redactor
+from hfao.ingest.server import IngestWriter
+from hfao.schema.events import Observation
 
 _TWO_THREADS = """
 import random, string, sys, threading
@@ -33,6 +41,19 @@ threads = [threading.Thread(target=work, args=(n,)) for n in range(2)]
 [t.join() for t in threads]
 print("wrong", len(wrong))
 """
+
+_T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def _obs(i: int | str, *, project: str = "p", **fields: Any) -> Observation:
+    defaults: dict[str, Any] = {
+        "trace_id": "t1",
+        "name": "chat",
+        "type": "GENERATION",
+        "start_time": _T0,
+        "ingested_at": _T0,
+    }
+    return Observation(project_id=project, observation_id=f"o{i}", **{**defaults, **fields})
 
 
 # --------------------------------------------------------------------------
@@ -105,3 +126,65 @@ _CC = "[REDACTED:cc]"
 )
 def test_card_numbers_beside_other_digits_are_redacted(text: str, expected: str) -> None:
     assert Redactor().redact_text(text) == expected
+
+
+# --------------------------------------------------------------------------
+# §7.2, Q-44 — dead letters
+# --------------------------------------------------------------------------
+
+
+def test_an_overloaded_clickhouse_is_not_sent_every_row_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dsn = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
+    if not dsn:
+        pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+    import clickhouse_connect
+    import hfao.ingest.server as server_mod
+    from hfao.storage.clickhouse_backend import ClickHouseBackend
+
+    monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    db = f"revb_{uuid.uuid4().hex[:8]}"
+    admin: Any = clickhouse_connect.get_client(dsn=dsn.rsplit("/", 1)[0] + "/default")
+    admin.command(f"CREATE DATABASE {db}")
+    try:
+        ch = ClickHouseBackend(dsn.rsplit("/", 1)[0] + f"/{db}")
+        ch.init_schema()
+        admin.command(f"SYSTEM STOP MERGES {db}.events")
+        admin.command(
+            f"ALTER TABLE {db}.events MODIFY SETTING "
+            "parts_to_throw_insert = 1, parts_to_delay_insert = 0"
+        )
+        ch.write_events([_obs("first")])
+        calls = 0
+        real = ch.write_events
+
+        def counted(events: list[Observation]) -> int:
+            nonlocal calls
+            calls += 1
+            return real(events)
+
+        monkeypatch.setattr(ch, "write_events", counted)
+        buf = MemoryBuffer()
+        writer = IngestWriter(backend=ch, buffer=buf)
+        writer._flush([_obs(i) for i in range(50)], [])  # pyright: ignore[reportPrivateUsage]
+        assert (calls, buf.dlq_size) == (4, 50)
+        ch.close()
+    finally:
+        admin.command(f"DROP DATABASE {db}")
+        admin.close()
+
+
+@pytest.mark.parametrize(
+    ("message", "unavailable"),
+    [
+        ("Code: 252. DB::Exception: Too many parts", True),
+        ("Code: 241. DB::Exception: Memory limit (total) exceeded", True),
+        ("Code: 241. DB::Exception: Memory limit (for query) exceeded", False),
+        ("Code: 27. DB::Exception: Cannot parse input", False),
+    ],
+)
+def test_server_state_errors_are_told_from_row_errors(message: str, unavailable: bool) -> None:
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    assert is_connection_error(DatabaseError(message)) is unavailable

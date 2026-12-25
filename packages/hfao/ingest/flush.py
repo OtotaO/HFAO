@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from collections.abc import Callable
 from typing import TypeVar
@@ -17,17 +18,44 @@ log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+# ClickHouse reports these as a plain ``DatabaseError``. They are about the
+# state of the server, so every part of the batch would be refused as well.
+_SERVER_STATE_CODES = frozenset(
+    {
+        202,  # TOO_MANY_SIMULTANEOUS_QUERIES
+        209,  # SOCKET_TIMEOUT
+        210,  # NETWORK_ERROR
+        236,  # ABORTED (shutting down)
+        242,  # TABLE_IS_READ_ONLY
+        243,  # NOT_ENOUGH_SPACE
+        252,  # TOO_MANY_PARTS
+        319,  # UNKNOWN_STATUS_OF_INSERT
+        999,  # KEEPER_EXCEPTION
+    }
+)
+_MEMORY_LIMIT_EXCEEDED = 241
+_SERVER_CODE = re.compile(r"Code: (\d+)\. DB::")
+
 
 def is_connection_error(exc: BaseException) -> bool:
     """Whether ``exc`` means the backend is unavailable rather than the data bad.
 
     Both drivers use the DB-API name ``OperationalError`` for that (lost
     connection, overload, disk or lock failure). They share no base class, and
-    neither is imported here.
+    neither is imported here. ClickHouse's own overload errors are recognised by
+    their code.
     """
-    return isinstance(exc, OSError) or any(
+    if isinstance(exc, OSError) or any(
         c.__name__ == "OperationalError" for c in type(exc).__mro__
-    )
+    ):
+        return True
+    found = _SERVER_CODE.search(str(exc))
+    if found is None:
+        return False
+    code = int(found.group(1))
+    if code == _MEMORY_LIMIT_EXCEEDED:
+        return "(total)" in str(exc)  # a limit per query may admit a smaller batch
+    return code in _SERVER_STATE_CODES
 
 
 def store_rows(write: Callable[[list[T]], object], rows: list[T]) -> list[T]:
