@@ -66,7 +66,7 @@ _MESSAGE_OVERHEAD_BYTES = 500
 
 # Workers sharing Redis merge messages into stored rows one group at a time.
 # The lock outlives a dead worker by its lifetime, far above a group's duration.
-_MERGE_LOCK = "hfao:messages:lock"
+_MESSAGE_STREAM = "hfao:messages"
 _MERGE_LOCK_LIFETIME_S = 60.0
 _MERGE_LOCK_WAIT_S = 30.0
 
@@ -354,7 +354,7 @@ class RedisBuffer:
         *,
         stream: str = "hfao:ingest",
         dlq_stream: str = _DLQ_STREAM,
-        message_stream: str = "hfao:messages",
+        message_stream: str = _MESSAGE_STREAM,
         group: str = "hfao-writers",
         consumer: str | None = None,
         max_len: int = 1_000_000,
@@ -389,7 +389,7 @@ class RedisBuffer:
         return self._over_limit(self._message_stream)
 
     def merge_lock(self) -> AbstractContextManager[None]:
-        return _redis_merge_lock(self._client)
+        return _redis_merge_lock(self._client, self._message_stream)
 
     def _over_limit(self, stream: str) -> bool:
         length: Any = self._client.xlen(stream)
@@ -611,12 +611,12 @@ class RedisBuffer:
 
 
 @contextmanager
-def _redis_merge_lock(client: Any) -> Iterator[None]:
+def _redis_merge_lock(client: Any, stream: str) -> Iterator[None]:
     import redis  # noqa: PLC0415
 
     errors: Any = redis.RedisError
     lock: Any = client.lock(
-        _MERGE_LOCK,
+        f"{stream}:lock",
         timeout=_MERGE_LOCK_LIFETIME_S,
         blocking_timeout=_MERGE_LOCK_WAIT_S,
         sleep=0.01,
@@ -637,14 +637,14 @@ def _redis_merge_lock(client: Any) -> Iterator[None]:
 
 
 @contextmanager
-def redis_merge_lock(redis_url: str) -> Iterator[None]:
+def redis_merge_lock(redis_url: str, *, stream: str = _MESSAGE_STREAM) -> Iterator[None]:
     """:meth:`IngestBuffer.merge_lock` of the workers behind ``redis_url``."""
     import redis  # noqa: PLC0415
 
     redis_any: Any = redis
     client: Any = redis_any.Redis.from_url(redis_url)
     try:
-        with _redis_merge_lock(client):
+        with _redis_merge_lock(client, stream):
             yield
     finally:
         client.close()

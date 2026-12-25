@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -367,17 +368,17 @@ def backend(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[StorageB
 
 
 @pytest.fixture
-def redis_url() -> Iterator[str]:
+def workers(project: str) -> Iterator[tuple[str, dict[str, str], Any]]:
+    """URL, streams of this test's own (others may use the database) and client."""
     url = os.environ.get("HFAO_TEST_REDIS_URL")
     if not url:
         pytest.skip("HFAO_TEST_REDIS_URL not set")
     import redis
 
     client: Any = redis.Redis.from_url(url)
-    names = ("hfao:ingest", "hfao:messages", "hfao:dlq", "hfao:messages:lock")
-    client.delete(*names)
-    yield url
-    client.delete(*names)
+    streams = {k: f"{project}:{k}" for k in ("stream", "message_stream", "dlq_stream")}
+    yield url, streams, client
+    client.delete(*streams.values())
     client.close()
 
 
@@ -394,13 +395,14 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_slow_merge_does_not_undo_that_of_another_worker(
-    redis_url: str,
+    workers: tuple[str, dict[str, str], Any],
     tmp_path: Path,
     project: str,
     quick: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The write takes longer than the other worker needs to confirm its own."""
+    url, streams, client = workers
     db = DuckDBBackend(":memory:")
     db.init_schema()
     real = db.write_events
@@ -410,8 +412,8 @@ def test_a_slow_merge_does_not_undo_that_of_another_worker(
         return real(events)
 
     with (
-        _Stack(db, RedisBuffer(redis_url), tmp_path) as a,
-        _Stack(db, RedisBuffer(redis_url), tmp_path) as b,
+        _Stack(db, RedisBuffer(url, **streams), tmp_path) as a,
+        _Stack(db, RedisBuffer(url, **streams), tmp_path) as b,
     ):
         real([_obs("x", project=project, trace_id=_TRACE)])
         monkeypatch.setattr(db, "write_events", slow)
@@ -430,17 +432,17 @@ def test_a_slow_merge_does_not_undo_that_of_another_worker(
             [row] = db.get_observations([(project, _TRACE, _SPAN)])
             return [m["content"] for m in json.loads(row.input or "[]")]
 
-        import redis
-
-        client: Any = redis.Redis.from_url(redis_url)
-        _wait(lambda: client.xlen("hfao:messages") == 0, timeout=30)
-        client.close()
+        _wait(lambda: client.xlen(streams["message_stream"]) == 0, timeout=30)
         assert merged() == expected
     db.close()
 
 
-def test_redis_merge_lock_shuts_out_other_workers_and_the_cli(redis_url: str) -> None:
-    a, b = RedisBuffer(redis_url), RedisBuffer(redis_url)
+def test_redis_merge_lock_shuts_out_other_workers_and_the_cli(
+    workers: tuple[str, dict[str, str], Any],
+) -> None:
+    url, streams, _ = workers
+    a, b = RedisBuffer(url, **streams), RedisBuffer(url, **streams)
+    other = partial(buffer_mod.redis_merge_lock, url, stream=streams["message_stream"])
     inside = 0
     most = 0
 
@@ -453,7 +455,7 @@ def test_redis_merge_lock_shuts_out_other_workers_and_the_cli(redis_url: str) ->
                 time.sleep(0.001)
                 inside -= 1
 
-    locks = [a.merge_lock, b.merge_lock, lambda: buffer_mod.redis_merge_lock(redis_url)]
+    locks = [a.merge_lock, b.merge_lock, other]
     threads = [threading.Thread(target=work, args=(lock,)) for lock in locks]
     for t in threads:
         t.start()
