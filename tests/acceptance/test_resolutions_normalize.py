@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import hfao
@@ -27,12 +28,12 @@ from hfao.compute.causal.replay_support import framework_of
 from hfao.compute.causal.static import stage1_static
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
-from hfao.ingest.normalize import normalize
+from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.prices import load_prices
 from hfao.ingest.server import create_app, serve
 from hfao.instrumentations import claude_agent_extra, langgraph_extra, openai_agents_extra
 from hfao.schema.events import Observation
-from hfao.schema.otlp import Span
+from hfao.schema.otlp import Span, SpanEvent
 from hfao.sdk.init import reset_for_testing
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
@@ -590,3 +591,164 @@ def test_framework_extras_import_without_their_sdks() -> None:
         "assert claude_agent_extra.build_hooks()\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# ---- Q-40: MCP _meta -------------------------------------------------------
+
+_REMOTE = f"00-{'1' * 32}-{'2' * 16}-01"
+
+
+def test_mcp_meta_never_overrides_the_spans_own_context() -> None:
+    attrs = {
+        "mcp._meta.traceparent": _REMOTE,
+        "mcp._meta.hfao.session_id": "theirs",
+        "mcp._meta.hfao.project_id": "theirs",
+    }
+    for own in ("session.id", "hfao.session_id", "a2a.context_id"):
+        [obs] = normalize(
+            _span({**attrs, own: "ours"}, parent_span_id="c" * 16), default_project_id="ours"
+        )
+        assert (obs.trace_id, obs.parent_observation_id) == ("a" * 32, "c" * 16)
+        assert (obs.session_id, obs.project_id) == ("ours", "ours")
+        assert obs.metadata == {"mcp._meta.hfao.project_id": "theirs"}
+
+
+@pytest.mark.parametrize(
+    "traceparent",
+    [
+        "00-deadbeef-cafebabe-01",
+        f"00-{'0' * 32}-{'2' * 16}-01",
+        f"00-{'1' * 32}-{'0' * 16}-01",
+        f"ff-{'1' * 32}-{'2' * 16}-01",
+        f"00-{'A' * 32}-{'2' * 16}-01",
+        f"{_REMOTE}-extra",
+        f"{_REMOTE}\n",
+        f"00-{'1' * 32}-{'b' * 16}-01",  # the span itself
+        "",
+        7,
+    ],
+)
+def test_malformed_mcp_traceparent_is_ignored(traceparent: object) -> None:
+    [obs] = normalize(_span({"mcp._meta.traceparent": traceparent}))
+    assert (obs.trace_id, obs.parent_observation_id) == ("a" * 32, None)
+
+
+def test_scores_follow_a_span_into_the_mcp_callers_trace() -> None:
+    def _score(**attributes: str) -> SpanEvent:
+        attrs = {"gen_ai.evaluation.name": "q", "gen_ai.evaluation.score": 1.0, **attributes}
+        return SpanEvent(name="gen_ai.evaluation.result", timestamp=_NOW, attributes=attrs)
+
+    span = _span(
+        {"mcp._meta.traceparent": _REMOTE},
+        events=[
+            _score(),
+            _score(**{"hfao.trace_id": "a" * 32}),
+            _score(**{"hfao.trace_id": "9" * 32}),
+        ],
+    )
+    traces = [s.trace_id for s in normalize_scores(span)]
+    assert traces == ["1" * 32, "1" * 32, "9" * 32]
+
+
+def _lowlevel_server() -> Any:
+    from mcp import types
+    from mcp.server.lowlevel import Server
+
+    server: Any = Server("tools")
+
+    @server.list_tools()
+    async def _list() -> list[types.Tool]:
+        return [types.Tool(name="work", inputSchema={"type": "object"})]
+
+    @server.call_tool()
+    async def _call(name: str, _arguments: dict[str, Any]) -> list[types.TextContent]:
+        return [types.TextContent(type="text", text=_work())]
+
+    return server
+
+
+def _fastmcp_server() -> Any:
+    from fastmcp import FastMCP
+
+    server = FastMCP("tools")
+    server.tool(_work, name="work")
+    return server._mcp_server  # pyright: ignore[reportPrivateUsage]  # what it serves
+
+
+def _work() -> str:
+    with _tracer("server").start_as_current_span("server-side"):
+        return "ok"
+
+
+def _call_tool(server: Any, *metas: dict[str, Any] | None) -> None:
+    """Call the tool once per ``_meta``, over a connection opened beforehand,
+    so the caller's context can reach the server only through ``_meta``."""
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    async def _main() -> None:
+        async with create_connected_server_and_client_session(server) as client:
+            for meta in metas:
+                with (
+                    hfao.session(session_id="caller-session", user_id="alice"),
+                    _tracer("client").start_as_current_span("client-side"),
+                ):
+                    result = await client.call_tool("work", {}, meta=meta)
+                    assert result.content[0].text == "ok"  # type: ignore[union-attr]  # text tool
+
+    asyncio.run(_main())
+
+
+@pytest.mark.parametrize("make_server", [_lowlevel_server, _fastmcp_server])
+def test_mcp_tool_spans_join_the_callers_trace(
+    make_server: Callable[[], Any], exporter: InMemorySpanExporter, tmp_path: Path
+) -> None:
+    ctx = hfao.current_context()
+    assert ctx is not None and ctx.mcp_patched is True
+    _call_tool(make_server(), None)
+    obs = {o.name: o for o in _ingest(exporter, tmp_path)}
+    caller, served = obs["client-side"], obs["server-side"]
+    assert served.trace_id == caller.trace_id
+    if make_server is _lowlevel_server:  # FastMCP may add a span of its own
+        assert served.parent_observation_id == caller.observation_id
+    assert served.session_id == "caller-session"
+    assert served.user_id is None  # the user id never leaves the process
+    assert served.metadata["mcp._meta.hfao.project_id"] == "default"
+
+
+def test_mcp_meta_given_by_the_caller_wins_and_garbage_is_harmless(
+    exporter: InMemorySpanExporter,
+) -> None:
+    _call_tool(
+        _lowlevel_server(),
+        {"traceparent": _REMOTE, "hfao.session_id": "explicit"},
+        {"traceparent": "garbage", "hfao.session_id": 7},
+    )
+    explicit, garbage = [
+        s for s in exporter.get_finished_spans() if s.name == "server-side"
+    ]
+    assert explicit.parent is not None and explicit.parent.span_id == int("2" * 16, 16)
+    assert (explicit.attributes or {})["mcp._meta.hfao.session_id"] == "explicit"
+    assert garbage.parent is None
+    assert "mcp._meta.hfao.session_id" not in (garbage.attributes or {})
+
+
+def test_mcp_patch_defers_to_openinference_and_is_undone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.client.session import ClientSession
+    from mcp.server.lowlevel import Server
+
+    originals = (ClientSession.call_tool, Server.call_tool)
+    reset_for_testing()
+    assert hfao.init(tracer_provider=TracerProvider(), auto_instrument=False).mcp_patched
+    assert ClientSession.call_tool is not originals[0]
+    reset_for_testing()
+    assert (ClientSession.call_tool, Server.call_tool) == originals
+
+    monkeypatch.setitem(
+        sys.modules, "openinference.instrumentation.mcp", ModuleType("installed")
+    )
+    ctx = hfao.init(tracer_provider=TracerProvider(), auto_instrument=False)
+    assert ctx.mcp_patched is False
+    assert (ClientSession.call_tool, Server.call_tool) == originals
+    reset_for_testing()

@@ -3,7 +3,7 @@
 SPEC §12.1. ``hfao.init()`` bootstraps an OpenTelemetry ``TracerProvider``
 with an OTLP/HTTP exporter pointed at ``HFAO_BASE_URL/v1/traces``,
 auto-instruments any installed OpenInference packages, and (fallback)
-patches the ``mcp`` SDK to inject W3C ``traceparent`` into ``_meta`` per §5.4.
+patches the ``mcp`` SDK to carry W3C ``traceparent`` in ``_meta`` per §5.4.
 
 The call is idempotent: a second invocation returns the first
 ``HFAOContext`` without rebuilding the provider. ``reset_for_testing``
@@ -12,10 +12,12 @@ clears the singleton for acceptance tests.
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 from opentelemetry import trace
@@ -27,6 +29,8 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from hfao.config import HFAOConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from hfao.sdk.context import HFAOContext
 
 _logger = logging.getLogger(__name__)
@@ -52,6 +56,8 @@ _state_lock = threading.Lock()
 _initialized: HFAOContext | None = None
 # Provider built by _build_provider (not caller-supplied); shut down on reset.
 _owned_provider: TracerProvider | None = None
+# Undoes the MCP patch while it is applied.
+_unpatch_mcp: Callable[[], None] | None = None
 
 
 def init(
@@ -173,8 +179,11 @@ def tracer_for(name: str) -> trace.Tracer:
 
 def reset_for_testing() -> None:
     """Clear the ``HFAOContext`` singleton. Test-only."""
-    global _initialized, _owned_provider
+    global _initialized, _owned_provider, _unpatch_mcp
     with _state_lock:
+        if _unpatch_mcp is not None:
+            _unpatch_mcp()
+            _unpatch_mcp = None
         if _initialized is not None:
             _uninstrument(_initialized.instrumentors)
         if _owned_provider is not None:
@@ -238,14 +247,12 @@ def _uninstrument(instrumentors: tuple[str, ...]) -> None:
 def _patch_mcp_meta() -> bool:
     """Apply the HFAO MCP ``_meta`` fallback patch (§5.4, §12.1 rule 4).
 
-    Preferred path: ``openinference-instrumentation-mcp`` handles both client
-    inject and server extract. When that package is installed this function
-    is a no-op and returns ``False`` (not patched by HFAO).
-
-    Fallback path: §16 Q-16 defers the HFAO-owned fallback to Week 6, when
-    the §9 MCP server lands and supplies the server-side request handling
-    that ``Server.tool`` extraction relies on. Until then this function is
-    a documented stub that logs a one-shot note.
+    ``openinference-instrumentation-mcp`` does the same job, so when it is
+    installed this is a no-op returning ``False``. Otherwise
+    ``ClientSession.call_tool`` sends the caller's context in ``_meta``, and
+    tool handlers registered through ``Server.call_tool`` (both FastMCP
+    flavours use it) run inside the context they received. Servers built before
+    ``hfao.init()`` keep their unpatched handler.
     """
     try:
         importlib.import_module("openinference.instrumentation.mcp")
@@ -253,14 +260,57 @@ def _patch_mcp_meta() -> bool:
     except ImportError:
         pass
     try:
-        importlib.import_module("mcp")
-    except ImportError:
+        client: Any = importlib.import_module("mcp.client.session").ClientSession
+        server: Any = importlib.import_module("mcp.server.lowlevel").Server
+        request_type: Any = importlib.import_module("mcp.types").CallToolRequest
+        send, register = client.call_tool, server.call_tool
+    except (ImportError, AttributeError) as exc:
+        _logger.debug("hfao.init(): MCP _meta propagation is off: %s", exc)
         return False
-    _logger.info(
-        "hfao.init(): install openinference-instrumentation-mcp for MCP "
-        "context propagation; HFAO fallback patch deferred to Week 6 (see §16 Q-16)"
-    )
-    return False
+    if "meta" not in inspect.signature(send).parameters:
+        _logger.warning(
+            "hfao.init(): this mcp version cannot send _meta with a tool call; "
+            "upgrade mcp or install openinference-instrumentation-mcp"
+        )
+        return False
+
+    from hfao.sdk.context import mcp_client_meta, mcp_server_context
+
+    @functools.wraps(send)
+    async def call_tool(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 — SDK boundary
+        ctx = _initialized
+        if ctx is not None:
+            kwargs["meta"] = mcp_client_meta(kwargs.get("meta"), project=ctx.config.project)
+        return await send(self, *args, **kwargs)
+
+    @functools.wraps(register)
+    def server_call_tool(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 — SDK boundary
+        decorate = register(self, *args, **kwargs)
+
+        def _register(func: Any) -> Any:  # noqa: ANN401 — SDK boundary
+            registered = decorate(func)
+            serve = self.request_handlers[request_type]
+
+            async def _serve(req: Any) -> Any:  # noqa: ANN401 — SDK boundary
+                meta = req.params.meta
+                if _initialized is None or meta is None:
+                    return await serve(req)
+                with mcp_server_context(meta.model_dump()):
+                    return await serve(req)
+
+            self.request_handlers[request_type] = _serve
+            return registered
+
+        return _register
+
+    client.call_tool, server.call_tool = call_tool, server_call_tool
+
+    def _restore() -> None:
+        client.call_tool, server.call_tool = send, register
+
+    global _unpatch_mcp
+    _unpatch_mcp = _restore
+    return True
 
 
 __all__ = ["init", "current_context", "require_context", "reset_for_testing", "tracer_for"]

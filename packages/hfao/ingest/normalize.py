@@ -152,11 +152,14 @@ def normalize_scores(span: Span, *, default_project_id: str = "default") -> list
             or ev_attrs.get("gen_ai.response.model")
             or ev_attrs.get("gen_ai.request.model")
         )
+        named = ev_attrs.get("hfao.trace_id")
         explanation = ev_attrs.get("gen_ai.evaluation.explanation")
         out.append(
             Score(
                 project_id=project_id,
-                trace_id=str(ev_attrs.get("hfao.trace_id") or trace_id),
+                # A score naming its own span's trace follows the span when
+                # that was moved into the caller's trace (Q-40).
+                trace_id=trace_id if named in (None, "", span.trace_id) else str(named),
                 observation_id=str(
                     ev_attrs.get("hfao.observation_id") or observation_id
                 ),
@@ -237,9 +240,30 @@ def _ids(span: Span, *, default_project_id: str) -> tuple[str, str, str]:
         or span.attributes.get("hfao.project_id")
         or default_project_id
     )
-    trace_id = span.trace_id
+    remote = _mcp_remote_parent(span)
+    trace_id = remote[0] if remote else span.trace_id
     observation_id = span.span_id or str(uuid.uuid4())
     return str(project_id), str(trace_id), str(observation_id)
+
+
+# W3C Trace Context: later versions may append fields after the flags.
+_TRACEPARENT_RE = re.compile(
+    r"(?!ff)([0-9a-f]{2})-(?!0{32})([0-9a-f]{32})-(?!0{16})([0-9a-f]{16})-[0-9a-f]{2}(-.*)?"
+)
+
+
+def _mcp_remote_parent(span: Span) -> tuple[str, str] | None:
+    """``(trace_id, parent_id)`` from MCP ``_meta``, for a span with no parent
+    of its own (§5.4, Q-40). A malformed traceparent is ignored."""
+    raw = span.attributes.get("mcp._meta.traceparent")
+    if span.parent_span_id or not isinstance(raw, str):
+        return None
+    m = _TRACEPARENT_RE.fullmatch(raw)
+    if m is None or (m[1] == "00" and m[4]):
+        return None
+    if m[3] == span.span_id:  # a client span recording what it injected
+        return None
+    return m[2], m[3]
 
 
 def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
@@ -257,6 +281,7 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
         or span.resource_attributes.get("hfao.release")
         or span.attributes.get("hfao.release")
     )
+    remote = _mcp_remote_parent(span)
     start = span.start_time
     end = span.end_time
     # Unknown rather than wrong when the clock values make no storable duration
@@ -289,7 +314,7 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
         "project_id": project_id,
         "trace_id": trace_id,
         "observation_id": observation_id,
-        "parent_observation_id": span.parent_span_id,
+        "parent_observation_id": remote[1] if remote else span.parent_span_id,
         "session_id": _to_str_or_none(session_id),
         "user_id": _to_str_or_none(user_id),
         "environment": str(env),
@@ -338,6 +363,7 @@ def _resolve_session_id(
         "gen_ai.conversation.id",
         "a2a.context_id",
         "hfao.session_id",
+        "mcp._meta.hfao.session_id",  # §5.4: a peer's claim, so only a fallback
     ):
         v = attrs.get(key) or resource_attrs.get(key)
         if v:
@@ -346,7 +372,11 @@ def _resolve_session_id(
 
 
 def _extract_metadata(attrs: dict[str, Any]) -> dict[str, str]:
-    """Collect OpenInference ``metadata`` and a few explicit A2A keys."""
+    """Collect OpenInference ``metadata`` and a few explicit A2A / MCP keys.
+
+    The project an MCP peer names is only recorded here: it never decides
+    where the span is stored (Q-40).
+    """
     md: dict[str, str] = {}
     # OpenInference `metadata` attribute can be JSON string or dict.
     raw = attrs.get("metadata")
@@ -361,7 +391,7 @@ def _extract_metadata(attrs: dict[str, Any]) -> dict[str, str]:
     elif isinstance(raw, dict):
         for k, v in cast("dict[Any, Any]", raw).items():
             md[_clean_text(str(k))] = _to_str_or_none(v) or ""
-    for k in ("a2a.task_id", "a2a.agent_card_url"):
+    for k in ("a2a.task_id", "a2a.agent_card_url", "mcp._meta.hfao.project_id"):
         if k in attrs:
             md[k] = _to_str_or_none(attrs[k]) or ""
     return md
