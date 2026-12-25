@@ -9,16 +9,23 @@ The ``backend`` fixture runs a test on DuckDB and, when
 
 from __future__ import annotations
 
+import contextlib
 import os
+import socket
+import ssl
 import threading
+import time
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+from hfao.compute import monitor as monitor_mod
 from hfao.compute.causal import attribute_failure, counterfactual
 from hfao.compute.causal.counterfactual import DeterministicReplayDriver
+from hfao.compute.monitor import http_webhook
 from hfao.config import HFAOConfig
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.storage import StorageBackend
@@ -205,3 +212,87 @@ def test_failed_replay_keeps_only_its_own_verified_edge(
     # o1 is no longer a candidate at all: its old edge is stale.
     backend.write_events([_obs("o1", _hours(13), event_version=2)])
     assert verified(DeterministicReplayDriver(raises_for={"o2"})) == set()
+
+
+# --------------------------------------------------------------------------- #
+# §8.4: one receiver cannot hold the monitor worker, and URLs stay secret
+# --------------------------------------------------------------------------- #
+
+
+class _Server:
+    """Accepts one connection and answers it with ``respond`` in a thread."""
+
+    def __init__(
+        self, respond: Callable[[socket.socket], None], tls: ssl.SSLContext | None = None
+    ) -> None:
+        self._respond = respond
+        self._tls = tls
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self._listener.getsockname()[1]
+        self.gone = threading.Event()  # the client hung up, or the answer is complete
+
+    def __enter__(self) -> _Server:
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._listener.close()
+
+    def _run(self) -> None:
+        with contextlib.suppress(OSError):
+            conn, _ = self._listener.accept()
+            if self._tls is not None:
+                conn = self._tls.wrap_socket(conn, server_side=True)
+            with conn, contextlib.suppress(OSError):
+                conn.recv(65536)
+                self._respond(conn)
+        self.gone.set()
+
+
+def _drip(head: bytes) -> Callable[[socket.socket], None]:
+    def respond(conn: socket.socket) -> None:
+        conn.sendall(head)
+        for _ in range(400):  # 20 s, never more than 0.05 s apart
+            time.sleep(0.05)
+            conn.sendall(b"x")
+
+    return respond
+
+
+@pytest.fixture
+def private_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HFAO_WEBHOOK_ALLOW_PRIVATE", "true")
+
+
+@pytest.mark.usefixtures("private_ok")
+def test_webhook_does_not_wait_for_the_response_body() -> None:
+    with _Server(_drip(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")) as server:
+        start = time.monotonic()
+        assert http_webhook(f"http://127.0.0.1:{server.port}/", {}) == (True, None)
+        assert time.monotonic() - start < 5
+        assert server.gone.wait(5)
+
+
+@pytest.mark.usefixtures("private_ok")
+@pytest.mark.parametrize("tls", [False, True])
+def test_webhook_with_slow_headers_fails_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tls: bool
+) -> None:
+    monkeypatch.setattr(monitor_mod, "_WEBHOOK_TOTAL_TIMEOUT_S", 1.0)
+    context: ssl.SSLContext | None = None
+    if tls:
+        from tests.acceptance.test_resolutions_outbound import (
+            _self_signed,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        cert, key = _self_signed(tmp_path, "localhost")
+        monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+    with _Server(_drip(b"HTTP/1.1 200 OK\r\nX-Slow: "), context) as server:
+        scheme = "https" if tls else "http"
+        start = time.monotonic()
+        result = http_webhook(f"{scheme}://localhost:{server.port}/", {})
+        assert result == (False, "HTTP request failed")
+        assert 0.9 < time.monotonic() - start < 5
+        assert server.gone.wait(5)

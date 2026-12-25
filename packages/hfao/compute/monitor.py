@@ -28,11 +28,14 @@ agent traces to actionable outbound signals.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import re
+import socket
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -336,6 +339,58 @@ class MonitorEvaluation:
     alert: Alert | None
 
 
+# Limits of one webhook delivery: each network operation, and the whole of it.
+_WEBHOOK_OP_TIMEOUT_S = 5.0
+_WEBHOOK_TOTAL_TIMEOUT_S = 10.0
+
+
+class _Cutoff:
+    """Ends a delivery at its deadline by shutting its socket down.
+
+    httpx timeouts restart with every read, so a receiver that sends one byte
+    at a time would otherwise hold the worker for as long as it likes. The
+    socket is learnt from httpx's ``trace`` request extension.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._deadline = time.monotonic() + seconds
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._expired = False
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+
+    def __enter__(self) -> _Cutoff:
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._timer.cancel()
+
+    def remaining(self) -> float:
+        return self._deadline - time.monotonic()
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        if event in ("connection.connect_tcp.complete", "connection.start_tls.complete"):
+            with self._lock:
+                self._sock = info["return_value"].get_extra_info("socket")
+                self._shut()
+
+    def _expire(self) -> None:
+        with self._lock:
+            self._expired = True
+            self._shut()
+
+    def _shut(self) -> None:
+        if self._expired and self._sock is not None:
+            # Already closed, or handed over to TLS (whose handshake has a
+            # total timeout of its own).
+            with contextlib.suppress(OSError):
+                # Not SSLSocket.shutdown, which drops the TLS state the
+                # sending thread is still using.
+                socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+
+
 WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 
 
@@ -352,6 +407,8 @@ def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
     is ``unsupported channel``, a refused destination, ``HTTP <status>``, or
     ``HTTP request failed``: response bodies and exception text are not copied
     into ``delivery_errors``, and one bad channel cannot skip alert recording.
+    The response body is not read, and a delivery that is not answered within
+    ``_WEBHOOK_TOTAL_TIMEOUT_S`` fails, however slowly the receiver sends.
     """
     try:
         target = parse_channel(url)
@@ -361,27 +418,35 @@ def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
     except (OSError, UnicodeError):
         # UnicodeError: an over-long or empty DNS label fails IDNA encoding.
         return False, "HTTP request failed"
-    with httpx.Client(
+    with _Cutoff(_WEBHOOK_TOTAL_TIMEOUT_S) as cutoff, httpx.Client(
         # Built separately so that SSL_CERT_FILE still applies.
         verify=httpx.create_ssl_context(),
         trust_env=False,
-        timeout=5.0,
         follow_redirects=False,
     ) as client:
         for address in addresses:
+            remaining = cutoff.remaining()
+            if remaining <= 0:
+                break
             try:
-                resp = client.post(
+                with client.stream(
+                    "POST",
                     target.copy_with(host=address),
                     json=payload,
                     headers={"Host": target.netloc.decode("ascii")},
-                    extensions={"sni_hostname": target.raw_host.decode("ascii")},
-                )
+                    timeout=min(_WEBHOOK_OP_TIMEOUT_S, remaining),
+                    extensions={
+                        "sni_hostname": target.raw_host.decode("ascii"),
+                        "trace": cutoff.trace,
+                    },
+                ) as resp:
+                    status = resp.status_code
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 continue
             except httpx.HTTPError:
                 break
-            if not 200 <= resp.status_code < 300:
-                return False, f"HTTP {resp.status_code}"
+            if not 200 <= status < 300:
+                return False, f"HTTP {status}"
             return True, None
     return False, "HTTP request failed"
 
