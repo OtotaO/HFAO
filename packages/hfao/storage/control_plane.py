@@ -17,6 +17,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -316,6 +317,22 @@ def _like_escape(value: str) -> str:
     )
 
 
+def _use_wal(con: sqlite3.Connection) -> None:
+    """Switch the file to WAL, waiting for processes that open it as well.
+
+    SQLite reports a lock at once here, without its usual busy timeout.
+    """
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            con.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
 class _PostgresConnection:
     """The part of the ``sqlite3.Connection`` API this module uses, on psycopg 3.
 
@@ -441,7 +458,7 @@ class ControlPlane:
         self._con.execute("PRAGMA foreign_keys = ON")
         # LIKE as in Postgres: project "Demo" is not project "demo".
         self._con.execute("PRAGMA case_sensitive_like = ON")
-        self._con.execute("PRAGMA journal_mode = WAL")
+        _use_wal(self._con)
 
     def close(self) -> None:
         with self._lock:

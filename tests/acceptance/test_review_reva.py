@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import select
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -261,3 +263,71 @@ def test_audit_target_match_is_case_sensitive(control: ControlPlane) -> None:
     assert actor(target_prefix="Demo/p@") is None
     assert actor(target_contains="/p@") == "ann"
     assert actor(target_contains="/P@") is None
+
+
+# --------------------------------------------------------------------------- #
+# §6.1: several processes create the SQLite control plane together
+# --------------------------------------------------------------------------- #
+
+_START = """
+import sys, time
+from hfao.storage.control_plane import ControlPlane
+print("ready", flush=True)
+for dsn in sys.stdin:
+    try:
+        cp = ControlPlane(dsn.strip())
+        cp.init_schema()
+        cp.list_workspaces()
+        cp.close()
+        print("ok", flush=True)
+    except Exception as e:
+        print(repr(e), flush=True)
+"""
+
+
+def test_processes_starting_together_share_a_new_sqlite_file(tmp_path: Path) -> None:
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _START],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    try:
+        answers: set[str] = set()
+        for p in procs:
+            assert p.stdout is not None
+            assert p.stdout.readline() == "ready\n"
+        for i in range(60):
+            for p in procs:
+                assert p.stdin is not None
+                p.stdin.write(f"sqlite:///{tmp_path / f'{i}.db'}\n")
+                p.stdin.flush()
+            for p in procs:
+                assert p.stdout is not None
+                answers.add(p.stdout.readline())
+    finally:
+        for p in procs:
+            p.communicate()
+    assert answers == {"ok\n"}
+
+
+def test_a_locked_sqlite_file_is_waited_for(tmp_path: Path) -> None:
+    """Switching to WAL fails at once on a lock: SQLite skips its busy timeout."""
+    import sqlite3
+
+    path = tmp_path / "cp.db"
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    holder.execute("CREATE TABLE t (x)")
+    holder.execute("BEGIN IMMEDIATE")
+    timer = threading.Timer(0.5, lambda: holder.execute("COMMIT"))
+    timer.start()
+    cp = ControlPlane(f"sqlite:///{path}")
+    mode = cp._con.execute("PRAGMA journal_mode").fetchone()  # noqa: SLF001
+    assert mode is not None
+    assert mode[0] == "wal"
+    cp.close()
+    timer.join()
+    holder.close()
