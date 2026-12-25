@@ -299,3 +299,24 @@ def test_a_large_backlog_is_dead_lettered_in_parts(
     merger.stop()
     letters = [fields[b"payload"] for _, fields in client.xrange(streams["dlq_stream"])]
     assert [len(msgspec.msgpack.decode(x)["messages"]) for x in letters] == [3, 3, 3, 1]
+
+
+def test_few_but_large_messages_fill_the_redis_buffer(
+    workers: tuple[Callable[[], RedisBuffer], dict[str, str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(buffer_mod, "_MESSAGES_MAX_BYTES", 1_000_000)
+    monkeypatch.setattr(buffer_mod, "_MEASURE_INTERVAL_S", 0.05, raising=False)
+    worker, _, _ = workers
+    a, b = worker(), worker()
+    assert not a.messages_near_full()
+    a.put_messages([_message("p", "x" * 300_000)] * 3)
+    assert a.messages_near_full()  # at once,
+    time.sleep(0.1)
+    assert a.messages_near_full() and b.messages_near_full()  # and for all workers
+    assert not a.near_full()  # spans are still accepted
+    taken = b.take_messages()
+    assert b.messages_near_full()
+    b.ack_messages([token for token, _ in taken])
+    time.sleep(0.1)
+    assert not a.messages_near_full() and not b.messages_near_full()

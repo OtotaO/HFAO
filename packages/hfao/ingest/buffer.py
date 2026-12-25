@@ -62,8 +62,9 @@ _DLQ_STREAM = "hfao:dlq"
 _DLQ_RETRY_S = 10.0
 _MESSAGES_PER_TAKE = 10_000
 # A message can be as large as a request body, so a count alone would not bound
-# the memory of the in-process queue.
+# the memory of the queue, nor of the workers, who hold what they have taken.
 _MESSAGES_MAX_BYTES = 256 * 1024 * 1024
+_MEASURE_INTERVAL_S = 1.0
 _MESSAGE_OVERHEAD_BYTES = 500
 
 # Workers sharing Redis merge messages into stored rows one group at a time.
@@ -403,6 +404,8 @@ class RedisBuffer:
         self._max_len = max_len
         self._next_claim = 0.0
         self._next_message_claim = 0.0
+        self._next_measure = 0.0
+        self._message_bytes = 0
         self._inflight: list[bytes] = []
         self._ensure_group(self._stream)
         self._ensure_group(self._message_stream)
@@ -432,6 +435,15 @@ class RedisBuffer:
         return self._over_limit(self._stream)
 
     def messages_near_full(self) -> bool:
+        # Redis walks the whole stream to measure it (4 ms at the limit), so not
+        # for every request; what this process adds in between is counted.
+        now = time.monotonic()
+        if now >= self._next_measure:
+            size: Any = self._client.memory_usage(self._message_stream, samples=0)
+            self._message_bytes = int(size or 0)
+            self._next_measure = now + _MEASURE_INTERVAL_S
+        if self._message_bytes / _MESSAGES_MAX_BYTES >= _BACKPRESSURE_PCT:
+            return True
         return self._over_limit(self._message_stream)
 
     def merge_lock(self) -> AbstractContextManager[StillHeld]:
@@ -548,7 +560,9 @@ class RedisBuffer:
             return
         pipe: Any = self._client.pipeline(transaction=False)
         for m in messages:
-            pipe.xadd(self._message_stream, {"payload": _ENCODER.encode(m)})
+            payload = _ENCODER.encode(m)
+            self._message_bytes += len(payload)
+            pipe.xadd(self._message_stream, {"payload": payload})
         pipe.execute()
 
     def take_messages(self) -> list[tuple[object, MessageEvent]]:
