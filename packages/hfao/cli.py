@@ -1032,8 +1032,6 @@ def retention_set(
     enabled: Annotated[bool, typer.Option(help="Enable retention for this project.")] = True,
 ) -> None:
     """Create or update a project's retention policy (§6.4)."""
-    import sqlite3
-
     from hfao.config import HFAOConfig
     from hfao.storage.control_plane import ControlPlane
 
@@ -1054,13 +1052,6 @@ def retention_set(
             f"{escape(project)!s}:[/red] it does not exist in the control plane."
         )
         raise typer.Exit(code=1) from None
-    except sqlite3.IntegrityError as exc:
-        Console(stderr=True).print(
-            f"[red]Cannot save a retention policy for project "
-            f"{escape(project)!s}:[/red] it does not exist in the control plane "
-            f"({escape(str(exc))})."
-        )
-        raise typer.Exit(code=1) from exc
     finally:
         cp.close()
     Console().print(

@@ -13,9 +13,6 @@
 # HFAO_CLICKHOUSE_DSN uses port 8123 (8443 with clickhouses:// for TLS /
 # ClickHouse Cloud), never the native-protocol port 9000.
 #
-# The Postgres control plane is not implemented yet: ControlPlane accepts
-# SQLite only (SPEC §16 Q-26, pending), so this shape does not start as is.
-#
 # Defaults are dev-grade. For production:
 #   - replace clickhouse-server with ClickHouse Cloud (set HFAO_CLICKHOUSE_DSN)
 #   - replace postgres with managed Postgres (set HFAO_CONTROL_PLANE_DSN)

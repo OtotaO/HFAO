@@ -45,8 +45,8 @@ def backend(tmp_path: Path) -> Iterator[DuckDBBackend]:
 
 
 @pytest.fixture
-def control(tmp_path: Path) -> Iterator[ControlPlane]:
-    c = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def control(control_dsn: str) -> Iterator[ControlPlane]:
+    c = ControlPlane(control_dsn)
     c.init_schema()
     yield c
     c.close()
@@ -178,8 +178,8 @@ def test_control_plane_valid_dsns_still_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(NotImplementedError):
-        ControlPlane("postgresql://u@h/db")
+    with pytest.raises(ValueError, match="Unsupported control-plane DSN"):
+        ControlPlane("mysql://u@h/db")
     ControlPlane("sqlite:///:memory:").close()
     rel = ControlPlane("sqlite:///x.db")
     rel.init_schema()

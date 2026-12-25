@@ -176,9 +176,9 @@ def test_workspace_isolation_in_trace_query(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_pat_revocation_invalidates_immediately(tmp_path: Path) -> None:
+def test_pat_revocation_invalidates_immediately(control_dsn: str) -> None:
     """A revoke must invalidate the token on the very next verify() call."""
-    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+    cp = ControlPlane(control_dsn)
     cp.init_schema()
     ws = cp.create_workspace(slug="acme", name="Acme")
     issued = api_keys.issue(

@@ -35,8 +35,7 @@ images yourself and set image.tag / imageIngest.tag, the pods will not pull.
 
 WARNING: control.dsn is not configured. The cockpit + ingest pods will fail
 to start without a reachable Postgres control plane. Set control.dsn to a
-postgresql:// URI. Note that the Postgres control plane is not implemented
-yet (SPEC §16 Q-26, pending).
+postgresql:// URI.
 {{- end }}
 
 See https://github.com/f8n-ai/hfao#deployment-shapes for the full deployment guide.

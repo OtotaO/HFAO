@@ -255,8 +255,8 @@ def test_readonly_sql_rejects_writes(backend: DuckDBBackend) -> None:
             backend.execute_readonly_sql("p1", bad)
 
 
-def test_control_plane_workspace_project_api_key(tmp_path: Path) -> None:
-    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def test_control_plane_workspace_project_api_key(control_dsn: str) -> None:
+    cp = ControlPlane(control_dsn)
     cp.init_schema()
     ws = cp.create_workspace(slug="acme", name="Acme")
     proj = cp.create_project(workspace_id=ws["id"], slug="demo", name="Demo")
@@ -271,8 +271,8 @@ def test_control_plane_workspace_project_api_key(tmp_path: Path) -> None:
     assert proj["workspace_id"] == ws["id"]
 
 
-def test_control_plane_prompt_versioning_and_labels(tmp_path: Path) -> None:
-    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def test_control_plane_prompt_versioning_and_labels(control_dsn: str) -> None:
+    cp = ControlPlane(control_dsn)
     cp.init_schema()
     ws = cp.create_workspace(slug="acme", name="Acme")
     proj = cp.create_project(workspace_id=ws["id"], slug="demo", name="Demo")
@@ -297,8 +297,8 @@ def test_control_plane_prompt_versioning_and_labels(tmp_path: Path) -> None:
     assert prod is not None and prod["version"] == 1
 
 
-def test_control_plane_dataset_crud(tmp_path: Path) -> None:
-    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def test_control_plane_dataset_crud(control_dsn: str) -> None:
+    cp = ControlPlane(control_dsn)
     cp.init_schema()
     ws = cp.create_workspace(slug="acme", name="Acme")
     proj = cp.create_project(workspace_id=ws["id"], slug="demo", name="Demo")
@@ -322,8 +322,8 @@ def test_control_plane_dataset_crud(tmp_path: Path) -> None:
         cp.add_dataset_item(project_id=proj["id"], dataset_id="ds_nope", input="x")
 
 
-def test_control_plane_annotation_queue_crud(tmp_path: Path) -> None:
-    cp = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def test_control_plane_annotation_queue_crud(control_dsn: str) -> None:
+    cp = ControlPlane(control_dsn)
     cp.init_schema()
     ws = cp.create_workspace(slug="acme", name="Acme")
     proj = cp.create_project(workspace_id=ws["id"], slug="demo", name="Demo")

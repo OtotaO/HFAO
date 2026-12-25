@@ -3,10 +3,9 @@
 SPEC §6.1 (SQLite for single-binary, Postgres for Docker/K8s), §13 (auth),
 §4.1 (prompt/dataset/annotation Structs), Appendix A (HFAO_CONTROL_PLANE_DSN).
 
-SQLite is the default per §6.1. Postgres is referenced via DSN but the v1
-single-binary shape ships with SQLite. When the DSN begins with
-``postgresql://`` the caller must install the optional psycopg dependency;
-this module raises a clear error in that case until Docker/K8s shape lands.
+SQLite is the default per §6.1. A ``postgresql://`` DSN uses psycopg 3, the
+optional extra ``hfao[postgres]`` (§16 Q-26). Both run the same statements
+against the same tables: timestamps are ISO-8601 text, JSON is text.
 """
 
 from __future__ import annotations
@@ -14,13 +13,19 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import psycopg
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -135,9 +140,9 @@ CREATE TABLE IF NOT EXISTS monitors (
     name                TEXT NOT NULL,
     nl_description      TEXT NOT NULL,
     sql_query           TEXT NOT NULL,
-    threshold           REAL NOT NULL,
+    threshold           DOUBLE PRECISION NOT NULL,
     operator            TEXT NOT NULL CHECK (operator IN ('gt','lt','gte','lte','eq')),
-    window              TEXT NOT NULL,
+    "window"            TEXT NOT NULL,   -- reserved word in Postgres
     channels            TEXT NOT NULL DEFAULT '[]',   -- JSON list[str]
     enabled             INTEGER NOT NULL DEFAULT 1,
     created_at          TEXT NOT NULL,
@@ -150,8 +155,8 @@ CREATE TABLE IF NOT EXISTS monitor_alerts (
     project_id          TEXT NOT NULL,
     monitor_id          TEXT NOT NULL,
     fired_at            TEXT NOT NULL,
-    actual_value        REAL NOT NULL,
-    threshold           REAL NOT NULL,
+    actual_value        DOUBLE PRECISION NOT NULL,
+    threshold           DOUBLE PRECISION NOT NULL,
     operator            TEXT NOT NULL,
     message             TEXT NOT NULL,
     channels_notified   TEXT NOT NULL DEFAULT '[]',
@@ -202,7 +207,7 @@ CREATE TABLE IF NOT EXISTS experiment_pairings (
     id                  TEXT PRIMARY KEY,
     experiment_id       TEXT NOT NULL,
     dataset_item_id     TEXT NOT NULL,
-    seed                INTEGER NOT NULL,
+    seed                BIGINT NOT NULL,
     run_ids_by_variant  TEXT NOT NULL DEFAULT '{}'    -- JSON dict[str,str]
 );
 
@@ -212,7 +217,7 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
     variant_id     TEXT NOT NULL,
     pairing_id     TEXT,
     trace_id       TEXT NOT NULL,
-    seed           INTEGER NOT NULL,
+    seed           BIGINT NOT NULL,
     started_at     TEXT NOT NULL,
     PRIMARY KEY (project_id, experiment_id, trace_id)
 );
@@ -227,7 +232,7 @@ CREATE TABLE IF NOT EXISTS experiment_verdicts (
     ci_high_by_variant    TEXT NOT NULL,                -- JSON dict[str,float]
     n_pairings            INTEGER NOT NULL,
     paired_test           TEXT NOT NULL,
-    p_value               REAL,
+    p_value               DOUBLE PRECISION,
     computed_at           TEXT NOT NULL
 );
 
@@ -240,11 +245,11 @@ CREATE TABLE IF NOT EXISTS insights (
     kind            TEXT NOT NULL,
     severity        TEXT NOT NULL CHECK (severity IN ('info','notice','warning','critical')),
     signal_name     TEXT NOT NULL,
-    baseline_value  REAL NOT NULL,
-    current_value   REAL NOT NULL,
+    baseline_value  DOUBLE PRECISION NOT NULL,
+    current_value   DOUBLE PRECISION NOT NULL,
     observed_at     TEXT NOT NULL,
     evidence_sql    TEXT NOT NULL,
-    confidence      REAL NOT NULL,
+    confidence      DOUBLE PRECISION NOT NULL,
     summary         TEXT NOT NULL DEFAULT '',
     trace_id        TEXT,
     metadata        TEXT NOT NULL DEFAULT '{}'    -- JSON dict[str,str]
@@ -278,6 +283,11 @@ CREATE INDEX IF NOT EXISTS subscriptions_by_filter
     ON subscriptions(project_id, match_kind, match_signal_name, enabled);
 """
 
+# Text sorts by byte value, as in SQLite, whatever the database's locale is.
+_POSTGRES_SCHEMA = re.sub(r"\bTEXT\b", 'TEXT COLLATE "C"', _SCHEMA)
+# Key of the advisory lock that serialises write transactions ("hfao" in ASCII).
+_POSTGRES_LOCK = 0x6866616F
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -294,18 +304,90 @@ def _like_escape(value: str) -> str:
     )
 
 
+class _PostgresConnection:
+    """The part of the ``sqlite3.Connection`` API this module uses, on psycopg 3.
+
+    Autocommit like the SQLite connection, so a failed statement never leaves
+    an aborted transaction behind. A dropped connection is replaced: reads are
+    retried, and a write is preceded by a probe instead of being retried,
+    because a write whose connection died may already have been applied.
+    """
+
+    def __init__(self, dsn: str) -> None:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise ImportError(
+                "A postgresql:// control plane needs the psycopg driver: "
+                "pip install 'hfao[postgres]'"
+            ) from exc
+        self._psycopg = psycopg
+        self._dict_row = dict_row
+        self._dsn = dsn
+        self._closed = False
+        self._con = self._connect()
+
+    def _connect(self) -> psycopg.Connection[dict[str, Any]]:
+        # Without client_encoding, text from a SQL_ASCII database is bytes.
+        # No server-side prepared statements: transaction poolers such as
+        # PgBouncer hand each transaction to a different server session.
+        return self._psycopg.Connection[dict[str, Any]].connect(
+            self._dsn,
+            autocommit=True,
+            prepare_threshold=None,
+            row_factory=self._dict_row,
+            client_encoding="utf8",
+        )
+
+    def execute(
+        self, sql: str, params: Sequence[Any] = ()
+    ) -> psycopg.Cursor[dict[str, Any]]:
+        query = sql.replace("%", "%%").replace("?", "%s").encode()
+        status = self._con.info.transaction_status
+        transaction = self._psycopg.pq.TransactionStatus
+        if status in (transaction.INTRANS, transaction.INERROR):
+            return self._con.execute(query, params)
+        if sql.startswith("SELECT"):
+            return self._read(query, params)
+        self._read(b"SELECT 1", ())
+        return self._con.execute(query, params)
+
+    def _read(
+        self, query: bytes, params: Sequence[Any]
+    ) -> psycopg.Cursor[dict[str, Any]]:
+        try:
+            return self._con.execute(query, params)
+        except self._psycopg.OperationalError:
+            if self._closed or not self._con.closed:
+                raise
+            self._con = self._connect()
+            return self._con.execute(query, params)
+
+    def executescript(self, script: str) -> None:
+        self._con.execute(script.encode())
+
+    def close(self) -> None:
+        self._closed = True
+        self._con.close()
+
+
 class ControlPlane:
-    """SQLite-backed control plane.
+    """Control plane on SQLite (``sqlite:///``) or Postgres (``postgresql://``).
 
     Thread-safe via a single RLock around the connection; SQLite connections
     are not safe to share across threads without this.
     """
 
     def __init__(self, dsn: str = "sqlite:///:memory:") -> None:
+        self._lock = threading.RLock()
+        self._con: sqlite3.Connection | _PostgresConnection
+        if dsn.startswith(("postgresql://", "postgres://")):
+            self._con = _PostgresConnection(dsn)
+            return
         if not dsn.startswith("sqlite"):
-            raise NotImplementedError(
-                "Only sqlite:// DSNs are supported in v1 single-binary shape; "
-                "Postgres support ships with the Docker/K8s shape."
+            raise ValueError(
+                "Unsupported control-plane DSN; expected sqlite:///... or postgresql://..."
             )
         prefix = "sqlite:///"
         if not dsn.startswith(prefix) or not dsn[len(prefix) :]:
@@ -314,16 +396,9 @@ class ControlPlane:
                 "sqlite:////absolute/path.db, or sqlite:///:memory:"
             )
         path = dsn[len(prefix) :]
-        if path == ":memory:":
-            self._path: str = ":memory:"
-        else:
-            p = Path(path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            self._path = str(p)
-        self._lock = threading.RLock()
-        self._con = sqlite3.connect(
-            self._path, check_same_thread=False, isolation_level=None
-        )
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._con.row_factory = sqlite3.Row
         self._con.execute("PRAGMA foreign_keys = ON")
         self._con.execute("PRAGMA journal_mode = WAL")
@@ -334,7 +409,41 @@ class ControlPlane:
 
     def init_schema(self) -> None:
         with self._lock:
-            self._con.executescript(_SCHEMA)
+            if isinstance(self._con, sqlite3.Connection):
+                self._con.executescript(_SCHEMA)
+            elif not self._postgres_schema_exists():
+                # Several containers may start at once, and concurrent
+                # CREATE ... IF NOT EXISTS statements can still collide.
+                with self._write_transaction():
+                    self._con.executescript(_POSTGRES_SCHEMA)
+
+    def _postgres_schema_exists(self) -> bool:
+        names = re.findall(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (\w+)", _SCHEMA)
+        row = self._con.execute(
+            "SELECT bool_and(to_regclass(n) IS NOT NULL) AS present "
+            "FROM unnest(?::text[]) AS n",
+            (names,),
+        ).fetchone()
+        return row is not None and bool(row["present"])
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """One transaction at a time across every process, rolled back on error."""
+        with self._lock:
+            if isinstance(self._con, sqlite3.Connection):
+                self._con.execute("BEGIN IMMEDIATE")
+            else:
+                self._con.execute("BEGIN")
+            try:
+                if not isinstance(self._con, sqlite3.Connection):
+                    self._con.execute("SELECT pg_advisory_xact_lock(?)", (_POSTGRES_LOCK,))
+                yield
+                self._con.execute("COMMIT")
+            except BaseException:
+                # The first error is the one to report, not a failed rollback.
+                with suppress(Exception):
+                    self._con.execute("ROLLBACK")
+                raise
 
     # ---- workspaces ----
 
@@ -414,7 +523,7 @@ class ControlPlane:
     def project_ids(self) -> set[str]:
         with self._lock:
             rows = self._con.execute("SELECT id FROM projects").fetchall()
-        return {str(r[0]) for r in rows}
+        return {str(r["id"]) for r in rows}
 
     def list_projects(self, workspace_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -491,7 +600,7 @@ class ControlPlane:
         created_by: str,
         commit_message: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._write_transaction():
             row = self._con.execute(
                 "SELECT COALESCE(MAX(version), 0) AS v FROM prompt_versions "
                 "WHERE project_id = ? AND name = ?",
@@ -742,6 +851,7 @@ class ControlPlane:
         if status is not None:
             sql += " AND status = ?"
             params.append(status)
+        sql += " ORDER BY trace_id, observation_id"
         with self._lock:
             rows = self._con.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
@@ -783,7 +893,7 @@ class ControlPlane:
         with self._lock:
             self._con.execute(
                 "INSERT INTO monitors (project_id, id, name, nl_description, "
-                "sql_query, threshold, operator, window, channels, enabled, "
+                "sql_query, threshold, operator, \"window\", channels, enabled, "
                 "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     project_id,
@@ -1164,9 +1274,12 @@ class ControlPlane:
     ) -> dict[str, Any]:
         with self._lock:
             self._con.execute(
-                "INSERT OR REPLACE INTO experiment_runs (project_id, experiment_id, "
+                "INSERT INTO experiment_runs (project_id, experiment_id, "
                 "variant_id, pairing_id, trace_id, seed, started_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (project_id, experiment_id, trace_id) DO UPDATE SET "
+                "variant_id = excluded.variant_id, pairing_id = excluded.pairing_id, "
+                "seed = excluded.seed, started_at = excluded.started_at",
                 (
                     project_id,
                     experiment_id,
@@ -1451,10 +1564,11 @@ class ControlPlane:
             params.append(match_kind)
         if match_signal_name is not None:
             sql += (
-                " AND (match_signal_name = ?"
-                " OR match_signal_name GLOB '*[[*?]*')"  # holds a glob character
+                " AND (match_signal_name = ? OR match_signal_name LIKE ?"
+                " OR match_signal_name LIKE ? OR match_signal_name LIKE ?)"
             )
-            params.append(match_signal_name)
+            # The exact name, or a pattern that holds a glob character.
+            params.extend([match_signal_name, "%*%", "%?%", "%[%"])
         sql += " ORDER BY created_at"
         with self._lock:
             rows = [dict(r) for r in self._con.execute(sql, params).fetchall()]

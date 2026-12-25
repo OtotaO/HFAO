@@ -47,8 +47,7 @@ hot:
   # for TLS / ClickHouse Cloud. Not the native-protocol port 9000.
   clickhouseDsn: ""   # e.g. clickhouse://user:pass@clickhouse:8123/hfao
 
-# Control plane DSN — managed Postgres per §6.1. Not implemented yet:
-# ControlPlane accepts SQLite only (SPEC §16 Q-26, pending).
+# Control plane DSN — managed Postgres per §6.1.
 control:
   dsn: ""             # e.g. postgresql://hfao:hfao@postgres:5432/hfao_control
 
