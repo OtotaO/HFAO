@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import IO, Any, Protocol, runtime_checkable
 
 import msgspec
 import zstandard
@@ -153,7 +153,7 @@ def read_body_start(uri: str, max_bytes: int) -> tuple[str, bool]:
             chunk = reader.read(max_bytes + 1 - len(data))
             if not chunk:
                 # The decompressor takes a truncated file for a short body.
-                if (size := _body_size(path)) is not None and size != len(data):
+                if (size := _body_size(f)) is not None and size != len(data):
                     raise ValueError(f"stored body is truncated: {uri}")
                 return data.decode("utf-8"), True
             data += chunk
@@ -166,9 +166,14 @@ def stream_body(uri: str) -> tuple[int | None, Iterator[bytes]]:
 
     Raises one of :data:`BODY_READ_ERRORS` at once if there is no body there.
     """
-    path = _local_path(uri)
-    size = _body_size(path)
-    f = path.open("rb")
+    # One open file throughout: the path may name another body a moment later.
+    f = _local_path(uri).open("rb")
+    try:
+        size = _body_size(f)
+        f.seek(0)
+    except BaseException:
+        f.close()
+        raise
 
     def chunks() -> Iterator[bytes]:
         with f, zstandard.ZstdDecompressor().stream_reader(f) as reader:
@@ -210,7 +215,8 @@ def read_back(
             if body or not ref:
                 continue
             try:
-                size = _body_size(_local_path(ref))
+                with _local_path(ref).open("rb") as f:
+                    size = _body_size(f)
             except BODY_READ_ERRORS:
                 filled.setdefault(i, {})[f"{field}_note"] = BODY_UNREADABLE
                 continue
@@ -238,10 +244,13 @@ def _with(obs: Observation, changes: dict[str, str]) -> Observation:
     return ReadBackObservation(**fields)
 
 
-def _body_size(path: Path) -> int | None:
-    """The size of a stored body once decompressed, from the start of its file."""
-    with path.open("rb") as f:
-        size = zstandard.get_frame_parameters(f.read(_FRAME_HEADER_BYTES)).content_size
+def _body_size(f: IO[bytes]) -> int | None:
+    """The size of a stored body once decompressed, from the start of its file.
+
+    Moves the position of ``f``.
+    """
+    f.seek(0)
+    size = zstandard.get_frame_parameters(f.read(_FRAME_HEADER_BYTES)).content_size
     return None if size == zstandard.CONTENTSIZE_UNKNOWN else size
 
 

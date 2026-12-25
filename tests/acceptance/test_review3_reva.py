@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
 from hfao.compute.anomaly import AnomalyWorker, SignalProbe
 from hfao.compute.worker import WorkerSet
 from hfao.config import HFAOConfig
+from hfao.ingest.body_offload import LocalBodyStore, read_body_start, stream_body
 from hfao.schema.events import Observation
 from hfao.storage import QueryCancelledError
 from hfao.storage.control_plane import ControlPlane
@@ -121,3 +123,44 @@ def test_an_error_of_a_query_is_not_taken_for_a_cancellation(db: DuckDBBackend) 
     with pytest.raises(duckdb.Error) as e:
         db.execute_readonly_sql("p1", "SELECT nothing FROM events")
     assert not isinstance(e.value, QueryCancelledError)
+
+
+# --------------------------------------------------------------------------- #
+# §6.6, Q-23, Q-60: a body that is replaced while it is read
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(("before", "after"), [(70_000, 120_000), (120_000, 70_000)])
+@pytest.mark.parametrize("reader", ["stream", "start"])
+def test_a_body_replaced_while_it_is_read_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, before: int, after: int
+) -> None:
+    store = LocalBodyStore(tmp_path)
+
+    def put(body: str) -> str:
+        return store.put(
+            project_id="p", trace_id="t", observation_id="o", field="input", body=body
+        )
+
+    ref = put("a" * before)
+    real: Callable[..., Any] = Path.open
+    opened = 0
+
+    def open_then_replace(path: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal opened
+        f = real(path, *args, **kwargs)
+        if path.name == "o.input.json.zst":
+            opened += 1
+            put("b" * after)
+        return f
+
+    monkeypatch.setattr(Path, "open", open_then_replace)
+    if reader == "stream":
+        size, chunks = stream_body(ref)
+        body = b"".join(chunks).decode()
+        assert size == len(body)
+    else:
+        body, complete = read_body_start(ref, 1_000_000)
+        assert complete
+    assert opened
+    assert body in ("a" * before, "b" * after)
