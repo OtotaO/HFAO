@@ -11,6 +11,7 @@ monitors           60 s      evaluates each monitor that is due
 anomaly            5 min     looks for insights nobody asked for
 retention          daily     purges per stored policy; first pass at start
 causal attribution 60 s      explains recent failing traces
+projects           60 s      registers new projects while ingest is open (Q-57)
 =================  ========  ==================================================
 
 Run one set per deployment: a second one would send every alert twice.
@@ -63,6 +64,9 @@ CAUSAL_BATCH = 10
 # again) while it still counts as recent.
 _TRIED_MAX = 20_000
 _MAX_ATTEMPTS = 3
+PROJECTS_INTERVAL_S = 60
+# New projects per tick: each is a transaction on the control plane.
+PROJECTS_BATCH = 500
 
 
 class JudgeLimitError(RuntimeError):
@@ -207,6 +211,40 @@ class CausalAttributionWorker(PeriodicWorker):
         return count_requests(judge, self._budget.spend)
 
 
+class ProjectRegistrar(PeriodicWorker):
+    """Gives projects that exist only in events a control-plane row (Q-57).
+
+    Only while ingest is open: without a live API key a client may write to any
+    project id, and the workers see registered projects only. The rows go to the
+    ``default`` workspace. Issuing a key ends this.
+    """
+
+    def __init__(self, backend: StorageBackend, control: ControlPlane) -> None:
+        super().__init__(name="hfao-projects", interval_s=PROJECTS_INTERVAL_S)
+        self._backend = backend
+        self._control = control
+        # Ids the control plane cannot store (NUL or excessive length in
+        # Postgres). An empty id names no project.
+        self._refused = {""}
+
+    def tick(self) -> None:
+        if self._control.has_live_api_key():
+            return
+        new = self._backend.project_ids() - self._control.project_ids() - self._refused
+        for project_id in sorted(new)[:PROJECTS_BATCH]:
+            if self._stop.is_set():
+                return
+            try:
+                self._control.ensure_project(project_id)
+            except Exception as e:  # noqa: BLE001 — the other projects still count
+                # Raises if the control plane itself is the problem.
+                self._control.project_ids()
+                self._refused.add(project_id)
+                log.warning("cannot register project %.100r: %s", project_id, e)
+            else:
+                log.info("registered project %.100r, found in events", project_id)
+
+
 class WorkerSet:
     """The Q-28 workers over one backend and one control plane.
 
@@ -225,6 +263,7 @@ class WorkerSet:
     ) -> None:
         self._control = control
         self._config = config
+        self._registrar = ProjectRegistrar(backend, control)
         router = InsightRouter(control)
         self._workers: list[PeriodicWorker] = [
             CostRollupWorker(backend),
@@ -241,10 +280,16 @@ class WorkerSet:
             ),
             RetentionWorker(backend, control, bodies_root=bodies_root),
             CausalAttributionWorker(backend, control, config),
+            self._registrar,
         ]
 
     def start(self) -> None:
         self._control.ensure_project(self._config.project)
+        try:
+            # Before the others start: some of them do not look again for a day.
+            self._registrar.tick()
+        except Exception:  # noqa: BLE001 — it is repeated every minute
+            log.exception("looking for projects in events failed; will retry")
         limit = self._config.auto_judge_daily_limit
         judge = select_usable_judge(self._config) if limit > 0 else None
         for worker in self._workers:

@@ -112,7 +112,9 @@ class StorageBackend(Protocol):
 
     def get_scores(self, project_id: str, trace_id: str) -> list[Score]: ...
 
-    def project_ids(self) -> set[str]: ...
+    def project_ids(self) -> set[str]:
+        """Every project with stored events, registered or not."""
+        ...
 
     def purge_old(self, project_id: str, *, before: datetime) -> dict[str, int]:
         """Delete rows from events / scores / causal_edges where the row's

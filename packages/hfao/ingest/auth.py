@@ -130,11 +130,7 @@ class IngestAuth:
         with self._lookup():
             control = self._connect()
             try:
-                required = control is not None and any(
-                    key["revoked_at"] is None
-                    for ws in control.list_workspaces()
-                    for key in control.list_api_keys(ws["id"])
-                )
+                required = control is not None and control.has_live_api_key()
             except Exception as e:  # noqa: BLE001 — any failure must fail closed
                 raise self._unreachable(e) from e
         self._required = (started + CACHE_TTL_S, required)

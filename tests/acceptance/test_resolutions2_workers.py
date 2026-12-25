@@ -11,6 +11,7 @@ import http.server
 import os
 import random
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
@@ -27,7 +28,14 @@ from hfao.compute.causal.judge import (
     OpenAIJudge,
     count_requests,
 )
-from hfao.compute.worker import CausalAttributionWorker, JudgeBudget, JudgeLimitError
+from hfao.compute.monitor import create_monitor
+from hfao.compute.worker import (
+    CausalAttributionWorker,
+    JudgeBudget,
+    JudgeLimitError,
+    ProjectRegistrar,
+    WorkerSet,
+)
 from hfao.config import HFAOConfig
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.storage import StorageBackend
@@ -525,3 +533,101 @@ def test_clickhouse_history_from_before_is_kept() -> None:
         b.purge_old("p1", before=_hour(48))
         assert _costs(b) == want
     b.close()
+
+
+# --------------------------------------------------------------------------- #
+# Q-57: projects that exist only in events
+# --------------------------------------------------------------------------- #
+
+
+def _wait(check: Callable[[], Any], timeout: float = 20.0) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        got = check()
+        if got:
+            return got
+        time.sleep(0.02)
+    raise AssertionError("condition not reached in time")
+
+
+def test_projects_in_events_are_registered_while_no_key_exists(
+    backend: StorageBackend, control: ControlPlane
+) -> None:
+    registrar = ProjectRegistrar(backend, control)
+    registrar.tick()
+    assert control.project_ids() == set()
+    backend.write_events([_obs("a", project_id="found"), _obs("a", project_id="org/app")])
+    registrar.tick()
+    registrar.tick()
+    [workspace] = control.list_workspaces()
+    assert workspace["slug"] == "default"
+    assert {p["id"] for p in control.list_projects(workspace["id"])} == {"found", "org/app"}
+
+    _, key = control.issue_api_key(workspace_id=workspace["id"], role="owner", name="k")
+    backend.write_events([_obs("a", project_id="later")])
+    registrar.tick()
+    assert "later" not in control.project_ids()
+    # Ingest is open again without a live key.
+    control.revoke_api_key(key["id"])
+    registrar.tick()
+    assert "later" in control.project_ids()
+
+
+def test_odd_project_ids_do_not_stop_the_others(
+    backend: StorageBackend, control: ControlPlane, caplog: pytest.LogCaptureFixture
+) -> None:
+    rng = random.Random(1)
+    long = "".join(rng.choice("abcdefghijklmnop0123456789") for _ in range(20_000))
+    odd = ["", "a\0b", long, "../x", "a'b\\", "%s", "\u00e9\U0001f600", "z"]
+    backend.write_events([_obs("a", project_id=p) for p in odd])
+    registrar = ProjectRegistrar(backend, control)
+    for _ in range(3):
+        registrar.tick()
+    known = control.project_ids()
+    assert set(odd[3:]) <= known
+    assert "" not in known
+    refused = {"a\0b", long} - known
+    assert caplog.text.count("cannot register project") == len(refused)
+
+
+def test_the_worker_set_serves_a_project_that_only_has_events(
+    duck: DuckDBBackend, sqlite: ControlPlane
+) -> None:
+    for project in ("only-events", "a\0b", "x" * 5000):
+        duck.write_events(_failing("t1", project))
+    workers = WorkerSet(duck, sqlite, HFAOConfig(auto_judge_daily_limit=0))
+    workers.start()
+    try:
+        # Its first pass already covers the project.
+        _wait(lambda: duck.get_causal_edges("only-events", "t1"))
+        create_monitor(
+            sqlite, project_id="only-events", name="m", nl_description="x",
+            threshold=0, operator="gt", window="1h",
+        )
+        sqlite.upsert_retention_policy(project_id="only-events")
+    finally:
+        workers.stop()
+
+
+def test_a_control_plane_failure_refuses_no_project(
+    duck: DuckDBBackend, sqlite: ControlPlane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    duck.write_events([_obs("a")])
+    registrar = ProjectRegistrar(duck, sqlite)
+
+    def down(*_: Any) -> Any:
+        raise OSError("database is down")
+
+    with monkeypatch.context() as m:
+        real, calls = sqlite.project_ids, [0]
+
+        def once() -> set[str]:
+            calls[0] += 1
+            return real() if calls[0] == 1 else down()
+
+        m.setattr(sqlite, "ensure_project", down)
+        m.setattr(sqlite, "project_ids", once)
+        with pytest.raises(OSError):
+            registrar.tick()
+    registrar.tick()
+    assert sqlite.project_ids() == {"p1"}

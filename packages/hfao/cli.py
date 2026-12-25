@@ -562,7 +562,8 @@ def worker() -> None:
     Cost rollup (60 s), monitors (60 s), anomaly detection (5 min), retention
     (daily, first pass at start) and causal attribution of failing traces
     (60 s), for every project of the control plane and the configured default
-    project. Run one per deployment. With DuckDB, `hfao up` runs them instead.
+    project, and for every project with events while no API key exists. Run
+    one per deployment. With DuckDB, `hfao up` runs them instead.
     """
     from hfao.compute.worker import WorkerSet
     from hfao.storage.control_plane import ControlPlane

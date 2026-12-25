@@ -657,6 +657,14 @@ class ControlPlane:
                 (_now(), key_id),
             )
 
+    def has_live_api_key(self) -> bool:
+        """Whether any key is not revoked. Until then ingest is open (Q-22)."""
+        return any(
+            key["revoked_at"] is None
+            for ws in self.list_workspaces()
+            for key in self.list_api_keys(ws["id"])
+        )
+
     def list_api_keys(self, workspace_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._con.execute(
