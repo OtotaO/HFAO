@@ -1530,7 +1530,7 @@ class RedactionConfig(Struct):
 - Docker shape: write to local MinIO bucket `s3://hfao-bodies/{project_id}/...`.
 - K8s shape: write to configured S3/R2/HF Bucket.
 
-`input_ref`/`output_ref` stores the URI. The cockpit and console fetch on-demand with a 1MB cap; longer bodies stream.
+`input_ref`/`output_ref` stores the URI. The cockpit and console fetch on-demand with a 1MB cap; longer bodies are offered as a download. Causal attribution and the MCP trace tools read bodies back with the same cap per trace and mark what was cut (Q-60).
 
 ### 6.7 §6 acceptance criteria
 
@@ -2520,6 +2520,19 @@ Three milestones, each ends with a tagged release.
 - **Q-46 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* gives the documented variable a meaning.
 - **Q-47 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* matches what hive-partition readers decode.
 - **Q-48 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* the name is the SDK's only identifier.
+- **Q-49 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_ADMIN_USER` and `HFAO_ADMIN_PASSWORD_FILE` (optional, unset) join Appendix A. *Rationale:* a fresh install must be able to start without opening the cockpit to strangers.
+- **Q-50 resolved (2026-12-25)** — Greenlight as proposed; `hfao[space]` is an optional extra. *Rationale:* only the Space's owner is known without a membership model.
+- **Q-51 resolved (2026-12-25)** — Greenlight as proposed; `hfao[judge]` is an optional extra. *Rationale:* the default judge must work in the shipped images.
+- **Q-52 resolved (2026-12-25)** — Greenlight as proposed; `HFAO_AUTO_JUDGE_DAILY_LIMIT` (default `200`) joins Appendix A. *Rationale:* spending that nobody asked for needs a ceiling.
+- **Q-53 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a late event is a cost that occurred.
+- **Q-54 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* the reported total is the only evidence of which convention a client follows.
+- **Q-55 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* no good row is lost to save time.
+- **Q-56 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* describes what already works, and keeps system messages.
+- **Q-57 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* local use without keys gets the same features.
+- **Q-58 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a retryable answer beats a hanging request.
+- **Q-59 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a duplicate alert is better than none.
+- **Q-60 resolved (2026-12-25)** — Greenlight as proposed; §6.6 is amended with this entry. *Rationale:* the largest calls must not be the ones without evidence.
+- **Q-61 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* backpressure must start before Redis runs out of memory.
 
 ### 16.2 Q-10a draft — Experiment schema proposal block
 
@@ -2718,6 +2731,12 @@ HFAO\_REDACTION\_PROFILE default: standard                (off | standard | stri
 HFAO\_WEBHOOK\_ALLOW\_PRIVATE default: false             (Q-33)
 
 HFAO\_PRICES\_PATH       optional                        (JSON price file, Q-43)
+
+HFAO\_ADMIN\_USER         optional                        (first owner, Q-49)
+
+HFAO\_ADMIN\_PASSWORD\_FILE optional                     (file with that owner's password, Q-49)
+
+HFAO\_AUTO\_JUDGE\_DAILY\_LIMIT default: 200             (calls per day and process; 0 is off, Q-52)
 
 OTEL\_SEMCONV\_STABILITY\_OPT\_IN  recommended: gen\_ai\_latest\_experimental
 
