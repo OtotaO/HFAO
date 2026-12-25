@@ -126,10 +126,31 @@ def backend(request: pytest.FixtureRequest) -> Iterator[StorageBackend]:
     b.close()
 
 
+@pytest.fixture
+def worker(project: str) -> Iterator[Callable[[], RedisBuffer]]:
+    """Makes the buffer of a worker, on streams of this test's own."""
+    url = os.environ.get("HFAO_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("HFAO_TEST_REDIS_URL not set")
+    import redis
+
+    streams = {k: f"{project}:{k}" for k in ("stream", "message_stream", "dlq_stream")}
+    yield partial(RedisBuffer, url, **streams)
+    client: Any = redis.Redis.from_url(url)
+    client.delete(*streams.values(), f"{streams['message_stream']}:lock")
+    client.close()
+
+
+def _waiting(buf: RedisBuffer) -> tuple[int, int]:
+    """Entries in the span and in the message stream."""
+    client = buf._client  # pyright: ignore[reportPrivateUsage]
+    return client.xlen(buf._stream), client.xlen(buf._message_stream)  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.fixture(params=["memory", "redis"])
 def buffer(request: pytest.FixtureRequest) -> IngestBuffer:
     if request.param == "redis":
-        return RedisBuffer(request.getfixturevalue("redis_url"))
+        return request.getfixturevalue("worker")()
     return MemoryBuffer()
 
 
@@ -554,8 +575,7 @@ def test_ingest_goes_on_when_redis_comes_back(
             return sorted(o.observation_id for o in rows if o.input and "hi" in o.input)
 
         _wait(lambda: merged() == spans)
-        client = buf._client  # pyright: ignore[reportPrivateUsage]
-        _wait(lambda: client.xlen("hfao:ingest") == client.xlen("hfao:messages") == 0)
+        _wait(lambda: _waiting(buf) == (0, 0))
     assert buf.dlq_size == 0
     assert len(db.get_trace(project, "a" * 32)) == len(spans)
     reported = [r.getMessage() for r in caplog.records if "answer" in r.getMessage()]
@@ -605,7 +625,7 @@ def lose_reply(monkeypatch: pytest.MonkeyPatch) -> Callable[[RedisBuffer, str], 
 
 
 def test_a_span_sent_again_after_a_lost_reply_is_stored_once(
-    redis_url: str,
+    worker: Callable[[], RedisBuffer],
     lose_reply: Callable[[RedisBuffer, str], None],
     short_timeouts: None,
     quick: None,
@@ -613,7 +633,7 @@ def test_a_span_sent_again_after_a_lost_reply_is_stored_once(
     project: str,
 ) -> None:
     db = _duckdb()
-    buf = RedisBuffer(redis_url)
+    buf = worker()
     s = _Stack(db, buf, tmp_path)  # not running yet, so that both copies wait
     for path, body, command in [
         ("/v1/traces", _trace(project), "xadd"),
@@ -623,18 +643,19 @@ def test_a_span_sent_again_after_a_lost_reply_is_stored_once(
         assert s.post(path, body) == 503
         time.sleep(_TIMEOUT_S + 0.4)
         assert s.post(path, body) == 200
-    client = buf._client  # pyright: ignore[reportPrivateUsage]
-    assert (client.xlen("hfao:ingest"), client.xlen("hfao:messages")) == (2, 4)
+    assert _waiting(buf) == (2, 4)
     with s:
-        _wait(lambda: client.xlen("hfao:ingest") == client.xlen("hfao:messages") == 0)
+        _wait(lambda: _waiting(buf) == (0, 0))
         assert len(db.get_trace(project, "a" * 32)) == 1
         assert [m["content"] for m in s.input(project)] == ["hi", "4 degrees"]
 
 
 def test_entries_are_delivered_again_when_a_reply_was_lost(
-    redis_url: str, lose_reply: Callable[[RedisBuffer, str], None], short_timeouts: None
+    worker: Callable[[], RedisBuffer],
+    lose_reply: Callable[[RedisBuffer, str], None],
+    short_timeouts: None,
 ) -> None:
-    buf = RedisBuffer(redis_url)
+    buf = worker()
     buf.put_messages([_MSG])
     lose_reply(buf, "xreadgroup")
     with pytest.raises(BufferUnavailableError):
@@ -653,16 +674,16 @@ def test_entries_are_delivered_again_when_a_reply_was_lost(
         buf.ack_messages([held[0][0]])
     buf.ack_messages([held[0][0], more[0][0]])
     assert buf.take_messages() == []
-    assert buf._client.xlen("hfao:messages") == 0  # pyright: ignore[reportPrivateUsage]
+    assert _waiting(buf) == (0, 0)
 
 
 def test_a_failed_acknowledgement_leaves_nothing_behind(
-    redis_url: str, short_timeouts: None, monkeypatch: pytest.MonkeyPatch
+    worker: Callable[[], RedisBuffer], short_timeouts: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An entry acknowledged but not deleted would fill the stream for good."""
     import redis
 
-    buf = RedisBuffer(redis_url)
+    buf = worker()
     [obs] = normalize(Span(trace_id="t", span_id="s", name="x", start_time=_T0))
     buf.put([obs], [])
     buf.put_messages([_MSG])
@@ -683,12 +704,11 @@ def test_a_failed_acknowledgement_leaves_nothing_behind(
     buf.commit()
     [(token, _)] = buf.take_messages()
     buf.ack_messages([token])
-    client = buf._client  # pyright: ignore[reportPrivateUsage]
-    assert (client.xlen("hfao:ingest"), client.xlen("hfao:messages")) == (0, 0)
+    assert _waiting(buf) == (0, 0)
 
 
 def test_a_batch_that_cannot_get_the_merge_lock_waits_for_redis(
-    redis_url: str,
+    worker: Callable[[], RedisBuffer],
     short_timeouts: None,
     quick: None,
     tmp_path: Path,
@@ -697,7 +717,7 @@ def test_a_batch_that_cannot_get_the_merge_lock_waits_for_redis(
 ) -> None:
     """Its rows are fine, so they do not belong in the dead letters."""
     db = _duckdb()
-    buf = RedisBuffer(redis_url)
+    buf = worker()
     real = buf.merge_lock
     tries = threading.Semaphore(0)
 
@@ -718,3 +738,77 @@ def test_a_batch_that_cannot_get_the_merge_lock_waits_for_redis(
         )
         _wait(lambda: db.get_trace(project, "a" * 32)[0].model == "second")
     assert buf.dlq_size == 0
+
+
+# --------------------------------------------------------------------------
+# Q-61 — size limit of the Redis buffer
+# --------------------------------------------------------------------------
+
+
+def test_each_redis_stream_may_hold_256_mib() -> None:
+    limits = (buffer_mod._SPANS_MAX_BYTES, buffer_mod._MESSAGES_MAX_BYTES)  # pyright: ignore[reportPrivateUsage]
+    assert limits == (256 * 1024 * 1024,) * 2
+    assert buffer_mod._BACKPRESSURE_PCT == 0.8  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("full", ["spans", "messages"])
+def test_a_full_stream_answers_429_on_every_worker_until_it_is_worked_off(
+    worker: Callable[[], RedisBuffer],
+    tmp_path: Path,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    full: str,
+) -> None:
+    monkeypatch.setattr(buffer_mod, f"_{full.upper()}_MAX_BYTES", 10_000)
+    a, b = worker(), worker()
+    on_a, on_b = (_Stack(_duckdb(), buf, tmp_path) for buf in (a, b))
+    if full == "spans":
+        send = partial(
+            on_a.post, "/v1/traces", _trace(project, **{"gen_ai.input.messages": "x" * 1_900})
+        )
+        expected = {"/v1/traces": 429, "/v1/logs": 429}
+    else:
+        send = partial(
+            on_a.post, "/v1/logs", _logs(project, (0, "user.message", {"content": "x" * 1_900}))
+        )
+        expected = {"/v1/traces": 200, "/v1/logs": 429}
+
+    # What a worker adds itself counts at once, before the next measurement.
+    statuses = [send() for _ in range(6)]
+    assert statuses[:3] == [200] * 3 and statuses[-1] == 429
+    probes = {"/v1/traces": _trace(project), "/v1/logs": _logs(project, _USER)}
+
+    def answers(s: _Stack) -> dict[str, int]:
+        return {path: s.post(path, body) for path, body in probes.items()}
+
+    monkeypatch.setattr(buffer_mod, "_MEASURE_INTERVAL_S", 0.0)
+    a._next_measure.clear()  # pyright: ignore[reportPrivateUsage]
+    assert answers(on_a) == answers(on_b) == expected
+    # Entries read but not acknowledged still take up the memory.
+    if full == "spans":
+        assert b.drain(0.1)[0]
+        assert answers(on_a) == answers(on_b) == expected
+        b.commit()
+    else:
+        taken = b.take_messages()
+        assert answers(on_a) == answers(on_b) == expected
+        b.ack_messages([token for token, _ in taken])
+    assert set(answers(on_a).values()) == set(answers(on_b).values()) == {200}
+
+
+def test_redis_is_measured_at_most_once_a_second_per_stream(
+    worker: Callable[[], RedisBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = worker()
+    client = buf._client  # pyright: ignore[reportPrivateUsage]
+    measured: list[str] = []
+    real = client.memory_usage
+
+    def counting(key: str, samples: int | None = None) -> Any:
+        measured.append(key)
+        return real(key, samples=samples)
+
+    monkeypatch.setattr(client, "memory_usage", counting)
+    for _ in range(20):
+        assert not buf.near_full() and not buf.messages_near_full()
+    assert len(measured) == len(set(measured)) == 2

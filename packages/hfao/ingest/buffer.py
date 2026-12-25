@@ -70,6 +70,9 @@ _DLQ_RETRY_S = 10.0
 _MESSAGES_PER_TAKE = 10_000
 # A message can be as large as a request body, so a count alone would not bound
 # the memory of the queue, nor of the workers, who hold what they have taken.
+# In Redis, the limits hold for all workers together, and there is one for spans
+# too: "full" is the memory its stream takes there (§16 Q-61).
+_SPANS_MAX_BYTES = 256 * 1024 * 1024
 _MESSAGES_MAX_BYTES = 256 * 1024 * 1024
 _MEASURE_INTERVAL_S = 1.0
 _MESSAGE_OVERHEAD_BYTES = 500
@@ -411,7 +414,6 @@ class RedisBuffer:
         message_stream: str = _MESSAGE_STREAM,
         group: str = "hfao-writers",
         consumer: str | None = None,
-        max_len: int = 1_000_000,
     ) -> None:
         self._client = _redis_client(redis_url)
         self._stream = stream
@@ -419,11 +421,11 @@ class RedisBuffer:
         self._message_stream = message_stream
         self._group = group
         self._consumer = consumer or _unique_consumer_name()
-        self._max_len = max_len
         self._next_claim = 0.0
         self._next_message_claim = 0.0
-        self._next_measure = 0.0
-        self._message_bytes = 0
+        # Memory of each stream: as last measured, plus own additions since.
+        self._stream_bytes: dict[str, int] = {}
+        self._next_measure: dict[str, float] = {}
         self._inflight: list[bytes] = []
         self._taken: set[object] = set()
         self._reread_messages = False
@@ -480,41 +482,41 @@ class RedisBuffer:
             return command()
 
     def near_full(self) -> bool:
-        with self._serving_request():
-            return self._over_limit(self._stream)
+        return self._near_limit(self._stream, _SPANS_MAX_BYTES)
 
     def messages_near_full(self) -> bool:
-        # Redis walks the whole stream to measure it (4 ms at the limit), so not
-        # for every request; what this process adds in between is counted.
+        return self._near_limit(self._message_stream, _MESSAGES_MAX_BYTES)
+
+    def _near_limit(self, stream: str, max_bytes: int) -> bool:
+        """Whether 80% of the limit is in use, by entries of any worker.
+
+        That includes entries read but not acknowledged; acknowledged ones are
+        deleted. Redis walks the whole stream to measure it (4 ms at the limit),
+        so not for every request; what this process adds in between is counted.
+        """
         with self._serving_request():
             now = time.monotonic()
-            if now >= self._next_measure:
-                size: Any = self._client.memory_usage(self._message_stream, samples=0)
-                self._message_bytes = int(size or 0)
-                self._next_measure = now + _MEASURE_INTERVAL_S
-            if self._message_bytes / _MESSAGES_MAX_BYTES >= _BACKPRESSURE_PCT:
-                return True
-            return self._over_limit(self._message_stream)
+            if now >= self._next_measure.get(stream, 0.0):
+                size: Any = self._client.memory_usage(stream, samples=0)
+                self._stream_bytes[stream] = int(size or 0)
+                self._next_measure[stream] = now + _MEASURE_INTERVAL_S
+        return self._stream_bytes.get(stream, 0) / max_bytes >= _BACKPRESSURE_PCT
+
+    def _count_added(self, stream: str, payload: bytes) -> None:
+        self._stream_bytes[stream] = self._stream_bytes.get(stream, 0) + len(payload)
 
     def merge_lock(self) -> AbstractContextManager[StillHeld]:
         return _redis_merge_lock(self._client, self._message_stream)
-
-    def _over_limit(self, stream: str) -> bool:
-        length: Any = self._client.xlen(stream)
-        try:
-            depth = int(length)
-        except (TypeError, ValueError):
-            return False
-        return depth / max(self._max_len, 1) >= _BACKPRESSURE_PCT
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
             return
         # No MAXLEN trim: trimming would silently evict unconsumed batches.
-        # ``max_len`` bounds the stream through the 429 gate in near_full().
+        # The 429 gate in near_full() bounds the stream.
         chunks = _encode_chunks(observations, scores)
         with self._serving_request():
             for payload, _n in chunks:
+                self._count_added(self._stream, payload)
                 self._client.xadd(self._stream, {"payload": payload})
 
     def _read_group(
@@ -550,7 +552,7 @@ class RedisBuffer:
         ``>``), so nothing is skipped; a batch drained but never committed
         is therefore delivered again (at-least-once; re-writes are
         idempotent by ``event_version``, §7.4). Committed entries are
-        XDEL'd so ``XLEN`` (and thus ``near_full``) reflects the backlog.
+        XDEL'd so that the stream (and thus ``near_full``) holds the backlog.
         An entry that fails to decode is moved to the DLQ stream and acked.
         """
         self._maybe_reclaim()
@@ -627,7 +629,7 @@ class RedisBuffer:
         pipe: Any = self._client.pipeline(transaction=False)
         for m in messages:
             payload = _ENCODER.encode(m)
-            self._message_bytes += len(payload)
+            self._count_added(self._message_stream, payload)
             pipe.xadd(self._message_stream, {"payload": payload})
         with self._serving_request():
             pipe.execute()

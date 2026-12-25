@@ -309,8 +309,14 @@ def redis_url(tmp_path: Path) -> Iterator[str]:
         proc.wait(timeout=10)
 
 
-def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) -> None:
-    buf = RedisBuffer(redis_url, max_len=100)
+def test_redis_buffer_backpressure_tracks_backlog_not_history(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hfao.ingest.buffer as buffer_mod
+
+    monkeypatch.setattr(buffer_mod, "_SPANS_MAX_BYTES", 50_000)  # §16 Q-61
+    monkeypatch.setattr(buffer_mod, "_MEASURE_INTERVAL_S", 0.0)
+    buf = RedisBuffer(redis_url)
     for i in range(95):
         buf.put([_obs(i)], [])
         obs, _ = buf.drain(timeout=0.05)
@@ -334,7 +340,7 @@ def test_redis_buffer_backpressure_tracks_backlog_not_history(redis_url: str) ->
 
 
 def test_redis_buffer_put_never_evicts_unconsumed(redis_url: str) -> None:
-    buf = RedisBuffer(redis_url, max_len=10)
+    buf = RedisBuffer(redis_url)
     for i in range(250):
         buf.put([_obs(i)], [])
     seen: list[str] = []
@@ -1181,7 +1187,7 @@ def test_memory_buffer_near_full_counts_items() -> None:
 
 
 def test_redis_buffer_batch_caps_and_pending_carry(redis_url: str) -> None:
-    buf = RedisBuffer(redis_url, max_len=1_000_000)
+    buf = RedisBuffer(redis_url)
     buf.put(_obs_many("a", 6_000), [])
     buf.put(_obs_many("b", 6_000), [])
     buf.put(_obs_many("c", 25_000), [])

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import hfao.ingest.auth as auth_mod
+import hfao.ingest.buffer as buffer_mod
 import hfao.ingest.messages as messages_mod
 import hfao.ingest.server as server_mod
 import msgspec
@@ -691,8 +692,6 @@ def test_redis_messages_of_a_dead_worker_are_taken_over(
         s.post("/v1/logs", _logs(project, *_CONVERSATION))
     # A clean stop leaves them to the other workers instead of the DLQ.
     assert dead.dlq_size == 0
-    import hfao.ingest.buffer as buffer_mod
-
     monkeypatch.setattr(buffer_mod, "_CLAIM_MIN_IDLE_MS", 0)
     survivor = RedisBuffer(redis_url)
     taken = survivor.take_messages()
@@ -701,12 +700,15 @@ def test_redis_messages_of_a_dead_worker_are_taken_over(
     assert RedisBuffer(redis_url).take_messages() == []
 
 
-def test_message_backlog_has_a_limit_of_its_own(buffer: IngestBuffer) -> None:
-    small = (
-        MemoryBuffer(capacity=10)
-        if isinstance(buffer, MemoryBuffer)
-        else RedisBuffer(os.environ["HFAO_TEST_REDIS_URL"], max_len=10)
-    )
+def test_message_backlog_has_a_limit_of_its_own(
+    buffer: IngestBuffer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small = buffer
+    if isinstance(buffer, MemoryBuffer):
+        small = MemoryBuffer(capacity=10)
+    else:  # Redis counts bytes (§16 Q-61)
+        monkeypatch.setattr(buffer_mod, "_MESSAGES_MAX_BYTES", 2_000)
+        monkeypatch.setattr(buffer_mod, "_MEASURE_INTERVAL_S", 0.0)
     event = MessageEvent(
         project_id="p",
         trace_id="t",
