@@ -496,6 +496,13 @@ seconds; later ones are refused at once until Redis answers again. The log says
 `Redis does not answer; requests get 503 until it does` and then `Redis answers
 again`. `/health` keeps answering 200. Ingest also starts while Redis is down.
 
+If Redis replies, but so slowly that a request waits more than 5 seconds for its turn,
+the answer is 503 too, with the text `Redis answers too slowly`. Nothing of such a
+request is stored. If this goes on, Redis or the network to it is too slow for the load.
+
+A batch stays with the worker that took it, however long it works on it. The work of a
+worker that died is taken over by another one after about 5 minutes.
+
 A client that repeats a request after a 503 may send a duplicate, which does no
 harm. What was accepted before the outage survives if Redis kept its data.
 

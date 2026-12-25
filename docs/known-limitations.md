@@ -90,8 +90,11 @@ On Helm with ClickHouse no shared volume is mounted for them
 
 - If a client sends an event again with a start time in another hour, the two are
   separate rows, and both count in the costs. *(read)*
-- A retention pass first marks the rows it will delete and waits for that. On a very
-  large `events` table this can take long and delay the other workers. *(read)*
+- A retention pass first marks the rows it will delete and waits up to 24 hours for
+  that, one project after another. Other calls go on meanwhile. If a proxy cuts the
+  idle connection, the pass reports an error and the next one finishes. *(read)*
+- An event that was sent again before the upgrade, for a day the older version had
+  partly purged, counts as a late event if ClickHouse has already merged its versions.
 
 ### Costs of late events
 

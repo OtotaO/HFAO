@@ -44,7 +44,8 @@ section covers the work on this branch since `main`.
 - **Do not go back to an older version** after this one has opened a database: the
   costs of what the older one purges can be lost. DuckDB files get a helper table,
   `cost_daily_purged`. On ClickHouse the user needs `ALTER UPDATE` on `events` as
-  well as `ALTER DELETE` (Q-53).
+  well as `ALTER DELETE`, and the first start waits for deletions still pending there
+  (Q-53).
 - **Redis needs clearly more than 512 MiB.** The span and message streams may take 256 MiB
   each, for the whole deployment; ingest answers 429 from 80% of that. This replaces
   the limit of 1,000,000 batches. `RedisBuffer` has no `max_len` argument any more
@@ -170,7 +171,13 @@ section covers the work on this branch since `main`.
 - **Cached tokens outside the prompt count** are charged on top when the reported total
   equals prompt + completion + cached (Q-54).
 - **Redis outages** — ingest answers 503 with `Retry-After` when Redis does not
-  answer, instead of hanging (Q-58).
+  answer, or answers too slowly, instead of hanging (Q-58).
+- **Large ClickHouse purges** — a purge that takes longer than 5 minutes no longer
+  fails on every pass, and does not hold up other calls (§6.4).
+- **Stopping `hfao up`** no longer logs errors for background queries it cancelled
+  itself (Q-25).
+- **`GRADIO_SHARE`** is ignored when `apps/cockpit/cockpit.py` is run directly. A public
+  tunnel needs `hfao up --share`, which requires a user (Q-49).
 - **Judge replies without text**, such as a refusal, skip Stage 3 and keep earlier
   hypotheses. Monitor SQL inside a code fence is accepted (Q-51).
 - **Settings** — a wrong value in a whole-number variable gives an error that names
