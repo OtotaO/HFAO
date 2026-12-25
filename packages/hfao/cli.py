@@ -453,6 +453,8 @@ def up(
     # the Gradio import cost on cold start.
     import gradio as gr  # noqa: PLC0415 — lazy boot path
 
+    from hfao.auth.hf_oauth import HFOAuthError
+
     try:
         from apps.cockpit.cockpit import IN_SPACE, app_kwargs, demo, launch_auth, share_backend
     except ModuleNotFoundError as exc:
@@ -466,6 +468,9 @@ def up(
             "path)."
         )
         raise typer.Exit(code=1) from exc
+    except HFOAuthError as exc:
+        Console(stderr=True).print(f"[red]hfao up:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
 
     cfg = HFAOConfig.from_env()
     if not IN_SPACE:

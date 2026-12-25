@@ -42,7 +42,9 @@ import contextlib
 import html
 import json
 import math
+import os
 import re
+import secrets
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
@@ -53,7 +55,7 @@ import gradio as gr
 import msgspec
 from gradio.context import LocalContext
 from gradio.utils import get_space
-from hfao.auth import users
+from hfao.auth import hf_oauth, users
 from hfao.auth.rbac import Permission, Role, can, require_permission
 from hfao.compute.causal.pipeline import attribute_failure
 from hfao.config import HFAOConfig, with_local_paths
@@ -84,6 +86,10 @@ IN_SPACE = get_space() is not None
 # Where the cockpit serves offloaded bodies whole (§6.6, §16 Q-60). Under
 # Gradio's API prefix, which its SSR proxy passes on to Python.
 BODY_ROUTE = "/gradio_api/hfao/body"
+if IN_SPACE:
+    hf_oauth.require_sign_in()  # before Gradio builds the login routes below
+# The account that owns the Space, set by Hugging Face (§16 Q-50).
+SPACE_AUTHOR = os.environ.get("SPACE_AUTHOR_NAME")
 
 
 # ---- backend lifecycle ---------------------------------------------------
@@ -218,9 +224,30 @@ def _current_user(cp: ControlPlane) -> dict[str, Any] | None:
             else "Sign in first. If the login page does not appear, restart `hfao up`."
         )
     user = cp.get_user(username)
+    if user is None and IN_SPACE and username and username == SPACE_AUTHOR:
+        user = _create_space_owner(cp, username)
     if user is None:
         raise CockpitAuthError(f"{username} is not a user of this HFAO instance.")
     return user
+
+
+def _create_space_owner(cp: ControlPlane, username: str) -> dict[str, Any] | None:
+    """The Space's author signed in for the first time (§16 Q-50).
+
+    ``username`` must come from the verified OAuth profile. The row's password
+    is random and unknown: a Space does not use it.
+    """
+    # Several requests of the first page load may get here at once.
+    with contextlib.suppress(ValueError):
+        users.create(
+            cp,
+            username=username,
+            password=secrets.token_urlsafe(32),
+            workspace_id=cp.ensure_default_workspace()["id"],
+            role="owner",
+            actor=username,
+        )
+    return cp.get_user(username)
 
 
 def _actor(cp: ControlPlane) -> str:

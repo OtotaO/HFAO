@@ -1329,6 +1329,12 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/b0/68/8d7c3fb68ff273118130291303433128f40a15b6d98d3d3690f43193370a/gradio-6.34.0-py3-none-any.whl", hash = "sha256:719c6b86ea8368e1dd915d28cea7fee6d476a29bd11b976123eeb5dda681877e", size = 31401345, upload-time = "2026-12-17T23:26:48.041Z" },
 ]
 
+[package.optional-dependencies]
+oauth = [
+    { name = "authlib" },
+    { name = "itsdangerous" },
+]
+
 [[package]]
 name = "gradio-client"
 version = "2.7.2"
@@ -1624,6 +1630,9 @@ presidio = [
     { name = "presidio-anonymizer" },
     { name = "spacy" },
 ]
+space = [
+    { name = "gradio", extra = ["oauth"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1631,6 +1640,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.2.0,<2" },
     { name = "fastmcp", specifier = ">=2.12.0,<4" },
     { name = "gradio", specifier = ">=6.0.0" },
+    { name = "gradio", extras = ["oauth"], marker = "extra == 'space'", specifier = ">=6.0.0" },
     { name = "gradio-client", marker = "extra == 'dev'", specifier = ">=1.3.0" },
     { name = "granian", specifier = ">=1.5.0" },
     { name = "httpx", specifier = ">=0.27.0" },
@@ -1660,7 +1670,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30.0" },
     { name = "zstandard", specifier = ">=0.22.0" },
 ]
-provides-extras = ["presidio", "postgres", "dev", "docs"]
+provides-extras = ["presidio", "postgres", "space", "dev", "docs"]
 
 [[package]]
 name = "httpcore"
@@ -1750,6 +1760,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/72/34/14ca021ce8e5dfedc35312d08ba8bf51fdd999c576889fc2c24cb97f4f10/iniconfig-2.3.0.tar.gz", hash = "sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730", size = 20503, upload-time = "2025-10-18T21:55:43.219Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl", hash = "sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12", size = 7484, upload-time = "2025-10-18T21:55:41.639Z" },
+]
+
+[[package]]
+name = "itsdangerous"
+version = "2.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/cb/8ac0172223afbccb63986cc25049b154ecfb5e85932587206f42317be31d/itsdangerous-2.2.0.tar.gz", hash = "sha256:e0050c0b7da1eea53ffaf149c0cfbb5c6e2e2b69c4bef22c81fa6eb73e5f6173", size = 54410, upload-time = "2024-04-16T21:28:15.614Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/04/96/92447566d16df59b2a776c0fb82dbc4d9e07cd95062562af01e408583fc4/itsdangerous-2.2.0-py3-none-any.whl", hash = "sha256:c6242fc49e35958c8b15141343aa660db5fc54d4f13a1db01a3f5891b98700ef", size = 16234, upload-time = "2024-04-16T21:28:14.499Z" },
 ]
 
 [[package]]

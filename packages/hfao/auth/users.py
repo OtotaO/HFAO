@@ -51,8 +51,9 @@ def create(
     password: str,
     workspace_id: str,
     role: Role,
+    actor: str = "cli",
 ) -> dict[str, Any]:
-    """Create a user and record an audit entry.
+    """Create a user and record an audit entry by ``actor``.
 
     Raises ``ValueError`` for an empty or padded username (Gradio strips what
     is typed at login), an empty password, an unknown role or a taken name.
@@ -66,7 +67,7 @@ def create(
         workspace_id=workspace_id,
         role=role,
     )
-    _audit(control, user)
+    _audit(control, user, actor)
     return user
 
 
@@ -80,7 +81,7 @@ def create_first_owner(control: ControlPlane, *, username: str, password: str) -
         username=username, password_hash=hash_password(password)
     )
     if user is not None:
-        _audit(control, user)
+        _audit(control, user, "cli")
     return user is not None
 
 
@@ -91,10 +92,10 @@ def _check(username: str, password: str) -> None:
         raise ValueError("password must not be empty")
 
 
-def _audit(control: ControlPlane, user: dict[str, Any]) -> None:
+def _audit(control: ControlPlane, user: dict[str, Any], actor: str) -> None:
     control.record_audit(
         workspace_id=user["workspace_id"],
-        actor="cli",
+        actor=actor,
         action="create_user",
         target=user["username"],
         details=json.dumps({"role": user["role"]}),

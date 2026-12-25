@@ -529,6 +529,11 @@ class ControlPlane:
             ).fetchone()
         return dict(row) if row else None
 
+    def ensure_default_workspace(self) -> dict[str, Any]:
+        """Safe to call from several processes at once."""
+        with self._write_transaction():
+            return self._default_workspace()
+
     def _default_workspace(self) -> dict[str, Any]:
         """The ``default`` workspace, created if missing. Call in a transaction."""
         return self.get_workspace_by_slug("default") or self.create_workspace(

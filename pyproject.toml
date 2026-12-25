@@ -41,6 +41,8 @@ hfao = "hfao.cli:app"
 presidio = ["presidio-analyzer>=2.2.0", "presidio-anonymizer>=2.2.0", "spacy>=3.7.0"]
 # The binary build carries libpq, which python:*-slim images do not have.
 postgres = ["psycopg[binary]>=3.2,<4"]
+# gr.LoginButton, the login of the Hugging Face Space shape.
+space = ["gradio[oauth]>=6.0.0"]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
