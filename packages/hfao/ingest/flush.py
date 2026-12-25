@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+_PROGRESS_INTERVAL_S = 30.0
+
 # ClickHouse reports these as a plain ``DatabaseError``. They are about the
 # state of the server, so every part of the batch would be refused as well.
 _SERVER_STATE_CODES = frozenset(
@@ -82,12 +84,17 @@ def bisect_rows(
     rows: list[T],
     *,
     deadline: Callable[[], float] = lambda: math.inf,
+    clock: Callable[[], float] = time.monotonic,
 ) -> list[T]:
     """Store what can be stored of ``rows``, known to fail as one batch.
 
     Returns the rows that fail on their own, plus everything not yet tried when
-    the connection fails or the monotonic time passes ``deadline()``.
+    the connection fails or ``clock()`` passes ``deadline()``. It may take
+    minutes, during which the progress is logged (§16 Q-55).
     """
+    started = clock()
+    next_report = started + _PROGRESS_INTERVAL_S
+    stored = 0
     failed: list[T] = []
     parts = [rows]
     while parts:
@@ -100,14 +107,25 @@ def bisect_rows(
         while halves:
             half = halves.pop(0)
             try:
-                if time.monotonic() >= deadline():
+                if clock() >= deadline():
                     raise TimeoutError("no time left to split the batch further")
                 write(half)
+                stored += len(half)
             except Exception as e:  # noqa: BLE001 — drivers raise anything
                 if is_connection_error(e):
                     log.warning("stopped splitting a failed batch: %s", e)
                     return [*failed, *half, *_flat(halves), *_flat(parts)]
                 parts.append(half)
+            if (now := clock()) >= next_report:
+                next_report = now + _PROGRESS_INTERVAL_S
+                log.warning(
+                    "still splitting a refused batch after %.0f s: "
+                    "%d of %d row(s) stored, %d refused so far",
+                    now - started,
+                    stored,
+                    len(rows),
+                    len(failed),
+                )
     return failed
 
 

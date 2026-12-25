@@ -84,3 +84,46 @@ def test_the_reported_total_tells_whether_cached_tokens_are_separate(
     assert (usage.prompt_tokens, usage.cache_read_tokens) == (1_000, read)
     assert usage.cache_creation_tokens == write
     assert usage.total_tokens == sent.get("total", 1_100)
+
+
+# --------------------------------------------------------------------------
+# Q-55 — splitting a refused batch takes as long as it takes
+# --------------------------------------------------------------------------
+
+
+def test_splitting_has_no_limit_and_reports_progress_every_30_s(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = 0.0
+    bad = {100, 700}
+    stored: list[int] = []
+
+    def slow(rows: list[int]) -> None:
+        nonlocal now
+        now += 11.0
+        if bad & set(rows):
+            raise ValueError("refused")
+        stored.extend(rows)
+
+    with caplog.at_level(logging.WARNING, logger="hfao.ingest.flush"):
+        assert sorted(bisect_rows(slow, list(range(1_000)), clock=lambda: now)) == [100, 700]
+    assert sorted(stored) == [i for i in range(1_000) if i not in bad]
+    assert now > 300
+    lines = [r.getMessage() for r in caplog.records]
+    # A write takes 11 s here, so 30 s have passed after every third one.
+    assert [line.split(":")[0] for line in lines] == [
+        f"still splitting a refused batch after {t} s" for t in range(33, int(now) + 1, 33)
+    ]
+    counts = [int(line.split(": ")[1].split(" of ")[0]) for line in lines]
+    assert counts == sorted(counts) and counts[-1] > counts[0]
+    assert "of 1000 row(s) stored, 1 refused so far" in lines[-1]
+
+
+def test_a_quick_split_reports_no_progress(caplog: pytest.LogCaptureFixture) -> None:
+    def write(rows: list[int]) -> None:
+        if 3 in rows:
+            raise ValueError("refused")
+
+    with caplog.at_level(logging.WARNING, logger="hfao.ingest.flush"):
+        assert bisect_rows(write, list(range(100))) == [3]
+    assert not caplog.records
