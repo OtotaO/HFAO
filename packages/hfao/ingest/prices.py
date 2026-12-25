@@ -75,12 +75,15 @@ def cost_of(
     if price is None:
         return CostBreakdown()
     read, write = usage.cache_read_tokens, usage.cache_creation_tokens
+    cached = read + write
     # OTel GenAI and OpenInference both count cached tokens inside the prompt
-    # count. A client that reports more cached than prompt tokens counts them
-    # separately, so then nothing is taken off.
-    uncached = usage.prompt_tokens - read - write
-    if uncached < 0:
-        uncached = usage.prompt_tokens
+    # count. A client counts them separately when its total says so (Q-54), or
+    # when they are more than the prompt tokens they would have to be part of.
+    separate = (
+        usage.total_tokens == usage.prompt_tokens + usage.completion_tokens + cached
+        or cached > usage.prompt_tokens
+    )
+    uncached = usage.prompt_tokens if separate else usage.prompt_tokens - cached
     rate = price.input_per_mtok
     read_rate = rate if price.cache_read_per_mtok is None else price.cache_read_per_mtok
     write_rate = rate if price.cache_write_per_mtok is None else price.cache_write_per_mtok
