@@ -223,6 +223,10 @@ def _empty_errors() -> list[str]:
     return []
 
 
+def _no_ids() -> frozenset[str]:
+    return frozenset()
+
+
 @dataclass(frozen=True)
 class Stage2Result:
     """Aggregated outcome of one Stage-2 pass."""
@@ -231,6 +235,8 @@ class Stage2Result:
     candidates_evaluated: int = 0
     candidates_skipped_unsupported: int = 0
     driver_errors: list[str] = field(default_factory=_empty_errors)
+    # Observations whose replay finished without an error, flipped or not.
+    replayed: frozenset[str] = field(default_factory=_no_ids)
 
 
 def stage2_counterfactual(
@@ -258,6 +264,7 @@ def stage2_counterfactual(
     edges: list[CausalEdge] = []
     evaluated = 0
     errors: list[str] = []
+    replayed: set[str] = set()
 
     if not candidates:
         # All hint targets either lack a driver, aren't replay-supported, or
@@ -299,8 +306,10 @@ def stage2_counterfactual(
                 f"{framework}:{candidate.observation.observation_id}: "
                 f"{outcome.driver_error}"
             )
-        if outcome.flipped and not outcome.driver_error:
             # A replay that reported an error is not evidence of a flip.
+            continue
+        replayed.add(candidate.observation.observation_id)
+        if outcome.flipped:
             edges.append(
                 CausalEdge(
                     project_id=pid,
@@ -324,6 +333,7 @@ def stage2_counterfactual(
         candidates_evaluated=evaluated,
         candidates_skipped_unsupported=skipped,
         driver_errors=errors,
+        replayed=frozenset(replayed),
     )
 
 

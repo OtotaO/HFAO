@@ -14,8 +14,9 @@ Triggers per §8.1:
 
 Re-runs **replace** (§16 Q-31): the new edges take the place of the trace's
 stored edges, per method and only for stages that ran. A skipped judge keeps
-the earlier ``LLM_JUDGE`` rows, and a Stage 2 that completed no replay keeps
-the earlier ``COUNTERFACTUAL_REPLAY`` rows.
+the earlier ``LLM_JUDGE`` rows. Stage 2 runs once per candidate, so a
+candidate whose replay did not complete this time keeps its earlier
+``COUNTERFACTUAL_REPLAY`` row.
 """
 
 from __future__ import annotations
@@ -178,11 +179,19 @@ def attribute_failure(
     edges = list(static_edges) + list(judge_edges) + list(stage2.edges)
     if persist:
         ran: list[Method] = ["STATIC"]
-        if stage2.candidates_evaluated > len(stage2.driver_errors):
+        kept: list[CausalEdge] = []
+        if stage2.replayed:
             ran.append("COUNTERFACTUAL_REPLAY")
+            candidates = {e.target_observation_id for e in static_edges}
+            kept = [
+                e
+                for e in backend.get_causal_edges(project_id, trace_id)
+                if e.method == "COUNTERFACTUAL_REPLAY"
+                and e.target_observation_id in candidates - stage2.replayed
+            ]
         if not skipped_judge:
             ran.append("LLM_JUDGE")
-        backend.replace_causal_edges(project_id, trace_id, edges, ran)
+        backend.replace_causal_edges(project_id, trace_id, edges + kept, ran)
     return AttributionResult(
         trace_id=trace_id,
         edges=edges,

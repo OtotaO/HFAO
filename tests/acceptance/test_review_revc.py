@@ -17,6 +17,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+from hfao.compute.causal import attribute_failure, counterfactual
+from hfao.compute.causal.counterfactual import DeterministicReplayDriver
+from hfao.config import HFAOConfig
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend, parse_dsn
@@ -168,3 +171,37 @@ def test_trace_summary_finds_ids_set_on_a_later_span(backend: StorageBackend) ->
     [found] = backend.search_traces_text("p1", "hello")
     for row in (listed, found):
         assert (row["session_id"], row["user_id"], row["span_count"]) == ("s1", "u1", 2)
+
+
+# --------------------------------------------------------------------------- #
+# Q-31: a failed replay does not erase that candidate's verified cause
+# --------------------------------------------------------------------------- #
+
+
+def test_failed_replay_keeps_only_its_own_verified_edge(
+    backend: StorageBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(counterfactual, "_DRIVERS", {})
+    meta = {"framework": "langgraph", "langgraph.thread_id": "th"}
+    failed = {"parent_observation_id": "root", "status": "error", "metadata": meta}
+    backend.write_events(
+        [_obs("root")] + [_obs(o, _hours(13), **failed) for o in ("o1", "o2", "o3")]
+    )
+
+    def verified(driver: DeterministicReplayDriver) -> set[str]:
+        counterfactual.register_driver(driver)
+        attribute_failure(backend, project_id="p1", trace_id="t1", config=HFAOConfig())
+        return {
+            e.target_observation_id
+            for e in backend.get_causal_edges("p1", "t1")
+            if e.method == "COUNTERFACTUAL_REPLAY"
+        }
+
+    assert verified(DeterministicReplayDriver(flips={"o1": True, "o2": True})) == {"o1", "o2"}
+    # o1's replay fails; o2 no longer flips and o3 now does.
+    assert verified(
+        DeterministicReplayDriver(flips={"o3": True}, raises_for={"o1"})
+    ) == {"o1", "o3"}
+    # o1 is no longer a candidate at all: its old edge is stale.
+    backend.write_events([_obs("o1", _hours(13), event_version=2)])
+    assert verified(DeterministicReplayDriver(raises_for={"o2"})) == set()
