@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import msgspec
 import typer
@@ -873,7 +873,8 @@ def parquet_export(
     Reads the closed-hour partitions of events for ``project`` over
     [from, to) and materialises them as Parquet under
     ``{out}/project_id={project}/year={YYYY}/month={MM}/day={DD}/hour={HH}/part-0.parquet``
-    matching the §4.4 partition convention. When ``--hf-bucket`` is set, the
+    matching the §4.4 partition convention, with the project id
+    percent-encoded (``org/app`` becomes ``project_id=org%2Fapp``). When ``--hf-bucket`` is set, the
     same paths are mirrored to ``hf://buckets/{bucket}/hfao/v1/events/...``.
 
     The continuous auto-sync worker (``storage/parquet_sync.py``) is
@@ -957,7 +958,9 @@ def _export_duckdb_parquet(
     Only *closed* hour partitions (§4.4) that lie fully inside
     ``[start, end)`` are written: a shard never holds rows outside the
     requested window, and the still-open current hour is never exported
-    as if it were final.
+    as if it were final. The project id is percent-encoded as DuckDB and
+    Hive encode partition values, so ``org/app`` stays one path segment
+    that their readers decode back (§16 Q-47).
     """
     start = _as_utc(start)
     end = _as_utc(end)
@@ -971,7 +974,7 @@ def _export_duckdb_parquet(
         hour_end = cur + timedelta(hours=1)
         partition = (
             out
-            / f"project_id={project_id}"
+            / f"project_id={quote(project_id, safe='')}"
             / f"year={cur.year:04d}"
             / f"month={cur.month:02d}"
             / f"day={cur.day:02d}"

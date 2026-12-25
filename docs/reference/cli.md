@@ -218,7 +218,8 @@ $ hfao parquet export --help
  Reads the closed-hour partitions of events for ``project`` over
  [from, to) and materialises them as Parquet under
  ``{out}/project_id={project}/year={YYYY}/month={MM}/day={DD}/hour={HH}/part-0.parquet``
- matching the §4.4 partition convention. When ``--hf-bucket`` is set, the
+ matching the §4.4 partition convention, with the project id
+ percent-encoded (``org/app`` becomes ``project_id=org%2Fapp``). When ``--hf-bucket`` is set, the
  same paths are mirrored to ``hf://buckets/{bucket}/hfao/v1/events/...``.
 
  The continuous auto-sync worker (``storage/parquet_sync.py``) is

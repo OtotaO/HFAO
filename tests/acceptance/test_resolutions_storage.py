@@ -14,11 +14,13 @@ import logging
 import os
 from collections.abc import Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import duckdb
 import pytest
+from hfao.cli import _export_duckdb_parquet  # pyright: ignore[reportPrivateUsage]
 from hfao.compute.causal import AttributionResult, attribute_failure, counterfactual
 from hfao.compute.causal.counterfactual import DeterministicReplayDriver
 from hfao.compute.causal.judge import HFJudge, JudgeHypothesis, select_usable_judge
@@ -553,3 +555,39 @@ def test_where_sees_only_the_latest_version(traces: StorageBackend) -> None:
     assert [r["trace_id"] for r in rows] == ["t2"]
     [row] = traces.list_traces("p1", where_sql="user_id = 'alice'")
     assert _summary(row) == ("t1", 3, 30, 9.0, False, 541.0)
+
+
+# --------------------------------------------------------------------------- #
+# Q-47: Parquet partition of a project id with special characters
+# --------------------------------------------------------------------------- #
+
+_IDS = [
+    "org/app", "org/a", "org%2Fapp", "..", "../../up", "a=b", "a b+c", "50%", "größe/日本",
+    "it's", "a\\b", "plain-id_1.2~x",
+]
+
+
+def test_parquet_partition_round_trips_any_project_id(tmp_path: Path) -> None:
+    b = DuckDBBackend(":memory:")
+    b.init_schema()
+    b.write_events([_obs(f"o{i}", project=pid) for i, pid in enumerate(_IDS)])
+    for pid in _IDS:
+        [shard] = _export_duckdb_parquet(
+            b, pid, _DAY, _DAY + timedelta(days=1), tmp_path, now=_DAY + timedelta(days=2)
+        )
+        # One directory level, inside the output directory.
+        assert shard.resolve().parents[5] == tmp_path.resolve(), pid
+    # ``hive_partitioning`` overrides the column with the decoded path value.
+    con = duckdb.connect()
+    con.execute("CREATE TABLE ids AS SELECT unnest(?::VARCHAR[]) AS project_id", [_IDS])
+    got = con.execute(
+        f"SELECT project_id, observation_id FROM read_parquet("
+        f"'{tmp_path}/*/*/*/*/*/*.parquet', hive_partitioning = true)"
+    ).fetchall()
+    assert sorted(got) == sorted((pid, f"o{i}") for i, pid in enumerate(_IDS))
+    # DuckDB's own partitioned writer picks the same directory names.
+    con.execute(f"COPY (SELECT project_id, 1 AS x FROM ids) TO '{tmp_path}/duck' "
+                "(FORMAT PARQUET, PARTITION_BY (project_id))")
+    ours = {p.name for p in tmp_path.glob("project_id=*")}
+    assert ours == {p.name for p in (tmp_path / "duck").iterdir()}
+    assert {"project_id=org%2Fapp", "project_id=plain-id_1.2~x"} <= ours
