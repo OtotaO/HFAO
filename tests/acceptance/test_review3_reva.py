@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import runpy
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import gradio as gr
 import pytest
 from hfao.compute.anomaly import AnomalyWorker, SignalProbe
 from hfao.compute.worker import WorkerSet
@@ -19,6 +21,8 @@ from hfao.schema.events import Observation
 from hfao.storage import QueryCancelledError
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+
+_REPO = Path(__file__).resolve().parents[2]
 
 # --------------------------------------------------------------------------- #
 # Q-25, Q-28: workers whose queries a stopping `hfao up` cancels
@@ -164,3 +168,16 @@ def test_a_body_replaced_while_it_is_read_is_read_whole(
         assert complete
     assert opened
     assert body in ("a" * before, "b" * after)
+
+
+# --------------------------------------------------------------------------- #
+# §13.2, Q-49: no public tunnel without a login
+# --------------------------------------------------------------------------- #
+
+
+def test_running_the_cockpit_file_opens_no_tunnel(monkeypatch: pytest.MonkeyPatch) -> None:
+    launched: list[dict[str, Any]] = []
+    monkeypatch.setenv("GRADIO_SHARE", "True")  # Gradio reads it when share is None
+    monkeypatch.setattr(gr.Blocks, "launch", lambda _self, **kwargs: launched.append(kwargs))
+    runpy.run_path(str(_REPO / "apps" / "cockpit" / "cockpit.py"), run_name="__main__")
+    assert [kwargs.get("share") for kwargs in launched] == [False]

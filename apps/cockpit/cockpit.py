@@ -2465,6 +2465,9 @@ if __name__ == "__main__":
         mcp_server=True,
         server_name=None if IN_SPACE else "127.0.0.1",
         server_port=7860,
+        # Else GRADIO_SHARE could open a public tunnel; `hfao up --share`
+        # does so only once a login exists (§16 Q-49).
+        share=False,
         theme=theme,
         auth=launch_auth(),
         app_kwargs=app_kwargs(),
