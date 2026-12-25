@@ -6,12 +6,15 @@ flag), Q-46 (redaction profiles) and Q-48 (OpenAI Agents agent id).
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -19,13 +22,15 @@ from typing import Any
 import hfao
 import pytest
 from hfao.cli import app as cli_app
+from hfao.compute.causal.counterfactual import clear_drivers, stage2_counterfactual
+from hfao.compute.causal.replay_support import framework_of
 from hfao.compute.causal.static import stage1_static
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
 from hfao.ingest.normalize import normalize
 from hfao.ingest.prices import load_prices
 from hfao.ingest.server import create_app, serve
-from hfao.instrumentations import openai_agents_extra
+from hfao.instrumentations import claude_agent_extra, langgraph_extra, openai_agents_extra
 from hfao.schema.events import Observation
 from hfao.schema.otlp import Span
 from hfao.sdk.init import reset_for_testing
@@ -36,7 +41,7 @@ from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Tracer
+from opentelemetry.trace import StatusCode, Tracer
 from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -416,3 +421,172 @@ def test_costs_tab_says_how_many_calls_are_unpriced(
     [fn, *_] = [f.fn for f in cockpit.demo.fns.values() if f.api_name == "cockpit.read.costs"]
     assert "2 model calls are unpriced" in fn("p", "model", "7d")[1]
     assert "unpriced" not in fn("priced", "model", "7d")[1]
+
+
+# ---- Q-42: replay metadata -------------------------------------------------
+
+
+@pytest.fixture()
+def no_drivers() -> Iterator[None]:
+    clear_drivers()
+    yield
+    clear_drivers()
+
+
+def _assert_stage2_replays(trace: list[Observation]) -> None:
+    """Stage 1 marks the failing child replayable and Stage 2 replays it."""
+    failing = trace[-1]
+    [hint] = [
+        e for e in stage1_static(trace) if e.target_observation_id == failing.observation_id
+    ]
+    assert hint.replay_supported is True
+    result = stage2_counterfactual(trace, [hint])
+    assert result.candidates_evaluated == 1 and result.driver_errors == []
+    assert [e.target_observation_id for e in result.edges] == [failing.observation_id]
+
+
+def _langchain_run(thread_id: str | None) -> None:
+    tracer = _tracer("openinference.instrumentation.langchain")
+    kind = {"openinference.span.kind": "CHAIN"}
+    thread = langgraph_extra.using_thread(thread_id) if thread_id else nullcontext()
+    with (
+        thread,
+        tracer.start_as_current_span("LangGraph", attributes=kind),
+        tracer.start_as_current_span("node", attributes=kind) as node,
+    ):
+        node.set_status(StatusCode.ERROR)
+
+
+def test_langgraph_thread_is_replayable_after_ingest(
+    exporter: InMemorySpanExporter, tmp_path: Path, no_drivers: None
+) -> None:
+    langgraph_extra.install()
+    _langchain_run("thread-42")
+    trace = _ingest(exporter, tmp_path)
+    for obs in trace:
+        assert obs.metadata["framework"] == "langgraph"
+        assert obs.metadata["langgraph.thread_id"] == obs.session_id == "thread-42"
+
+    seen: list[Any] = []
+
+    class _Graph:
+        def invoke(self, state: Any, *, config: Any) -> dict[str, Any]:
+            seen.append(config["configurable"]["thread_id"])
+            return {"ok": True}
+
+    langgraph_extra.install_replay_driver(graph_factory=_Graph)
+    _assert_stage2_replays(trace)
+    assert seen == ["thread-42"]
+
+
+def test_plain_langchain_is_not_langgraph(
+    exporter: InMemorySpanExporter, tmp_path: Path
+) -> None:
+    langgraph_extra.install()
+    _langchain_run(None)
+    trace = _ingest(exporter, tmp_path)
+    assert {o.metadata["framework"] for o in trace} == {"langchain"}
+    assert not any(e.replay_supported for e in stage1_static(trace))
+
+
+def test_redacted_thread_id_is_not_offered_for_replay(
+    exporter: InMemorySpanExporter, tmp_path: Path
+) -> None:
+    """Resuming "[REDACTED:phone]" would start a new thread and look like a fix."""
+    langgraph_extra.install()
+    _langchain_run("+15551234567")
+    for obs in _ingest(exporter, tmp_path):
+        assert "langgraph.thread_id" not in obs.metadata
+        assert langgraph_extra.LangGraphReplayDriver().can_replay(obs) is False
+
+
+def _agents_run(proc: openai_agents_extra.HFAOTracingProcessor) -> None:
+    agent = _AgentsSpan("s1", AgentSpanData("Triage"))
+    handoff = _AgentsSpan("s2", HandoffSpanData("Triage", "Triage"), error="boom")
+    for span in (agent, handoff):
+        proc.on_span_start(span)
+    for span in (handoff, agent):
+        proc.on_span_end(span)
+
+
+def test_openai_agents_run_state_is_opt_in(
+    exporter: InMemorySpanExporter, tmp_path: Path, no_drivers: None
+) -> None:
+    proc = openai_agents_extra.HFAOTracingProcessor()
+    _agents_run(proc)
+    with openai_agents_extra.using_run_state('{"turn": 3}'):
+        _agents_run(proc)
+    _agents_run(proc)
+    obs = _ingest(exporter, tmp_path)
+    assert {o.metadata["framework"] for o in obs} == {"openai_agents"}
+    states = [o.metadata.get("openai_agents.run_state") for o in obs]
+    assert states == [None, None, '{"turn": 3}', '{"turn": 3}', None, None]
+
+    resumed: list[str] = []
+
+    def _resume(state: str, _perturb: dict[str, Any]) -> dict[str, str]:
+        resumed.append(state)
+        return {"final_output": "done"}
+
+    openai_agents_extra.install_replay_driver(resume=_resume)
+    _assert_stage2_replays(obs[2:4])
+    assert resumed == ['{"turn": 3}']
+
+
+@pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse", "SessionStart"])
+def test_claude_agent_hooks_make_the_span_replayable(
+    event: str, exporter: InMemorySpanExporter, tmp_path: Path, no_drivers: None
+) -> None:
+    [matcher] = claude_agent_extra.build_hooks()[event]
+    hook = matcher.hooks[0] if hasattr(matcher, "hooks") else matcher
+    tracer = _tracer("openinference.instrumentation.claude_agent_sdk")
+    with (
+        tracer.start_as_current_span("query"),
+        tracer.start_as_current_span("tool") as span,
+    ):
+        asyncio.run(hook({"session_id": "claude-7", "tool_name": "Bash"}, "t1", None))
+        span.set_status(StatusCode.ERROR)
+    trace = _ingest(exporter, tmp_path)
+    assert trace[-1].metadata == {
+        "framework": "claude_agent_sdk",
+        "claude_agent_sdk.session_id": "claude-7",
+    }
+    resumed: list[str] = []
+
+    def _resume(session_id: str) -> dict[str, str]:
+        resumed.append(session_id)
+        return {"status": "ok"}
+
+    claude_agent_extra.install_replay_driver(resume_from=_resume)
+    _assert_stage2_replays(trace)
+    assert resumed == ["claude-7"]
+
+
+@pytest.mark.parametrize("key", ["framework", "openinference.framework", "hfao.framework"])
+def test_explicit_replay_metadata_wins(key: str) -> None:
+    explicit = {key: "crewai", "langgraph.thread_id": "mine"}
+    [obs] = normalize(
+        _span(
+            {"metadata": json.dumps(explicit), "langgraph.thread_id": "t"},
+            scope_name="openinference.instrumentation.langchain",
+        )
+    )
+    assert obs.metadata == explicit
+    assert framework_of(obs) == "crewai"
+
+
+@pytest.mark.parametrize("scope", [None, "", "my.app", "hfao.sdk", "openinference."])
+def test_other_scopes_name_no_framework(scope: str | None) -> None:
+    [obs] = normalize(_span({"openinference.span.kind": "CHAIN"}, scope_name=scope))
+    assert "framework" not in obs.metadata
+
+
+def test_framework_extras_import_without_their_sdks() -> None:
+    code = (
+        "import sys\n"
+        "sys.modules['agents'] = sys.modules['claude_agent_sdk'] = None\n"
+        "from hfao.instrumentations import claude_agent_extra, openai_agents_extra\n"
+        "assert openai_agents_extra.install() is False\n"
+        "assert claude_agent_extra.build_hooks()\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

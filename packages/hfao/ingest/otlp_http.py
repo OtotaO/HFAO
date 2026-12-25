@@ -35,7 +35,7 @@ def parse_traces(body: bytes, content_type: str) -> list[Span]:
         resource_attrs = _kv_to_dict(rs.resource.attributes) if rs.resource else {}
         for ss in rs.scope_spans:
             for sp in ss.spans:
-                out.append(_span_from_proto(sp, resource_attrs))
+                out.append(_span_from_proto(sp, resource_attrs, ss.scope.name or None))
     return out
 
 
@@ -135,7 +135,7 @@ def _hex_ids_to_base64(node: object) -> object:
 
 
 def _span_from_proto(
-    sp: trace_pb2.Span, resource_attrs: dict[str, Any]
+    sp: trace_pb2.Span, resource_attrs: dict[str, Any], scope_name: str | None
 ) -> Span:
     status_code_value = sp.status.code
     status: SpanStatus
@@ -176,6 +176,7 @@ def _span_from_proto(
         attributes=_kv_to_dict(sp.attributes),
         resource_attributes=resource_attrs,
         events=events,
+        scope_name=scope_name,
     )
 
 

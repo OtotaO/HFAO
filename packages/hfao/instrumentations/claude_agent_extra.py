@@ -24,9 +24,9 @@ Merging with user-owned hooks::
         hooks=claude_agent_extra.build_hooks(extra_hooks=user_hooks),
     )
 
-The hooks do not affect replay. :class:`ClaudeAgentReplayDriver` below needs
-``framework`` and ``claude_agent_sdk.session_id`` in an observation's
-metadata, which nothing emits automatically (SPEC §16 Q-42, pending).
+Each hook also puts the session id the SDK passes it on that span as
+``claude_agent_sdk.session_id``. The normalizer copies it into ``metadata``,
+where :class:`ClaudeAgentReplayDriver` below reads it (SPEC §16 Q-42).
 """
 
 from __future__ import annotations
@@ -43,6 +43,12 @@ if TYPE_CHECKING:
     from hfao.schema.events import Observation
 
 
+def _stamp_session_id(span: trace.Span, input_data: dict[str, Any]) -> None:
+    session_id = input_data.get("session_id")
+    if session_id:
+        span.set_attribute("claude_agent_sdk.session_id", str(session_id))
+
+
 async def _hfao_pre_tool_use(
     input_data: dict[str, Any],
     tool_use_id: str | None,
@@ -51,6 +57,7 @@ async def _hfao_pre_tool_use(
     span = trace.get_current_span()
     if span.is_recording():
         tool_name = str(input_data.get("tool_name", ""))
+        _stamp_session_id(span, input_data)
         tool_input = input_data.get("tool_input")
         span.add_event(
             name="claude_agent.pre_tool_use",
@@ -71,6 +78,7 @@ async def _hfao_post_tool_use(
     span = trace.get_current_span()
     if span.is_recording():
         tool_name = str(input_data.get("tool_name", ""))
+        _stamp_session_id(span, input_data)
         tool_response = input_data.get("tool_response")
         span.add_event(
             name="claude_agent.post_tool_use",
@@ -90,6 +98,7 @@ async def _hfao_session_start(
 ) -> dict[str, Any]:
     span = trace.get_current_span()
     if span.is_recording():
+        _stamp_session_id(span, input_data)
         span.set_attribute("claude_agent.session.source", str(input_data.get("source", "")))
     return {}
 

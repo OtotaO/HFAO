@@ -283,6 +283,7 @@ def _build_common(span: Span, *, default_project_id: str) -> dict[str, Any]:
     else:
         tags = []
     metadata = _extract_metadata(span.attributes)
+    _add_replay_metadata(metadata, span)
     prompt_name, prompt_version, prompt_label = _prompt_fields(span)
     return {
         "project_id": project_id,
@@ -364,6 +365,41 @@ def _extract_metadata(attrs: dict[str, Any]) -> dict[str, str]:
         if k in attrs:
             md[k] = _to_str_or_none(attrs[k]) or ""
     return md
+
+
+# What the Stage 2 replay drivers resume from (§8.1, Q-42). The framework
+# extras emit each as a span attribute of the same name.
+_RESUME_KEYS = (
+    "langgraph.thread_id",
+    "openai_agents.run_state",
+    "claude_agent_sdk.session_id",
+)
+# Every key ``replay_support.framework_of`` reads.
+_FRAMEWORK_KEYS = ("framework", "openinference.framework", "hfao.framework")
+_OPENINFERENCE_SCOPE = "openinference.instrumentation."
+
+
+def _add_replay_metadata(md: dict[str, str], span: Span) -> None:
+    """Fill in the resume keys and ``framework`` (Q-42); explicit values win."""
+    for key in _RESUME_KEYS:
+        value = _to_str_or_none(span.attributes.get(key))
+        if value:
+            md.setdefault(key, value)
+    if any(md.get(key) for key in _FRAMEWORK_KEYS):
+        return
+    scope = span.scope_name or ""
+    if scope.startswith(_OPENINFERENCE_SCOPE):
+        framework = _clean_text(scope[len(_OPENINFERENCE_SCOPE) :].partition(".")[0])
+        # LangGraph has no scope of its own; its thread id tells it apart from
+        # plain LangChain, which has nothing to resume.
+        if framework == "langchain" and md.get("langgraph.thread_id"):
+            framework = "langgraph"
+    elif scope == "hfao.instrumentations.openai_agents":  # HFAOTracingProcessor
+        framework = "openai_agents"
+    else:
+        return
+    if framework:
+        md["framework"] = framework
 
 
 def _empty_usage() -> TokenUsage:

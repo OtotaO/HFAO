@@ -99,6 +99,10 @@ _REQUIRED_LITERAL: dict[str, str] = {
 }
 
 
+# Metadata a replay driver uses as an identifier (§16 Q-42).
+_RESUME_IDS = ("langgraph.thread_id", "claude_agent_sdk.session_id")
+
+
 _presidio_warned = False
 
 
@@ -223,7 +227,7 @@ class Redactor:
                 )
                 for tc in obs.tool_calls
             ],
-            metadata=self._values(obs.metadata),
+            metadata=self._metadata(obs.metadata),
             model_parameters=self._values(obs.model_parameters),
             tool_definitions=self._values(obs.tool_definitions),
         )
@@ -249,6 +253,15 @@ class Redactor:
 
     def _values(self, d: dict[str, str]) -> dict[str, str]:
         return {k: self.redact_text(v) for k, v in d.items()}
+
+    def _metadata(self, md: dict[str, str]) -> dict[str, str]:
+        out = self._values(md)
+        for key in _RESUME_IDS:
+            # Resuming "[REDACTED:phone]" would start a new thread, and its
+            # success would pass for a verified fix (§8.1 Stage 2).
+            if key in out and out[key] != md[key]:
+                del out[key]
+        return out
 
     # ---- internals ----
 

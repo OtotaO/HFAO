@@ -45,6 +45,10 @@ Or rely on the convenience installer which is a no-op when the
 ``agents`` package is not importable:
 
     openai_agents_extra.install()
+
+Replay needs the serialised ``RunState`` the run started from. It can hold
+user content, so it is sent only for runs opened inside
+:func:`using_run_state` (SPEC §16 Q-42).
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry import context as otel_context
@@ -71,6 +76,7 @@ _TRACER_NAME = "hfao.instrumentations.openai_agents"
 # Context key under which an attached processor context remembers the
 # context it replaced (see _restore_target).
 _PREV_CTX_KEY = otel_context.create_key("hfao.openai_agents.prev_context")
+_CTX_RUN_STATE = otel_context.create_key("hfao.openai_agents.run_state")
 
 # agents.tracing span class name → OpenInference span.kind.
 # Mapping is derived from the agents SDK's public span types; unknown
@@ -135,6 +141,9 @@ class HFAOTracingProcessor:
             name=name, context=ctx, attributes=attrs
         )
         otel_span.set_attribute("openinference.span.kind", kind)
+        run_state = otel_context.get_value(_CTX_RUN_STATE, ctx)
+        if run_state is not None:
+            otel_span.set_attribute("openai_agents.run_state", str(run_state))
         with self._lock:
             self._active[_span_key(span_obj)] = otel_span
         # Attach so spans opened in the SDK span's body nest under it. The
@@ -199,6 +208,23 @@ def _live_context(ctx: otel_context.Context) -> otel_context.Context:
 
 def _span_key(span_obj: Any) -> str:  # noqa: ANN401 — SDK duck type
     return str(getattr(span_obj, "span_id", None) or id(span_obj))
+
+
+@contextmanager
+def using_run_state(run_state: str) -> Iterator[None]:
+    """Record ``run_state`` on the agent spans of the block, for replay.
+
+    Opt-in, because the state can hold user content: pass
+    ``state.to_string()`` around the ``Runner.run(agent, state)`` it feeds.
+    Every span :class:`HFAOTracingProcessor` opens in the block carries a full
+    copy. The normalizer puts it in ``metadata["openai_agents.run_state"]``,
+    where :class:`OpenAIAgentsReplayDriver` reads it.
+    """
+    token = otel_context.attach(otel_context.set_value(_CTX_RUN_STATE, run_state))
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
 
 
 def install() -> bool:
@@ -466,4 +492,5 @@ __all__ = [
     "OpenAIAgentsReplayDriver",
     "install",
     "install_replay_driver",
+    "using_run_state",
 ]

@@ -10,9 +10,10 @@ driver (LangGraph checkpointer, OpenAI Agents SDK RunState, Claude Agent SDK
 spans, generic OpenInference / OTel GenAI without a framework tag — is
 ``False``.
 
-We infer the framework from observation metadata that the instrumentations
-emit (``framework`` / ``openinference.framework`` / span name prefixes). When
-no framework tag is present, we default to ``False`` — honest by default.
+We infer the framework from observation metadata: ``framework``, which the
+normalizer derives from the instrumentation scope (§16 Q-42) unless the span
+names one, ``openinference.framework`` / ``hfao.framework``, or the span name
+prefix. When no framework tag is present, we default to ``False`` — honest by default.
 """
 
 from __future__ import annotations
