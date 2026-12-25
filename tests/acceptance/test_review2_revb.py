@@ -116,3 +116,16 @@ def test_an_odd_start_time_in_a_batch_does_not_hide_the_stored_spans(
     assert store_batch(backend, offloader, (v2, [], [])) == _NONE_LEFT
     rows = backend.get_trace(project, "t1")
     assert [(r.model, _contents(r)) for r in rows] == [("second", ["hi"])] * len(v1)
+
+
+def test_a_batch_delivered_twice_keeps_the_merged_messages(
+    backend: StorageBackend, offloader: BodyOffloader, project: str
+) -> None:
+    """As after a crash, or a lost reply, between the write and its acknowledgement."""
+    v1 = _obs(project)
+    assert store_batch(backend, offloader, ([v1], [], [_message(project)])) == _NONE_LEFT
+    v2 = _obs(project, version=32, model="second")
+    for copy in (v2, v2, v1):
+        assert store_batch(backend, offloader, ([copy], [], [])) == _NONE_LEFT
+        [row] = backend.get_trace(project, "t1")
+        assert (row.model, _contents(row)) == ("second", ["hi"])

@@ -245,7 +245,8 @@ def _lookup(backend: StorageBackend, observations: list[Observation]) -> list[Ob
 
 def _with_messages_of(obs: Observation, stored: list[Observation]) -> Observation:
     # ClickHouse keeps one row per hour in which copies of the span started.
-    older = [o for o in stored if o.event_version < obs.event_version]
+    # An equal version is this copy itself, delivered again after it was stored.
+    older = [o for o in stored if o.event_version <= obs.event_version]
     if not older:
         return obs
     latest = max(older, key=lambda o: o.event_version)
