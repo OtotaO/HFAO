@@ -55,7 +55,9 @@ def test_causal_stage1_under_2s_on_200_span_trace(
     # The timing only means something if Stage 1 did its real work.
     assert all(e.method == "STATIC" for e in edges)
     assert by_type["TOOL_DEPENDENCY"] > 0
-    assert by_type["PROMPT_CONDITIONING"] > 0
+    # §16 Q-30: one edge per pair; here the conditioning rule matches the pairs the
+    # stronger dataflow rule does, so its evidence is merged into those edges.
+    assert any("sibling observation's output verbatim" in (e.evidence or "") for e in edges)
     assert by_type["DATAFLOW"] >= TRACE_SPANS - 1  # parent/child edges alone
 
     assert max(timings) < STAGE1_BUDGET_S, (
