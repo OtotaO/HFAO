@@ -500,6 +500,7 @@ def test_only_prefixed_endpoints_are_exported(cockpit_env: Path) -> None:
         "/cockpit.read.trace_detail",
         "/cockpit.read.ask_hfao",
         "/cockpit.write.add_dataset_item_from_trace",
+        "/cockpit.write.rerun_attribution",
         "/cockpit.read.subscriptions",
     ):
         assert expected in named

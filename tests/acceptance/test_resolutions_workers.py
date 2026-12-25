@@ -7,8 +7,10 @@ live ClickHouse. The process tests start the real commands.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -382,3 +384,52 @@ def test_worker_command_refuses_duckdb(monkeypatch: pytest.MonkeyPatch) -> None:
     res = CliRunner().invoke(cli_app, ["worker"])
     assert res.exit_code == 1
     assert "`hfao up` already runs the workers" in " ".join(res.output.split())
+
+
+# --------------------------------------------------------------------------- #
+# §10.2, Q-31: "Re-run causal attribution"
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def cockpit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """The cockpit module, imported afresh: it reads the environment then."""
+    monkeypatch.setenv("HFAO_DUCKDB_PATH", str(tmp_path / "hfao.duckdb"))
+    monkeypatch.setenv("HFAO_CONTROL_PLANE_DSN", f"sqlite:///{tmp_path / 'cp.db'}")
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
+    monkeypatch.delenv("HFAO_BACKEND", raising=False)
+    sys.modules.pop("apps.cockpit.cockpit", None)
+    yield importlib.import_module("apps.cockpit.cockpit")
+    sys.modules.pop("apps.cockpit.cockpit", None)
+
+
+def test_rerun_button_replaces_the_edges_of_stages_that_ran(cockpit: Any) -> None:
+    def edge(method: Any, source: str) -> CausalEdge:
+        return CausalEdge(
+            project_id="p1", trace_id="t1", source_observation_id=source,
+            target_observation_id="child", edge_type="PROMPT", confidence=0.5,
+            method=method, evidence="", replay_supported=False, computed_at=_NOW,
+        )
+
+    with cockpit._open_backend() as b:
+        # Status "ok" everywhere: a manual request needs no failure (§8.1).
+        b.write_events([_obs("t1", status="ok"), _obs("t1", "child", parent="root", status="ok")])
+        b.write_causal_edges([edge("STATIC", "stale"), edge("LLM_JUDGE", "earlier")])
+    [button] = [
+        f for f in cockpit.demo.fns.values() if f.api_name == "cockpit.write.rerun_attribution"
+    ]
+    message = button.fn("p1", " t1 ")
+    assert "1 static edges" in message
+    assert "earlier judge hypotheses are kept" in message
+    with cockpit._open_backend() as b:
+        stored = {(e.method, e.source_observation_id) for e in b.get_causal_edges("p1", "t1")}
+    assert stored == {("STATIC", "root"), ("LLM_JUDGE", "earlier")}
+    with cockpit._open_control_plane() as cp:
+        [entry] = cp.list_audit(cp.get_project("p1")["workspace_id"])
+    assert (entry["action"], entry["target"]) == ("rerun_causal_attribution", "p1/t1")
+    assert button.fn("p1", "nope") == "⚠ trace not found: nope"
+    # The table is reloaded after the run.
+    assert any(
+        f.name == "cockpit_read_trace_detail" and f.trigger_after == button._id
+        for f in cockpit.demo.fns.values()
+    )

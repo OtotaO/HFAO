@@ -54,6 +54,7 @@ from gradio.context import LocalContext
 from gradio.utils import get_space
 from hfao.auth import users
 from hfao.auth.rbac import Permission, Role, can, require_permission
+from hfao.compute.causal.pipeline import attribute_failure
 from hfao.config import HFAOConfig
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
@@ -318,6 +319,44 @@ def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
         ],
         "summary": _trace_summary(obs_dicts),
     }
+
+
+def cockpit_rerun_attribution(project: str, trace_id: str) -> str:
+    """"Re-run causal attribution" from Trace detail (§10.2 tab 3, §16 Q-31).
+
+    Runs the pipeline whatever the trace's status, and replaces the stored
+    edges of the stages that ran. Needs the ``member`` role, like an eval run:
+    both may call the judge model. Returns what happened, as Markdown.
+    """
+    project = _authorize(project, Permission.EVAL_RUN)
+    trace_id = (trace_id or "").strip()
+    if not trace_id:
+        raise ValueError("trace_id is required")
+    with _open_backend() as backend:
+        if not backend.get_trace(project, trace_id):
+            raise ValueError(f"trace not found: {trace_id}")
+        result = attribute_failure(
+            backend, project_id=project, trace_id=trace_id, config=CONFIG, force=True
+        )
+    with _open_control_plane() as cp:
+        pid = _ensure_project(cp, project)
+        cp.record_audit(
+            workspace_id=cp.get_project(pid)["workspace_id"],
+            actor=_actor(cp),
+            action="rerun_causal_attribution",
+            target=f"{pid}/{trace_id}",
+            details=json.dumps({"edges": len(result.edges)}),
+        )
+    judge = (
+        "The LLM judge did not run (no usable provider, or its call failed; see "
+        "the log), so earlier judge hypotheses are kept."
+        if result.skipped_judge
+        else f"{result.judge_edge_count} judge hypotheses."
+    )
+    return (
+        f"Attribution re-run: {result.static_edge_count} static edges, "
+        f"{result.stage2_flipped} replay-verified. {judge}"
+    )
 
 
 def cockpit_live_tail(project: str) -> str:
@@ -1687,6 +1726,8 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
             ],
             interactive=False,
         )
+        rerun_btn = gr.Button("Re-run causal attribution")
+        rerun_msg = gr.Markdown()
     with gr.Accordion("Add to dataset", open=False):
         with gr.Row():
             dataset_box = gr.Textbox(label="Dataset id (ds_…)", scale=2)
@@ -1706,6 +1747,12 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
             payload["scores_table"],
             payload["edges_table"],
         )
+
+    def _rerun(p: str, tid: str) -> str:
+        try:
+            return cockpit_rerun_attribution(p, tid)
+        except ValueError as exc:
+            return f"⚠ {exc}"
 
     def _add(p: str, ds: str, tid: str, oid: str) -> str:
         try:
@@ -1729,6 +1776,18 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
         api_name="cockpit.read.trace_detail",
     )
     trace_id_box.submit(fn, inputs=[project, trace_id_box], outputs=outputs, **_PRIVATE)
+    rerun_btn.click(
+        _exported(
+            _rerun,
+            "cockpit.write.rerun_attribution",
+            "Re-run causal attribution on one trace, replacing the edges of the "
+            "stages that ran. May call the configured judge model. Edges are "
+            "hypotheses unless replay-verified.",
+        ),
+        inputs=[project, trace_id_box],
+        outputs=[rerun_msg],
+        api_name="cockpit.write.rerun_attribution",
+    ).then(fn, inputs=[project, trace_id_box], outputs=outputs, **_PRIVATE)
     add_btn.click(
         _exported(
             _add,

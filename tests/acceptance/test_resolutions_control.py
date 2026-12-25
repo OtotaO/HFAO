@@ -566,7 +566,7 @@ def test_viewers_cannot_write_through_the_api(server: Any, cli_dsn: str) -> None
     cockpit, client = server
     vera = client("vera")
     writes = [f for f in cockpit.demo.fns.values() if str(f.api_name).startswith("cockpit.write.")]
-    assert len(writes) == 7
+    assert len(writes) == 8
     for fn in writes:
         args = _arguments(cockpit, fn, "pa")
         message = _refusal(vera.predict, *args, api_name=f"/{fn.api_name}")
