@@ -12,13 +12,15 @@ Both OTLP endpoints require an API key once one has been issued (§16 Q-22,
 
 A background ``IngestWriter`` drains the configured ``IngestBuffer`` in
 batches and writes to the storage backend. Backpressure on 80% buffer
-fill returns 429 with ``Retry-After: 1`` (§7.3). The buffer is selected
+fill returns 429 with ``Retry-After: 1`` (§7.3), a Redis that does not
+answer 503 with the same header (§16 Q-58). The buffer is selected
 via ``hfao.ingest.buffer.make_buffer`` (memory or Redis) from the
 configured ``HFAO_REDIS_URL``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextlib
 import gc
@@ -29,9 +31,10 @@ import threading
 import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from google.protobuf.json_format import MessageToJson
 from google.protobuf.message import Message
@@ -45,7 +48,7 @@ from starlette.routing import Route
 from hfao.config import HFAOConfig
 from hfao.ingest.auth import IngestAuth, IngestDenied
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
-from hfao.ingest.buffer import IngestBuffer, Rows, make_buffer
+from hfao.ingest.buffer import BufferUnavailableError, IngestBuffer, Rows, make_buffer
 from hfao.ingest.flush import bisect_rows, is_connection_error, store_rows
 from hfao.ingest.messages import (
     MERGE_GROUP,
@@ -70,7 +73,10 @@ from hfao.storage import StorageBackend
 
 log = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 _BATCH_MAX_AGE_S = 2.0
+_UNAVAILABLE_WAIT_S = 1.0
 _RETRY_DELAYS_S = (0.1, 0.5, 2.0)
 _STOP_DRAIN_DEADLINE_S = 10.0
 _GC_THRESHOLD = (50_000, 20, 20)
@@ -134,6 +140,9 @@ class IngestWriter:
                 # Only after the batch is persisted or dead-lettered: a crash
                 # before this point leaves it recoverable (§7.2).
                 self._commit()
+            except BufferUnavailableError:
+                # Reported by the buffer, which delivers the batch again.
+                self._stop.wait(_UNAVAILABLE_WAIT_S)
             except Exception:  # noqa: BLE001 — the writer must never die
                 log.exception("ingest writer loop error; continuing")
                 self._stop.wait(0.1)
@@ -177,6 +186,8 @@ class IngestWriter:
                 if scores:
                     self._backend.write_scores(scores)
                 return
+            except BufferUnavailableError:
+                raise  # no merge lock: the batch is fine and stays in the buffer
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 log.warning("ingest flush failed (will retry): %s", e)
@@ -229,6 +240,56 @@ class _Metrics:
         )
 
 
+class _RequestBuffer:
+    """The buffer as request handlers use it.
+
+    Calls to a buffer server may wait, so they run in a thread. There is one
+    thread: nothing gets between the check and the put, and requests that
+    queued up while Redis was silent are refused right after the first one.
+    """
+
+    def __init__(self, buffer: IngestBuffer) -> None:
+        self._buffer = buffer
+        self._thread = ThreadPoolExecutor(1, "hfao-ingest-buffer") if buffer.durable else None
+
+    async def full(self, *, messages: bool = False) -> bool:
+        return await self._call(partial(self._full, messages))
+
+    async def put(
+        self,
+        observations: list[Observation],
+        scores: list[Score],
+        messages: list[MessageEvent] | None = None,
+    ) -> bool:
+        """Accept the rows, unless the buffer is full; ``messages`` is for logs."""
+        return await self._call(partial(self._put, observations, scores, messages))
+
+    def close(self) -> None:
+        if self._thread is not None:
+            self._thread.shutdown(wait=False)
+
+    async def _call(self, call: Callable[[], T]) -> T:
+        if self._thread is None:
+            return call()
+        return await asyncio.get_running_loop().run_in_executor(self._thread, call)
+
+    def _full(self, messages: bool) -> bool:
+        return self._buffer.near_full() or (messages and self._buffer.messages_near_full())
+
+    def _put(
+        self,
+        observations: list[Observation],
+        scores: list[Score],
+        messages: list[MessageEvent] | None,
+    ) -> bool:
+        if self._full(messages is not None):
+            return False
+        self._buffer.put(observations, scores)
+        if messages:
+            self._buffer.put_messages(messages)
+        return True
+
+
 def create_app(
     *,
     backend: StorageBackend,
@@ -246,6 +307,7 @@ def create_app(
     )
     auth = IngestAuth(config.control_plane_dsn)
     metrics = _Metrics(config.project)
+    requests = _RequestBuffer(buffer)
 
     async def health(_: Request) -> Response:
         return JSONResponse({"status": "ok"})
@@ -258,6 +320,8 @@ def create_app(
             response = await handle
         except IngestDenied as e:
             return _denied(e)
+        except BufferUnavailableError as e:
+            return _unavailable(str(e))
         if response.status_code == 429:
             metrics.count_rejected()
         return response
@@ -267,7 +331,7 @@ def create_app(
             _handle_traces(
                 request,
                 auth=auth,
-                buffer=buffer,
+                buffer=requests,
                 config=config,
                 redactor=redactor,
                 body_offloader=body_offloader,
@@ -277,7 +341,7 @@ def create_app(
 
     async def v1_logs(request: Request) -> Response:
         return await guarded(
-            _handle_logs(request, auth=auth, buffer=buffer, config=config, redactor=redactor)
+            _handle_logs(request, auth=auth, buffer=requests, config=config, redactor=redactor)
         )
 
     @contextlib.asynccontextmanager
@@ -293,6 +357,7 @@ def create_app(
             finally:
                 # After the span writer: the last merge attempt needs its rows.
                 merger.stop()
+                requests.close()
                 buffer.close()
                 auth.close()
 
@@ -313,8 +378,12 @@ def _denied(e: IngestDenied) -> Response:
     if e.status == 401:
         headers["WWW-Authenticate"] = "Bearer"
     elif e.status == 503:
-        headers["Retry-After"] = "1"
+        return _unavailable(str(e))
     return JSONResponse({"error": str(e)}, status_code=e.status, headers=headers)
+
+
+def _unavailable(reason: str) -> Response:
+    return JSONResponse({"error": reason}, status_code=503, headers={"Retry-After": "1"})
 
 
 def _foreign(projects: set[str], identity: Identity | None) -> str:
@@ -406,14 +475,14 @@ async def _handle_traces(
     request: Request,
     *,
     auth: IngestAuth,
-    buffer: IngestBuffer,
+    buffer: _RequestBuffer,
     config: HFAOConfig,
     redactor: Redactor,
     body_offloader: BodyOffloader,
     prices: PriceTable,
 ) -> Response:
     identity = await auth.identify(request.headers.get("authorization"))
-    if buffer.near_full():
+    if await buffer.full():
         return _too_busy()
     body = await _read_body(request, config.ingest_max_body_bytes)
     if isinstance(body, Response):
@@ -463,11 +532,9 @@ async def _handle_traces(
         scores.extend(span_scores)
     if foreign and not observations:
         raise IngestDenied(403, _foreign(denied, identity))
-    # Re-check after the awaits above: concurrent uploads may have filled the
-    # buffer meanwhile. No await between here and put().
-    if buffer.near_full():
+    # Checks again: concurrent uploads may have filled the buffer meanwhile.
+    if not await buffer.put(observations, scores):
         return _too_busy()
-    buffer.put(observations, scores)
     resp = trace_service_pb2.ExportTraceServiceResponse()
     if failed or foreign:
         # OTLP/HTTP: a partially accepted request MUST report the rejected
@@ -496,12 +563,12 @@ async def _handle_logs(
     request: Request,
     *,
     auth: IngestAuth,
-    buffer: IngestBuffer,
+    buffer: _RequestBuffer,
     config: HFAOConfig,
     redactor: Redactor,
 ) -> Response:
     identity = await auth.identify(request.headers.get("authorization"))
-    if buffer.near_full() or buffer.messages_near_full():
+    if await buffer.full(messages=True):
         return _too_busy()
     body = await _read_body(request, config.ingest_max_body_bytes)
     if isinstance(body, Response):
@@ -565,11 +632,10 @@ async def _handle_logs(
     foreign = len(accepted) - len(allowed)
     if foreign and not allowed:
         raise IngestDenied(403, _foreign(denied, identity))
-    # No await between here and the puts.
-    if buffer.near_full() or buffer.messages_near_full():
+    scores = [s for _, scs, _ in allowed for s in scs]
+    messages = [m for _, _, msgs in allowed for m in msgs]
+    if not await buffer.put([], scores, messages):
         return _too_busy()
-    buffer.put([], [s for _, scs, _ in allowed for s in scs])
-    buffer.put_messages([m for _, _, msgs in allowed for m in msgs])
     resp = logs_service_pb2.ExportLogsServiceResponse()
     if invalid or foreign:
         reasons: list[str] = []

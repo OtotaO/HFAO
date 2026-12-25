@@ -355,6 +355,8 @@ class MessageMerger:
     def _guarded_pass(self, *, final: bool) -> None:
         try:
             self._pass(final=final)
+        except ConnectionError as e:  # Redis; the buffer keeps what is not acknowledged
+            log.debug("message merge pass cut short: %s", e)
         except Exception:  # noqa: BLE001 — the merger must never die
             log.exception("message merge pass failed; continuing")
 

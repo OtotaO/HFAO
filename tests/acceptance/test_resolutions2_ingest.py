@@ -2,23 +2,41 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import shutil
+import signal
+import socket
+import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import hfao.ingest.buffer as buffer_mod
 import hfao.ingest.messages as messages_mod
 import hfao.ingest.server as server_mod
+import httpx
 import pytest
 from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import LocalBodyStore
-from hfao.ingest.buffer import IngestBuffer, MemoryBuffer, RedisBuffer
+from hfao.ingest.buffer import (
+    BufferUnavailableError,
+    IngestBuffer,
+    MemoryBuffer,
+    RedisBuffer,
+    redis_dead_letters,
+    redis_merge_lock,
+)
 from hfao.ingest.flush import bisect_rows
+from hfao.ingest.messages import MessageEvent
 from hfao.ingest.normalize import normalize
 from hfao.ingest.prices import ModelPrice
 from hfao.ingest.server import IngestWriter, create_app
@@ -366,3 +384,337 @@ def test_the_input_a_span_carries_wins_over_system_messages(
 
 def test_messages_wait_about_four_minutes_for_their_span() -> None:
     assert 230 <= sum(messages_mod._RETRY_DELAYS_S) <= 270  # pyright: ignore[reportPrivateUsage]
+
+
+# --------------------------------------------------------------------------
+# Q-58 — Redis does not answer
+# --------------------------------------------------------------------------
+
+_TIMEOUT_S = 0.5
+
+
+@pytest.fixture
+def short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert buffer_mod._SOCKET_TIMEOUT_S > server_mod._BATCH_MAX_AGE_S  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(buffer_mod, "_SOCKET_TIMEOUT_S", _TIMEOUT_S)
+    monkeypatch.setattr(buffer_mod, "_DOWN_HOLD_S", _TIMEOUT_S + 0.3)
+    monkeypatch.setattr(server_mod, "_UNAVAILABLE_WAIT_S", 0.1)
+
+
+@pytest.fixture(params=["silent", "refused"])
+def dead_redis(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Connects but never replies, or does not connect at all."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        if request.param == "silent":
+            sock.listen(128)
+        yield f"redis://127.0.0.1:{sock.getsockname()[1]}/0"
+
+
+class _Redis:
+    """A Redis of this test's own, to be paused and killed."""
+
+    def __init__(self, directory: Path) -> None:
+        exe = shutil.which("redis-server")
+        if exe is None:
+            pytest.skip("redis-server not installed")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.url = f"redis://127.0.0.1:{self.port}/0"
+        self._command = [
+            exe, "--port", str(self.port), "--bind", "127.0.0.1", "--save", "",
+            "--appendonly", "yes", "--appendfsync", "always", "--dir", str(directory),
+        ]  # fmt: skip
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> None:
+        self._process = subprocess.Popen(self._command, stdout=subprocess.DEVNULL)
+
+        def up() -> bool:
+            with suppress(OSError):
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return True
+            return False
+
+        _wait(up)
+
+    def signal(self, number: signal.Signals) -> None:
+        assert self._process is not None
+        self._process.send_signal(number)
+
+    def kill(self) -> None:
+        if self._process is not None:
+            self._process.kill()
+            self._process.wait(timeout=10)
+
+
+@pytest.fixture
+def own_redis(tmp_path: Path) -> Iterator[_Redis]:
+    directory = tmp_path / "redis"
+    directory.mkdir()
+    r = _Redis(directory)
+    yield r
+    r.kill()
+
+
+def _duckdb() -> DuckDBBackend:
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    return db
+
+
+def test_requests_get_503_quickly_and_others_are_served_meanwhile(
+    dead_redis: str, short_timeouts: None, tmp_path: Path
+) -> None:
+    s = _Stack(_duckdb(), RedisBuffer(dead_redis), tmp_path)  # no consumer is running
+    time.sleep(_TIMEOUT_S + 0.4)  # past what the constructor found out
+
+    async def main() -> tuple[list[httpx.Response], float, float]:
+        transport = httpx.ASGITransport(app=s.client.app)  # type: ignore[arg-type]  # its Any app
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            started = time.monotonic()
+            posts = [
+                asyncio.create_task(client.post(path, content=body, headers=_JSON))
+                for path, body in [
+                    ("/v1/traces", _trace("p")),
+                    ("/v1/logs", _logs("p", _USER)),
+                ]
+                * 10
+            ]
+            slowest, last = 0.0, time.monotonic()
+            while not all(p.done() for p in posts):
+                await asyncio.sleep(0.01)
+                assert (await client.get("/health")).status_code == 200
+                slowest, last = max(slowest, time.monotonic() - last), time.monotonic()
+            return [await p for p in posts], time.monotonic() - started, slowest
+
+    replies, took, slowest = asyncio.run(main())
+    assert {(r.status_code, r.headers.get("retry-after")) for r in replies} == {(503, "1")}
+    assert took < _TIMEOUT_S * 3  # not one timeout after the other
+    assert slowest < _TIMEOUT_S * 0.8  # the event loop is not blocked
+
+
+def test_every_other_client_gives_up_too(dead_redis: str, short_timeouts: None) -> None:
+    import redis
+
+    started = time.monotonic()
+    with pytest.raises(BufferUnavailableError), redis_merge_lock(dead_redis):
+        pass
+    with pytest.raises((redis.ConnectionError, redis.TimeoutError)):
+        next(redis_dead_letters(dead_redis))
+    buf = RedisBuffer(dead_redis)
+    for call in (partial(buf.drain, 0.1), buf.take_messages, partial(buf.put_dlq, [], [], [_MSG])):
+        with pytest.raises(BufferUnavailableError):
+            call()
+    with pytest.raises(BufferUnavailableError), buf.merge_lock():
+        pass
+    assert time.monotonic() - started < _TIMEOUT_S * 14
+
+
+@pytest.mark.parametrize("outage", ["paused", "killed"])
+def test_ingest_goes_on_when_redis_comes_back(
+    own_redis: _Redis,
+    outage: str,
+    short_timeouts: None,
+    quick: None,
+    tmp_path: Path,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(buffer_mod, "_MERGE_LOCK_LIFETIME_S", 1.0)
+    own_redis.start()
+    db = _duckdb()
+    buf = RedisBuffer(own_redis.url)
+    spans = [f"{i:016x}" for i in range(1, 7)]
+    with _Stack(db, buf, tmp_path) as s:
+        for span in spans[:3]:
+            assert s.post("/v1/traces", _trace(project, span)) == 200
+            assert s.post("/v1/logs", _logs(project, _USER, span=span)) == 200
+        # What was acknowledged a moment ago is still on its way.
+        if outage == "paused":
+            own_redis.signal(signal.SIGSTOP)
+        else:
+            own_redis.kill()
+        for _ in range(3):
+            assert s.post("/v1/traces", _trace(project, spans[3])) == 503
+            assert s.post("/v1/logs", _logs(project, _USER, span=spans[3])) == 503
+        if outage == "paused":
+            time.sleep(_TIMEOUT_S * 2)  # every thread has run into its timeout
+            own_redis.signal(signal.SIGCONT)
+        else:
+            own_redis.start()
+        for span in spans[3:]:
+            _wait(lambda x=span: s.post("/v1/traces", _trace(project, x)) == 200)
+            _wait(lambda x=span: s.post("/v1/logs", _logs(project, _USER, span=x)) == 200)
+
+        def merged() -> list[str]:
+            rows = db.get_trace(project, "a" * 32)
+            return sorted(o.observation_id for o in rows if o.input and "hi" in o.input)
+
+        _wait(lambda: merged() == spans)
+        client = buf._client  # pyright: ignore[reportPrivateUsage]
+        _wait(lambda: client.xlen("hfao:ingest") == client.xlen("hfao:messages") == 0)
+    assert buf.dlq_size == 0
+    assert len(db.get_trace(project, "a" * 32)) == len(spans)
+    reported = [r.getMessage() for r in caplog.records if "answer" in r.getMessage()]
+    assert reported and len(reported) < 20 and "Redis answers again" in reported
+    assert not [r for r in caplog.records if r.exc_info]
+
+
+def test_ingest_may_start_before_redis(
+    own_redis: _Redis, short_timeouts: None, quick: None, tmp_path: Path, project: str
+) -> None:
+    db = _duckdb()
+    with _Stack(db, RedisBuffer(own_redis.url), tmp_path) as s:
+        assert s.post("/v1/traces", _trace(project)) == 503
+        own_redis.start()
+        _wait(lambda: s.post("/v1/traces", _trace(project)) == 200)
+        _wait(lambda: db.get_trace(project, "a" * 32))
+
+
+_MSG = MessageEvent(
+    project_id="p",
+    trace_id="t",
+    observation_id="o",
+    name="gen_ai.user.message",
+    timestamp=_T0,
+    message='{"role": "user", "content": "hi"}',
+)
+
+
+@pytest.fixture
+def lose_reply(monkeypatch: pytest.MonkeyPatch) -> Callable[[RedisBuffer, str], None]:
+    """Makes Redis carry out the next such command without the client knowing."""
+    import redis
+
+    def arrange(buf: RedisBuffer, command: str) -> None:
+        client = buf._client  # pyright: ignore[reportPrivateUsage]
+        owner = redis.client.Pipeline if command == "execute" else client
+        real = getattr(owner, command)
+
+        def lost(*args: Any, **kwargs: Any) -> None:
+            real(*args, **kwargs)
+            monkeypatch.setattr(owner, command, real)
+            raise redis.TimeoutError("Timeout reading from socket")
+
+        monkeypatch.setattr(owner, command, lost)
+
+    return arrange
+
+
+def test_a_span_sent_again_after_a_lost_reply_is_stored_once(
+    redis_url: str,
+    lose_reply: Callable[[RedisBuffer, str], None],
+    short_timeouts: None,
+    quick: None,
+    tmp_path: Path,
+    project: str,
+) -> None:
+    db = _duckdb()
+    buf = RedisBuffer(redis_url)
+    s = _Stack(db, buf, tmp_path)  # not running yet, so that both copies wait
+    for path, body, command in [
+        ("/v1/traces", _trace(project), "xadd"),
+        ("/v1/logs", _logs(project, _USER, _TOOL), "execute"),
+    ]:
+        lose_reply(buf, command)
+        assert s.post(path, body) == 503
+        time.sleep(_TIMEOUT_S + 0.4)
+        assert s.post(path, body) == 200
+    client = buf._client  # pyright: ignore[reportPrivateUsage]
+    assert (client.xlen("hfao:ingest"), client.xlen("hfao:messages")) == (2, 4)
+    with s:
+        _wait(lambda: client.xlen("hfao:ingest") == client.xlen("hfao:messages") == 0)
+        assert len(db.get_trace(project, "a" * 32)) == 1
+        assert [m["content"] for m in s.input(project)] == ["hi", "4 degrees"]
+
+
+def test_entries_are_delivered_again_when_a_reply_was_lost(
+    redis_url: str, lose_reply: Callable[[RedisBuffer, str], None], short_timeouts: None
+) -> None:
+    buf = RedisBuffer(redis_url)
+    buf.put_messages([_MSG])
+    lose_reply(buf, "xreadgroup")
+    with pytest.raises(BufferUnavailableError):
+        buf.take_messages()
+    held = buf.take_messages()
+    assert [m for _, m in held] == [_MSG]  # now, not after the reclaim time of 5 min
+    buf.put_messages([_MSG])
+    lose_reply(buf, "xreadgroup")
+    with pytest.raises(BufferUnavailableError):
+        buf.take_messages()
+    more = buf.take_messages()
+    assert len(more) == 1 and more[0][0] != held[0][0]  # without those already held
+    # An acknowledgement whose fate is unknown can be repeated.
+    lose_reply(buf, "execute")
+    with pytest.raises(BufferUnavailableError):
+        buf.ack_messages([held[0][0]])
+    buf.ack_messages([held[0][0], more[0][0]])
+    assert buf.take_messages() == []
+    assert buf._client.xlen("hfao:messages") == 0  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_failed_acknowledgement_leaves_nothing_behind(
+    redis_url: str, short_timeouts: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry acknowledged but not deleted would fill the stream for good."""
+    import redis
+
+    buf = RedisBuffer(redis_url)
+    [obs] = normalize(Span(trace_id="t", span_id="s", name="x", start_time=_T0))
+    buf.put([obs], [])
+    buf.put_messages([_MSG])
+    assert len(buf.drain(0.1)[0]) == 1
+    [(token, _)] = buf.take_messages()
+
+    def fail(*_: object, **__: object) -> None:
+        raise redis.TimeoutError("Timeout writing to socket")
+
+    with monkeypatch.context() as m:
+        m.setattr(redis.client.Pipeline, "execute", fail)
+        m.setattr(buf._client, "xdel", fail)  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(BufferUnavailableError):
+            buf.commit()
+        with pytest.raises(BufferUnavailableError):
+            buf.ack_messages([token])
+    assert len(buf.drain(0.1)[0]) == 1
+    buf.commit()
+    [(token, _)] = buf.take_messages()
+    buf.ack_messages([token])
+    client = buf._client  # pyright: ignore[reportPrivateUsage]
+    assert (client.xlen("hfao:ingest"), client.xlen("hfao:messages")) == (0, 0)
+
+
+def test_a_batch_that_cannot_get_the_merge_lock_waits_for_redis(
+    redis_url: str,
+    short_timeouts: None,
+    quick: None,
+    tmp_path: Path,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its rows are fine, so they do not belong in the dead letters."""
+    db = _duckdb()
+    buf = RedisBuffer(redis_url)
+    real = buf.merge_lock
+    tries = threading.Semaphore(0)
+
+    def no_lock_yet() -> Any:
+        tries.release()
+        raise BufferUnavailableError("cannot take the message merge lock")
+
+    monkeypatch.setattr(buf, "merge_lock", no_lock_yet)
+    with _Stack(db, buf, tmp_path) as s:
+        assert s.post("/v1/traces", _trace(project)) == 200
+        _wait(lambda: db.get_trace(project, "a" * 32))
+        # A stored span that is sent again is written under the lock.
+        assert s.post("/v1/traces", _trace(project, **{"gen_ai.request.model": "second"})) == 200
+        assert all(tries.acquire(timeout=5) for _ in range(6))
+        assert buf.dlq_size == 0
+        s.writer._write_events = partial(  # pyright: ignore[reportPrivateUsage]
+            messages_mod.write_observations, db, real
+        )
+        _wait(lambda: db.get_trace(project, "a" * 32)[0].model == "second")
+    assert buf.dlq_size == 0
