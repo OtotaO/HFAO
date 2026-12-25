@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import threading
 import time
@@ -199,3 +200,20 @@ def test_messages_being_merged_stay_with_their_worker_until_it_stops(
         got += [m.observation_id for _, m in second.take_messages()]
         time.sleep(0.05)
     assert sorted(got) == ["o1", "o2", "o3", "o4"]
+
+
+def test_a_dropped_buffer_leaves_no_thread_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Else it would claim its entries for as long as the process runs."""
+
+    def keepers() -> set[threading.Thread]:
+        return {t for t in threading.enumerate() if t.name == "hfao-ingest-keep"}
+
+    # pytest keeps log records, and with this one the exception and its frames.
+    monkeypatch.setattr(buffer_mod.log, "disabled", True)
+    before = keepers()
+    buf = RedisBuffer("redis://127.0.0.1:1")  # nothing listens there
+    (thread,) = keepers() - before
+    del buf
+    gc.collect()  # the failed connection leaves a reference cycle
+    thread.join(timeout=5)
+    assert not thread.is_alive()

@@ -300,6 +300,22 @@ def test_a_day_of_full_batches_fits_the_memory() -> None:
 # --------------------------------------------------------------------------- #
 
 
+_earlier_threads: set[threading.Thread] = set()
+
+
+@pytest.fixture(autouse=True)
+def _remember_threads() -> None:  # pyright: ignore[reportUnusedFunction]  # autouse
+    """Other test files may have left some; this file checks its own."""
+    _earlier_threads.clear()
+    _earlier_threads.update(threading.enumerate())
+
+
+def _own_threads() -> list[str]:
+    """HFAO's threads that started during this test and still run."""
+    new = set(threading.enumerate()) - _earlier_threads
+    return [t.name for t in new if t.name.startswith("hfao-")]
+
+
 def _wait(check: Callable[[], Any], timeout: float = 20.0) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -369,7 +385,7 @@ def test_the_set_covers_the_default_project(
     assert row["total_cost_usd"] == 1.0
     assert control.project_ids() == {"app"}
     assert "background workers ready" in caplog.text
-    assert not [t for t in threading.enumerate() if t.name.startswith("hfao-")]
+    assert not _own_threads()
 
 
 def test_no_worker_calls_a_provider_without_a_key(
@@ -464,7 +480,7 @@ def _run_up(tmp_path: Path, start_cockpit: Any, *, ports: list[int], stop: Any =
 
 
 def _assert_nothing_runs(tmp_path: Path, ports: list[int]) -> None:
-    assert not [t.name for t in threading.enumerate() if t.name.startswith("hfao-")]
+    assert not _own_threads()
     for port in ports:
         with socket.socket() as s:
             s.bind(("127.0.0.1", port))

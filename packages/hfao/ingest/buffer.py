@@ -28,6 +28,7 @@ import socket
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -437,17 +438,25 @@ class RedisBuffer:
             self._ensure_group(self._stream)
             self._ensure_group(self._message_stream)
         self._closed = threading.Event()
-        threading.Thread(target=self._keep_all, name="hfao-ingest-keep", daemon=True).start()
+        # The thread must not keep a buffer alive, and with it the claim on its
+        # entries, that was dropped without close().
+        weakref.finalize(self, self._closed.set)
+        threading.Thread(
+            target=_keep_until_closed,
+            args=(weakref.ref(self), self._closed),
+            name="hfao-ingest-keep",
+            daemon=True,
+        ).start()
 
-    def _keep_all(self) -> None:
-        while not self._closed.wait(_KEEP_INTERVAL_S):
-            try:
-                self._keep(self._stream, self._inflight)
-                self._keep(self._message_stream, list(self._taken))
-            except BufferUnavailableError:
-                pass  # reported already
-            except Exception:  # noqa: BLE001 — must go on with the next round
-                log.exception("cannot keep the entries being worked on; continuing")
+    def keep_taken(self) -> None:
+        """Keep other workers from reclaiming what this one is working on."""
+        try:
+            self._keep(self._stream, self._inflight)
+            self._keep(self._message_stream, list(self._taken))
+        except BufferUnavailableError:
+            pass  # reported already
+        except Exception:  # noqa: BLE001 — must go on with the next round
+            log.exception("cannot keep the entries being worked on; continuing")
 
     def _keep(self, stream: str, ids: Sequence[object]) -> None:
         """Reset the idle time of entries; skips those acknowledged meanwhile."""
@@ -797,6 +806,16 @@ class RedisBuffer:
             return int(depth)
         except (TypeError, ValueError):
             return 0
+
+
+def _keep_until_closed(
+    buffer: weakref.ReferenceType[RedisBuffer], closed: threading.Event
+) -> None:
+    while not closed.wait(_KEEP_INTERVAL_S):
+        if (b := buffer()) is None:
+            return
+        b.keep_taken()
+        del b  # else it stays alive during the wait
 
 
 def _redis_client(redis_url: str) -> Any:

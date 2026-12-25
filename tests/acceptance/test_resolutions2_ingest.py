@@ -488,7 +488,8 @@ def _duckdb() -> DuckDBBackend:
 def test_requests_get_503_quickly_and_others_are_served_meanwhile(
     dead_redis: str, short_timeouts: None, tmp_path: Path
 ) -> None:
-    s = _Stack(_duckdb(), RedisBuffer(dead_redis), tmp_path)  # no consumer is running
+    buf = RedisBuffer(dead_redis)
+    s = _Stack(_duckdb(), buf, tmp_path)  # no consumer is running
     time.sleep(_TIMEOUT_S + 0.4)  # past what the constructor found out
 
     async def main() -> tuple[list[httpx.Response], float, float]:
@@ -511,6 +512,7 @@ def test_requests_get_503_quickly_and_others_are_served_meanwhile(
             return [await p for p in posts], time.monotonic() - started, slowest
 
     replies, took, slowest = asyncio.run(main())
+    buf.close()
     assert {(r.status_code, r.headers.get("retry-after")) for r in replies} == {(503, "1")}
     assert took < _TIMEOUT_S * 3  # not one timeout after the other
     assert slowest < _TIMEOUT_S * 0.8  # the event loop is not blocked
@@ -531,6 +533,7 @@ def test_every_other_client_gives_up_too(dead_redis: str, short_timeouts: None) 
     with pytest.raises(BufferUnavailableError), buf.merge_lock():
         pass
     assert time.monotonic() - started < _TIMEOUT_S * 14
+    buf.close()
 
 
 @pytest.mark.parametrize("outage", ["paused", "killed"])
