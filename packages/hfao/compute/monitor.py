@@ -37,11 +37,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
-from urllib.parse import urlsplit
 
 import httpx
 
 from hfao.schema.monitors import Alert, Monitor, MonitorOperator
+from hfao.webhooks import ChannelError, parse_channel, resolve_channel
 
 if TYPE_CHECKING:
     from hfao.compute.causal.judge import Judge
@@ -342,38 +342,48 @@ WebhookFn = Callable[[str, dict[str, Any]], tuple[bool, str | None]]
 def http_webhook(url: str, payload: dict[str, Any]) -> tuple[bool, str | None]:
     """POST ``payload`` as JSON once. Returns ``(ok, error_message)``.
 
-    Only absolute ``http``/``https`` URLs are posted to, redirects are not
-    followed, and only a 2xx response is success. The error is one of
-    ``unsupported channel URL``, ``HTTP <status>``, or ``HTTP request failed``:
-    response bodies and exception text are not copied into
-    ``delivery_errors``. A malformed URL or an IDNA failure in the socket
-    resolver is reported the same way, so one bad channel cannot skip alert
-    recording.
+    Only http(s) URLs are posted to (§16 Q-34), and only when every address
+    of the host is allowed (Q-33). The connection goes to one of the checked
+    addresses, never to a second lookup of the name; the original name stays
+    in the ``Host`` header and in TLS server-name and certificate checks.
+    Environment proxies are not used because a proxy would do its own lookup.
 
-    Destination-address restrictions are SPEC §16 Q-33 (pending). Email
-    channels are SPEC §16 Q-34 (pending).
+    Redirects are not followed, and only a 2xx response is success. The error
+    is ``unsupported channel``, a refused destination, ``HTTP <status>``, or
+    ``HTTP request failed``: response bodies and exception text are not copied
+    into ``delivery_errors``, and one bad channel cannot skip alert recording.
     """
     try:
-        parsed = urlsplit(url)
-        scheme = parsed.scheme.lower()
-        # ``hostname`` can raise UnicodeError while decoding the netloc.
-        hostname = parsed.hostname
-    except (ValueError, UnicodeError):
-        # ``urlsplit`` rejects some broken IPv6 literals (``http://[::1``)
-        # with ValueError. That must not escape: MonitorEngine records the
-        # alert only after every channel returns.
-        return False, "unsupported channel URL"
-    if scheme not in ("http", "https") or not hostname:
-        return False, "unsupported channel URL"
-    try:
-        resp = httpx.post(url, json=payload, timeout=5.0, follow_redirects=False)
-    except (httpx.HTTPError, UnicodeError):
-        # httpcore wraps OSError, not the UnicodeError the resolver raises
-        # for an over-long or empty DNS label.
+        target = parse_channel(url)
+        addresses = resolve_channel(target)
+    except ChannelError as exc:
+        return False, str(exc)
+    except (OSError, UnicodeError):
+        # UnicodeError: an over-long or empty DNS label fails IDNA encoding.
         return False, "HTTP request failed"
-    if not 200 <= resp.status_code < 300:
-        return False, f"HTTP {resp.status_code}"
-    return True, None
+    with httpx.Client(
+        # Built separately so that SSL_CERT_FILE still applies.
+        verify=httpx.create_ssl_context(),
+        trust_env=False,
+        timeout=5.0,
+        follow_redirects=False,
+    ) as client:
+        for address in addresses:
+            try:
+                resp = client.post(
+                    target.copy_with(host=address),
+                    json=payload,
+                    headers={"Host": target.netloc.decode("ascii")},
+                    extensions={"sni_hostname": target.raw_host.decode("ascii")},
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                continue
+            except httpx.HTTPError:
+                break
+            if not 200 <= resp.status_code < 300:
+                return False, f"HTTP {resp.status_code}"
+            return True, None
+    return False, "HTTP request failed"
 
 
 class MonitorEngine:

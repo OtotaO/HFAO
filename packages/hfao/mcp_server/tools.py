@@ -364,7 +364,11 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         match_signal_name: str = "*",
         match_min_severity: str = "info",
     ) -> dict[str, Any]:
-        """Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``."""
+        """Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``.
+
+        ``channels`` are http(s) webhook URLs. Private addresses are refused
+        unless ``HFAO_WEBHOOK_ALLOW_PRIVATE`` is set.
+        """
         if deps.config.mcp_read_only:
             raise AuthError("server is in read-only mode (HFAO_MCP_READ_ONLY=true)")
         identity = authorize_project_permission(

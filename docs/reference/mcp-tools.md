@@ -164,7 +164,7 @@ List routing subscriptions for ``project`` (§16 Q-19).
 
 ### `create_subscription`
 
-Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``.
+Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``. ``channels`` are http(s) webhook URLs. Private addresses are refused unless ``HFAO_WEBHOOK_ALLOW_PRIVATE`` is set.
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |

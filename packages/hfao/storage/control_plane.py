@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import psycopg
 
+from hfao.webhooks import validate_channels
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workspaces (
     id           TEXT PRIMARY KEY,
@@ -940,6 +942,7 @@ class ControlPlane:
     ) -> dict[str, Any]:
         if operator not in ("gt", "lt", "gte", "lte", "eq"):
             raise ValueError(f"invalid operator: {operator!r}")
+        validate_channels(channels or [])
         mid = _new_id("mon")
         with self._lock:
             self._con.execute(
@@ -1544,6 +1547,7 @@ class ControlPlane:
             raise ValueError(f"invalid subscriber_kind: {subscriber_kind!r}")
         if match_min_severity not in ("info", "notice", "warning", "critical"):
             raise ValueError(f"invalid match_min_severity: {match_min_severity!r}")
+        validate_channels(channels or [])
         sid = _new_id("sub")
         with self._lock:
             self._con.execute(

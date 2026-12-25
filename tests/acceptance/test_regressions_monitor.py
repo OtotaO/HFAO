@@ -403,7 +403,7 @@ def test_create_monitor_accepts_valid_window(control: ControlPlane, project: str
 
 # --------------------------------------------------------------------------- #
 # http_webhook: 2xx only, no response body or exception text, http(s) only,
-# redirects not followed (destination restrictions are SPEC §16 Q-33)
+# redirects not followed (destinations: test_resolutions_outbound.py)
 # --------------------------------------------------------------------------- #
 
 
@@ -413,18 +413,24 @@ def test_http_webhook_does_not_persist_response_body(
     project: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import socket
+    from functools import partial
+    from unittest.mock import Mock
+
     import httpx
     from hfao.compute import monitor as monitor_mod
 
-    seen: list[dict[str, Any]] = []
-
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        seen.append({"url": url, **kwargs})
-        return httpx.Response(403, text="SECRET-internal-page")
-
-    monkeypatch.setattr(monitor_mod.httpx, "post", fake_post)
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(403, text="SECRET-internal-page")
+    )
+    client = Mock(side_effect=partial(httpx.Client, transport=transport))
+    monkeypatch.setattr(monitor_mod.httpx, "Client", client)
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+    )
     assert monitor_mod.http_webhook("http://internal.local/x", {}) == (False, "HTTP 403")
-    assert seen[0]["follow_redirects"] is False
+    assert client.call_args.kwargs["follow_redirects"] is False
 
     backend.write_events([_obs("e1", status="error")])
     monitor = create_monitor(
@@ -446,10 +452,10 @@ def test_http_webhook_rejects_non_http_urls(
 ) -> None:
     from hfao.compute import monitor as monitor_mod
 
-    def fail_post(*_a: Any, **_k: Any) -> Any:
-        raise AssertionError("httpx.post must not be called")
+    def fail_client(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("no HTTP client may be created")
 
-    monkeypatch.setattr(monitor_mod.httpx, "post", fail_post)
+    monkeypatch.setattr(monitor_mod.httpx, "Client", fail_client)
     ok, err = monitor_mod.http_webhook(url, {})
     assert ok is False
-    assert err == "unsupported channel URL"
+    assert err == "unsupported channel"

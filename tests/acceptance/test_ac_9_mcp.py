@@ -535,7 +535,10 @@ def test_member_key_can_score_but_not_subscribe(server_url: str, env: Env) -> No
     assert env.control.list_subscriptions(project_id=env.project_a) == []
 
 
-def test_admin_key_can_create_subscription(server_url: str, env: Env) -> None:
+def test_admin_key_can_create_subscription(
+    server_url: str, env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HFAO_WEBHOOK_ALLOW_PRIVATE", "true")  # loopback channel (Q-33)
     sub = _call_ok(server_url, env.key_a, "create_subscription", _sub_args(env))
     assert [s["id"] for s in env.control.list_subscriptions(project_id=env.project_a)] == [
         sub["id"]
@@ -566,7 +569,10 @@ def test_run_eval_blocked_in_readonly(env: Env) -> None:
     assert _eval_scores(env) == 0
 
 
-def test_mcp_write_tools_record_audit(server_url: str, env: Env) -> None:
+def test_mcp_write_tools_record_audit(
+    server_url: str, env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HFAO_WEBHOOK_ALLOW_PRIVATE", "true")  # loopback channel (Q-33)
     dataset = _seed_dataset(env)
     sub = _call_ok(server_url, env.key_a, "create_subscription", _sub_args(env))
     run = _call_ok(
