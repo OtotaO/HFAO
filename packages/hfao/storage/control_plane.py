@@ -365,6 +365,7 @@ class _PostgresConnection:
     def execute(
         self, sql: str, params: Sequence[Any] = ()
     ) -> psycopg.Cursor[dict[str, Any]]:
+        params = self._without_nul(sql, params)
         query = sql.replace("%", "%%").replace("?", "%s").encode()
         status = self._con.info.transaction_status
         transaction = self._psycopg.pq.TransactionStatus
@@ -374,6 +375,21 @@ class _PostgresConnection:
             return self._read(query, params)
         self._read(b"SELECT 1", ())
         return self._con.execute(query, params)
+
+    def _without_nul(self, sql: str, params: Sequence[Any]) -> Sequence[Any]:
+        """Handle NUL, the one character SQLite stores and Postgres does not.
+
+        A lookup gets text that equals no stored value, as SQLite would find;
+        a write is refused in words the caller can show.
+        """
+        if not any(isinstance(p, str) and "\0" in p for p in params):
+            return params
+        if not sql.startswith(("SELECT", "DELETE")):
+            raise ValueError(
+                "text with a NUL character cannot be stored in a Postgres control plane"
+            )
+        absent = uuid.uuid4().hex
+        return [p.replace("\0", absent) if isinstance(p, str) else p for p in params]
 
     def _read(
         self, query: bytes, params: Sequence[Any]

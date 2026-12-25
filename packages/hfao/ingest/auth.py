@@ -173,8 +173,7 @@ class IngestAuth:
             with bind_identity(identity):
                 for project_id in project_ids:
                     try:
-                        # NUL is the one character Postgres cannot look up.
-                        if control is None or "\0" in project_id:
+                        if control is None:
                             raise AuthError(project_id)
                         authorize_project_permission(
                             control, project_id, Permission.SCORE_WRITE

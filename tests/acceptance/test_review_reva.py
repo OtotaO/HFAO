@@ -16,6 +16,15 @@ import pytest
 from hfao.ingest.auth import IngestAuth, IngestDenied
 from hfao.storage.control_plane import ControlPlane
 
+
+@pytest.fixture
+def control(control_dsn: str) -> Iterator[ControlPlane]:
+    c = ControlPlane(control_dsn)
+    c.init_schema()
+    yield c
+    c.close()
+
+
 # --------------------------------------------------------------------------- #
 # Q-22, Q-26: a Postgres link that goes silent without closing
 # --------------------------------------------------------------------------- #
@@ -200,3 +209,41 @@ def test_ingest_lookups_do_not_queue_behind_a_stuck_one(
     holder.join()
     assert _in_time(lambda: asyncio.run(auth.identify(None))) is None
     auth.close()
+
+
+# --------------------------------------------------------------------------- #
+# Q-26: Postgres and SQLite answer alike
+# --------------------------------------------------------------------------- #
+
+
+def test_nul_in_a_lookup_matches_nothing(control: ControlPlane) -> None:
+    """Postgres text cannot hold a NUL, so no stored value can equal one."""
+    ws = control.create_workspace(slug="w", name="W")["id"]
+    control.create_project_with_id(project_id="p", workspace_id=ws, slug="p", name="p")
+    with pytest.raises(KeyError):
+        control.get_project("p\0")
+    assert control.get_user("p\0") is None
+    assert control.get_password_hash("p\0") is None
+    assert control.get_workspace_by_slug("w\0") is None
+    assert control.list_datasets(project_id="p\0") == []
+    assert control.get_prompt(project_id="p", name="x\0") is None
+    assert control.list_subscriptions(project_id="p", match_signal_name="s\0") == []
+    control.delete_subscription(project_id="p", subscription_id="s\0")
+
+
+def test_postgres_refuses_to_store_nul_with_a_readable_error(postgres_dsn: str) -> None:
+    """``ValueError`` is what the cockpit shows next to the form."""
+    cp = ControlPlane(postgres_dsn)
+    cp.init_schema()
+    ws = cp.create_workspace(slug="w", name="W")["id"]
+    cp.create_project_with_id(project_id="p", workspace_id=ws, slug="p", name="p")
+    ds = cp.create_dataset(project_id="p", name="d")["id"]
+    with pytest.raises(ValueError, match="NUL"):
+        cp.add_dataset_item(project_id="p", dataset_id=ds, input="a\0b")
+    with pytest.raises(ValueError, match="NUL"):  # inside a transaction
+        cp.create_prompt_version(
+            project_id="p", name="x", type="text", content="a\0b", created_by="t"
+        )
+    assert cp.list_dataset_items(project_id="p", dataset_id=ds) == []
+    assert cp.list_prompts(project_id="p") == []
+    cp.close()
