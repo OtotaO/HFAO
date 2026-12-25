@@ -6,6 +6,7 @@ this module ships the portfolio-visible demo surface ahead of that work:
   hfao dashboard   — read-only Rich render of storage + ingest health
   hfao ingest send — write a synthetic OTel GenAI span to the configured
                      backend (in-process); prints the trace_id
+  hfao ingest replay-dlq — write dead-lettered batches back to storage
   hfao query N     — tabulate the most recent N traces from events_current
   hfao --version   — print the installed package version
 
@@ -17,6 +18,7 @@ safe row in the same terminal session without spinning up Granian.
 
 from __future__ import annotations
 
+import itertools
 import os
 import random
 import secrets
@@ -373,6 +375,62 @@ def ingest_send(
 
     for obs in sent:
         console.print(f"[green]ingested[/green] trace_id={obs.trace_id}")
+
+
+@ingest_app.command("replay-dlq")
+def ingest_replay_dlq() -> None:
+    """Write dead-lettered batches back and remove those that succeed (§7.2).
+
+    Reads the ``dead-letter/`` directory next to the DuckDB file and, when
+    ``HFAO_REDIS_URL`` is set, the ``hfao:dlq`` stream. Rows that fail again
+    stay dead-lettered; the exit code is then 1. With DuckDB, stop the ingest
+    server first: one process owns the file.
+    """
+    # Lazy: the ingest server pulls in the OTLP and MCP stacks.
+    from hfao.ingest.buffer import (
+        Rows,
+        file_dead_letters,
+        redis_dead_letters,
+        replay_dead_letter,
+    )
+    from hfao.ingest.server import store_batch
+    from hfao.storage.duckdb_backend import DuckDBFileLockedError
+
+    cfg = HFAOConfig.from_env()
+    console = Console()
+    offloader = BodyOffloader(
+        LocalBodyStore(_bodies_root_for(cfg)),
+        threshold_bytes=cfg.body_offload_threshold_bytes,
+    )
+    stored = failed = unreadable = 0
+    try:
+        with _open_backend(cfg) as backend:
+
+            def store(rows: Rows) -> Rows:
+                return store_batch(backend, offloader, rows)
+
+            letters = file_dead_letters(Path(_duckdb_path_for(cfg)).parent / "dead-letter")
+            if cfg.redis_url:
+                letters = itertools.chain(letters, redis_dead_letters(cfg.redis_url))
+            for letter in letters:
+                try:
+                    ok, left = replay_dead_letter(letter, store)
+                except ValueError as exc:
+                    unreadable += 1
+                    console.print(f"[yellow]{escape(str(exc))}[/yellow]")
+                    continue
+                stored += ok
+                failed += left
+                console.print(f"{escape(letter.name)}: {ok} row(s) stored, {left} left")
+    except DuckDBFileLockedError as exc:
+        Console(stderr=True).print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"replayed {stored} row(s); {failed} row(s) and {unreadable} unreadable "
+        "batch(es) stay dead-lettered"
+    )
+    if failed or unreadable:
+        raise typer.Exit(code=1)
 
 
 @app.command()

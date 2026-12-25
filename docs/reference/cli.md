@@ -136,7 +136,8 @@ $ hfao ingest --help
 │ --help          Show this message and exit.                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────╮
-│ send  Send one or more synthetic OTel GenAI spans into the configured backend.                   │
+│ send        Send one or more synthetic OTel GenAI spans into the configured backend.             │
+│ replay-dlq  Write dead-lettered batches back and remove those that succeed (§7.2).               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -156,6 +157,24 @@ $ hfao ingest send --help
 │ --model                   TEXT                  Override model name.                             │
 │ --seed                    INTEGER               Seed the RNG for reproducible synthetic spans.   │
 │ --help                                          Show this message and exit.                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+## `hfao ingest replay-dlq`
+
+```console
+$ hfao ingest replay-dlq --help
+ Usage: hfao ingest replay-dlq [OPTIONS]
+
+ Write dead-lettered batches back and remove those that succeed (§7.2).
+
+ Reads the ``dead-letter/`` directory next to the DuckDB file and, when
+ ``HFAO_REDIS_URL`` is set, the ``hfao:dlq`` stream. Rows that fail again
+ stay dead-lettered; the exit code is then 1. With DuckDB, stop the ingest
+ server first: one process owns the file.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 

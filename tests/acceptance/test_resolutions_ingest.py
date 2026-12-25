@@ -1,9 +1,10 @@
-"""SPEC §16 resolutions on the ingest plane: Q-23 and Q-24."""
+"""SPEC §16 resolutions on the ingest plane: Q-23, Q-24 and Q-44."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -13,7 +14,11 @@ from typing import Any
 
 import hfao.ingest.messages as messages_mod
 import hfao.ingest.server as server_mod
+import msgspec
 import pytest
+from clickhouse_connect.driver.exceptions import OperationalError
+from duckdb import IOException
+from hfao.cli import app as cli_app
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import IngestBuffer, MemoryBuffer, RedisBuffer
 from hfao.ingest.messages import MessageEvent
@@ -21,12 +26,14 @@ from hfao.ingest.normalize import normalize, rewrite_version
 from hfao.ingest.otlp_http import parse_traces
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation, TokenUsage
+from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
 from hfao.storage.duckdb_backend import DuckDBBackend
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from opentelemetry.proto.common.v1 import common_pb2
 from starlette.testclient import TestClient
+from typer.testing import CliRunner
 
 _NS = 1_700_000_000_000_000_000
 _TRACE = "5b8efff798038103d269b633813fc60c"
@@ -117,6 +124,21 @@ def _obs(i: int | str, *, project: str = "p1", tokens: int = 0) -> Observation:
         ingested_at=now,
         usage=TokenUsage(prompt_tokens=tokens),
     )
+
+
+def _score(name: str, *, project: str = "p1", trace: str = "t1") -> Score:
+    return Score(
+        project_id=project,
+        trace_id=trace,
+        observation_id="o1",
+        name=name,
+        value=1.0,
+        source="HEURISTIC",
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+_BAD_TOKENS = 2**40  # no backend's token column can hold it
 
 
 # --------------------------------------------------------------------------
@@ -544,3 +566,234 @@ def test_worker_count(
     monkeypatch.setattr(os, "cpu_count", lambda: 7)
     server_mod.serve(HFAOConfig(backend=backend_name, redis_url=redis))
     assert [kw["workers"] for kw in started] == [workers]
+
+
+# --------------------------------------------------------------------------
+# Q-44 — dead-letter granularity and replay
+# --------------------------------------------------------------------------
+
+
+def _rows(project: str, *, n: int = 40, bad: tuple[int, ...] = (7, 31)) -> list[Observation]:
+    return [_obs(i, project=project, tokens=_BAD_TOKENS if i in bad else 1) for i in range(n)]
+
+
+def _dead(buffer: IngestBuffer, tmp_path: Path) -> list[dict[str, Any]]:
+    if isinstance(buffer, MemoryBuffer):
+        payloads = [p.read_bytes() for p in (tmp_path / "dead-letter").glob("*.msgpack")]
+    else:
+        import redis
+
+        client: Any = redis.Redis.from_url(os.environ["HFAO_TEST_REDIS_URL"])
+        payloads = [fields[b"payload"] for _, fields in client.xrange("hfao:dlq")]
+        client.close()
+    return [msgspec.msgpack.decode(p) for p in payloads]
+
+
+def _run_writer(backend: StorageBackend, buffer: IngestBuffer) -> None:
+    writer = IngestWriter(backend=backend, buffer=buffer)
+    writer.start()
+    writer.stop()
+
+
+def test_only_the_refused_rows_are_dead_lettered(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    project: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    buffer.put(_rows(project), [_score("s", project=project)])
+    _run_writer(backend, buffer)
+    stored = {o.observation_id for o in backend.get_trace(project, "t1")}
+    assert stored == {f"o{i}" for i in range(40)} - {"o7", "o31"}
+    assert [s.name for s in backend.get_scores(project, "t1")] == ["s"]
+    [batch] = _dead(buffer, tmp_path)
+    assert {o["observation_id"] for o in batch["observations"]} == {"o7", "o31"}
+    assert batch["scores"] == []
+
+
+@pytest.mark.parametrize("error", [ConnectionError, OperationalError, IOException])
+def test_connection_failure_dead_letters_the_batch_whole(
+    error: type[Exception], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    db = DuckDBBackend(":memory:")
+    calls: list[int] = []
+
+    def down(events: list[Observation]) -> int:
+        calls.append(len(events))
+        raise error("gone")
+
+    monkeypatch.setattr(db, "write_events", down)
+    buf = MemoryBuffer(dlq_dir=tmp_path / "dead-letter")
+    buf.put(_rows("p"), [_score("s")])
+    _run_writer(db, buf)
+    assert calls == [40] * 4
+    [batch] = _dead(buf, tmp_path)
+    assert (len(batch["observations"]), len(batch["scores"])) == (40, 1)
+
+
+def test_connection_lost_while_splitting_keeps_every_unstored_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(server_mod, "_RETRY_DELAYS_S", ())
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    real = db.write_events
+    calls = 0
+
+    def flaky(events: list[Observation]) -> int:
+        nonlocal calls
+        calls += 1
+        if calls > 4:
+            raise ConnectionError("gone")
+        return real(events)
+
+    monkeypatch.setattr(db, "write_events", flaky)
+    buf = MemoryBuffer(dlq_dir=tmp_path / "dead-letter")
+    buf.put(_rows("p"), [])
+    _run_writer(db, buf)
+    stored = {o.observation_id for o in db.get_trace("p", "t1")}
+    [batch] = _dead(buf, tmp_path)
+    dead = {o["observation_id"] for o in batch["observations"]}
+    assert calls == 5
+    assert stored and not stored & dead
+    assert stored | dead == {f"o{i}" for i in range(40)}
+
+
+@pytest.fixture
+def replay(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[], tuple[int, str]]:
+    """``hfao ingest replay-dlq`` against the backend and buffer under test."""
+    monkeypatch.setenv("HFAO_DUCKDB_PATH", str(tmp_path / "hfao.duckdb"))
+    monkeypatch.setenv("HFAO_BODIES_PATH", str(tmp_path / "bodies"))
+    monkeypatch.delenv("HFAO_REDIS_URL", raising=False)
+    if isinstance(buffer, RedisBuffer):
+        monkeypatch.setenv("HFAO_REDIS_URL", os.environ["HFAO_TEST_REDIS_URL"])
+    if isinstance(backend, DuckDBBackend):
+        monkeypatch.setenv("HFAO_BACKEND", "duckdb")
+    else:
+        monkeypatch.setenv("HFAO_BACKEND", "clickhouse")
+        monkeypatch.setenv("HFAO_CLICKHOUSE_DSN", os.environ["HFAO_TEST_CLICKHOUSE_DSN"])
+
+    def run() -> tuple[int, str]:
+        result = CliRunner().invoke(cli_app, ["ingest", "replay-dlq"])
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        return result.exit_code, " ".join(result.output.split())
+
+    return run
+
+
+def test_replay_stores_batches_and_keeps_failing_rows(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    replay: Callable[[], tuple[int, str]],
+    project: str,
+    tmp_path: Path,
+) -> None:
+    buffer.put_dlq(_rows(project, bad=()), [_score("s", project=project)])
+    assert replay()[0] == 0
+    assert len(backend.get_trace(project, "t1")) == 40
+    assert len(backend.get_scores(project, "t1")) == 1
+    assert _dead(buffer, tmp_path) == []
+
+    fresh = [_obs(f"b{i}", project=project, tokens=_BAD_TOKENS if i == 3 else 1) for i in range(9)]
+    buffer.put_dlq(fresh, [])
+    code, out = replay()
+    assert code == 1
+    assert "replayed 8 row(s); 1 row(s)" in out
+    assert len(backend.get_trace(project, "t1")) == 48
+    [left] = _dead(buffer, tmp_path)
+    assert [o["observation_id"] for o in left["observations"]] == ["ob3"]
+    # What still fails is neither lost nor duplicated by another run.
+    assert replay()[0] == 1
+    assert _dead(buffer, tmp_path) == [left]
+
+
+def test_replay_never_overwrites_a_newer_row(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    replay: Callable[[], tuple[int, str]],
+    project: str,
+) -> None:
+    old = msgspec.structs.replace(_obs(1, project=project), event_version=16, model="old")
+    backend.write_events([msgspec.structs.replace(old, event_version=32, model="new")])
+    buffer.put_dlq([old], [])
+    assert replay()[0] == 0
+    [row] = backend.get_trace(project, "t1")
+    assert row.model == "new"
+
+
+def test_replay_merges_dead_messages_once_their_span_is_stored(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    replay: Callable[[], tuple[int, str]],
+    project: str,
+    tmp_path: Path,
+) -> None:
+    event = MessageEvent(
+        project_id=project,
+        trace_id="t1",
+        observation_id="o1",
+        name="gen_ai.user.message",
+        timestamp=_obs(1).start_time,
+        message='{"role":"user","content":"hi"}',
+    )
+    buffer.put_dlq([], [], [event])
+    assert replay()[0] == 1
+    assert len(_dead(buffer, tmp_path)) == 1
+    backend.write_events([_obs(1, project=project)])
+    assert replay()[0] == 0
+    [row] = backend.get_trace(project, "t1")
+    assert json.loads(row.input or "")[0]["content"] == "hi"
+    assert _dead(buffer, tmp_path) == []
+
+
+def test_replay_interrupted_before_the_rows_are_stored_keeps_the_batch(
+    backend: StorageBackend,
+    buffer: IngestBuffer,
+    replay: Callable[[], tuple[int, str]],
+    project: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer.put_dlq([_obs(1, project=project)], [_score("s", project=project)])
+    before = _dead(buffer, tmp_path)
+
+    def killed(self: StorageBackend, scores: list[Score]) -> int:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(type(backend), "write_scores", killed)
+        CliRunner().invoke(cli_app, ["ingest", "replay-dlq"], catch_exceptions=False)
+    assert _dead(buffer, tmp_path) == before
+    assert replay()[0] == 0
+    assert len(backend.get_scores(project, "t1")) == 1
+
+
+def test_replay_reports_unreadable_batches_and_goes_on(
+    replay: Callable[[], tuple[int, str]],
+    buffer: IngestBuffer,
+    backend: StorageBackend,
+    project: str,
+    tmp_path: Path,
+) -> None:
+    if isinstance(buffer, RedisBuffer):
+        import redis
+
+        client: Any = redis.Redis.from_url(os.environ["HFAO_TEST_REDIS_URL"])
+        client.xadd("hfao:dlq", {"payload": b"\xc1", "error": "x"})
+        client.close()
+    else:
+        (tmp_path / "dead-letter").mkdir()
+        (tmp_path / "dead-letter" / "0-junk.msgpack").write_bytes(b"\xc1")
+    buffer.put_dlq([_obs(1, project=project)], [])
+    code, out = replay()
+    assert code == 1
+    assert re.search(r"undecodable dead letter", out)
+    assert len(backend.get_trace(project, "t1")) == 1

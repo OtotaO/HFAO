@@ -28,7 +28,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -550,6 +551,90 @@ class RedisBuffer:
             return 0
 
 
+# ---- dead-letter replay (§16 Q-44) ----
+
+
+@dataclass(frozen=True)
+class DeadLetter:
+    """One dead-lettered batch, in a file or in the Redis stream."""
+
+    name: str
+    payload: bytes
+    remove: Callable[[], object]
+    add: Callable[[bytes], object]
+    """Park another batch in the same place."""
+
+
+def file_dead_letters(dlq_dir: Path) -> Iterator[DeadLetter]:
+    """The batches in the ``dead-letter/`` directory, oldest first."""
+    for path in sorted(dlq_dir.glob("*.msgpack")):
+        yield DeadLetter(
+            name=str(path),
+            payload=path.read_bytes(),
+            remove=path.unlink,
+            add=lambda payload: _write_dlq_file(dlq_dir, payload),
+        )
+
+
+def redis_dead_letters(redis_url: str, *, stream: str = _DLQ_STREAM) -> Iterator[DeadLetter]:
+    """The batches now in the Redis dead-letter stream, oldest first."""
+    import redis  # noqa: PLC0415
+
+    redis_any: Any = redis
+    client: Any = redis_any.Redis.from_url(redis_url, decode_responses=False)
+    try:
+        # Up to the newest entry only: replay adds entries of its own.
+        newest: list[Any] = client.xrevrange(stream, count=1)
+        cursor = "-"
+        while newest:
+            # One at a time: an entry can hold a whole 32 MiB batch.
+            entries: list[Any] = client.xrange(stream, min=cursor, max=newest[0][0], count=1)
+            if not entries:
+                return
+            entry_id: bytes = entries[0][0]
+            yield DeadLetter(
+                name=f"{stream} {entry_id.decode()}",
+                payload=entries[0][1].get(b"payload") or b"",
+                remove=lambda entry_id=entry_id: client.xdel(stream, entry_id),
+                add=lambda payload: client.xadd(stream, {"payload": payload}),
+            )
+            cursor = f"({entry_id.decode()}"
+    finally:
+        client.close()
+
+
+Rows = tuple[list[Observation], list[Score], list[MessageEvent]]
+
+
+def replay_dead_letter(letter: DeadLetter, store: Callable[[Rows], Rows]) -> tuple[int, int]:
+    """Store a dead letter again; returns the rows ``(stored, still failing)``.
+
+    ``store`` returns the rows it could not store. The batch is removed only
+    once every other row is stored and those are parked in a batch of their
+    own: a crash in between repeats rows, which is harmless (§7.4), and loses
+    none. Raises ``ValueError`` when the payload cannot be decoded.
+    """
+    try:
+        batch = _DECODER.decode(letter.payload)
+    except (msgspec.DecodeError, msgspec.ValidationError) as decode_err:
+        try:
+            message = _MESSAGE_DECODER.decode(letter.payload)
+        except (msgspec.DecodeError, msgspec.ValidationError):
+            raise ValueError(f"undecodable dead letter {letter.name}: {decode_err}") from None
+        batch = _Batch(observations=[], scores=[], messages=[message])
+    total = len(batch.observations) + len(batch.scores) + len(batch.messages)
+    observations, scores, messages = store((batch.observations, batch.scores, batch.messages))
+    left = len(observations) + len(scores) + len(messages)
+    if left and left == total:
+        return 0, left
+    if left:
+        letter.add(
+            _ENCODER.encode(_Batch(observations=observations, scores=scores, messages=messages))
+        )
+    letter.remove()
+    return total - left, left
+
+
 def _unique_consumer_name() -> str:
     """Per-process consumer name: no two workers/replicas share a PEL."""
     return f"writer-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -572,8 +657,13 @@ def make_buffer(
 
 
 __all__ = [
+    "DeadLetter",
     "IngestBuffer",
     "MemoryBuffer",
     "RedisBuffer",
+    "Rows",
+    "file_dead_letters",
     "make_buffer",
+    "redis_dead_letters",
+    "replay_dead_letter",
 ]

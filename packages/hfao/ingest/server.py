@@ -20,6 +20,7 @@ import atexit
 import contextlib
 import gc
 import logging
+import math
 import os
 import threading
 import time
@@ -39,12 +40,14 @@ from starlette.routing import Route
 
 from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
-from hfao.ingest.buffer import IngestBuffer, make_buffer
+from hfao.ingest.buffer import IngestBuffer, Rows, make_buffer
+from hfao.ingest.flush import bisect_rows, is_connection_error, store_rows
 from hfao.ingest.messages import (
     MESSAGE_EVENTS,
     MessageEvent,
     MessageMerger,
     message_body,
+    store_messages,
 )
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_log_spans, parse_traces
@@ -69,6 +72,9 @@ class IngestWriter:
         self._backend = backend
         self._buffer = buffer
         self._stop = threading.Event()
+        # Set by stop(): from then on a batch is dead-lettered as it is rather
+        # than split further, so that the thread is not abandoned mid-write.
+        self._split_deadline = math.inf
         self._thread = threading.Thread(target=self._run, name="hfao-ingest-writer", daemon=True)
 
     def start(self) -> None:
@@ -81,6 +87,7 @@ class IngestWriter:
         worst-case flush (retry back-off included), so the thread is not
         abandoned mid-write.
         """
+        self._split_deadline = time.monotonic() + _STOP_DRAIN_DEADLINE_S
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
@@ -123,14 +130,38 @@ class IngestWriter:
             try:
                 if observations:
                     self._backend.write_events(observations)
+                    observations = []
                 if scores:
                     self._backend.write_scores(scores)
                 return
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 log.warning("ingest flush failed (will retry): %s", e)
-        log.error("ingest flush exhausted retries; sending to DLQ: %s", last_err)
+        if last_err is not None and not is_connection_error(last_err):
+            observations, scores = self._store_good_rows(observations, scores)
+        if not observations and not scores:
+            return
+        log.error(
+            "ingest flush exhausted retries; sending %d row(s) to DLQ: %s",
+            len(observations) + len(scores),
+            last_err,
+        )
         self._buffer.put_dlq(observations, scores)
+
+    def _store_good_rows(
+        self, observations: list[Observation], scores: list[Score]
+    ) -> tuple[list[Observation], list[Score]]:
+        """Store all rows but those the backend refuses, and return these (Q-44)."""
+
+        def deadline() -> float:
+            return self._split_deadline
+
+        write_scores = self._backend.write_scores
+        if not observations:
+            return [], bisect_rows(write_scores, scores, deadline=deadline)
+        # The events failed the batch; the scores were never tried.
+        refused = bisect_rows(self._backend.write_events, observations, deadline=deadline)
+        return refused, store_rows(write_scores, scores)
 
 
 class _Metrics:
@@ -466,6 +497,19 @@ def _build_backend(config: HFAOConfig) -> StorageBackend:
     raise ValueError(f"Unknown backend: {config.backend}")
 
 
+def store_batch(backend: StorageBackend, offloader: BodyOffloader, rows: Rows) -> Rows:
+    """Store a dead-lettered batch; returns the rows that still cannot be stored.
+
+    Messages go last: their parent observation may be in the same batch.
+    """
+    observations, scores, messages = rows
+    refused_obs = store_rows(backend.write_events, observations)
+    refused_scores = store_rows(backend.write_scores, scores)
+    results = store_messages(backend, offloader, messages)
+    unmerged = [m for m, r in zip(messages, results, strict=True) if r == "failed"]
+    return refused_obs, refused_scores, unmerged
+
+
 def serve(config: HFAOConfig) -> None:
     """Boot Granian with the ingest app. Production entry point (§7.1).
 
@@ -539,6 +583,7 @@ __all__ = [
     "IngestWriter",
     "create_app",
     "serve",
+    "store_batch",
 ]
 
 
