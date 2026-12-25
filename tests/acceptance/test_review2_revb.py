@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import hfao.ingest.buffer as buffer_mod
+import hfao.ingest.messages as messages_mod
 import msgspec
 import pytest
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import RedisBuffer
-from hfao.ingest.messages import MessageEvent, store_messages
+from hfao.ingest.messages import MessageEvent, MessageMerger, store_messages
 from hfao.ingest.server import store_batch
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
@@ -274,3 +275,27 @@ def test_a_merge_never_replaces_a_body_received_meanwhile(
     assert store_batch(db, offloader, (received, [], [])) == _NONE_LEFT
     [row] = db.get_observations([("p", "t1", "o1")])
     assert offloader.load(row.input_ref or "") == own
+
+
+def test_a_large_backlog_is_dead_lettered_in_parts(
+    workers: tuple[Callable[[], RedisBuffer], dict[str, str], Any],
+    offloader: BodyOffloader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One value for all of it can exceed what Redis takes (512 MB)."""
+    monkeypatch.setattr(messages_mod, "_POLL_S", 0.02)
+    monkeypatch.setattr(messages_mod, "_RETRY_DELAYS_S", ())
+    monkeypatch.setattr(messages_mod, "_DEAD_LETTER_MAX_BYTES", 100_000, raising=False)
+    worker, streams, client = workers
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    buf = worker()
+    buf.put_messages([_message("p", "x" * 30_000, second=i) for i in range(10)])
+    merger = MessageMerger(db, buf, offloader)
+    merger.start()
+    deadline = time.monotonic() + 10
+    while client.xlen(streams["message_stream"]) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    merger.stop()
+    letters = [fields[b"payload"] for _, fields in client.xrange(streams["dlq_stream"])]
+    assert [len(msgspec.msgpack.decode(x)["messages"]) for x in letters] == [3, 3, 3, 1]

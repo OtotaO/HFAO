@@ -51,7 +51,9 @@ _POLL_S = 0.5
 # merge lock is held and how much of a backlog a shutdown can interrupt.
 MERGE_GROUP = 2_000
 _SPLIT_TIME_S = 5.0
-_MESSAGES_PER_DEAD_LETTER = 10_000
+# As much as one batch (§7.2). Redis refuses values above 512 MB.
+_DEAD_LETTER_MAX_MESSAGES = 10_000
+_DEAD_LETTER_MAX_BYTES = 32 * 1024 * 1024
 
 _INPUT_EVENTS = {"gen_ai.user.message": "user", "gen_ai.tool.message": "tool"}
 _OUTPUT_EVENTS = {"gen_ai.assistant.message": "assistant", "gen_ai.choice": "assistant"}
@@ -385,9 +387,10 @@ class MessageMerger:
                 h.attempts += 1
             elif not (final and self._buffer.durable):  # else another worker resumes
                 dead.append(h)
+        self._finish(finished, done)
         if dead:
             log.error("cannot merge %d message(s) into a stored span; sending to DLQ", len(dead))
-        self._finish(finished, dead, done)
+            self._dead_letter(dead, done)
 
     def _give_up(self, rest: list[_Held], done: set[int]) -> None:
         """Out of time while stopping."""
@@ -395,14 +398,30 @@ class MessageMerger:
             log.info("leaving %d message(s) to the other workers", len(rest))
             return
         log.error("no time left to merge %d message(s); sending to DLQ", len(rest))
-        for start in range(0, len(rest), _MESSAGES_PER_DEAD_LETTER):
-            self._finish([], rest[start : start + _MESSAGES_PER_DEAD_LETTER], done)
+        self._dead_letter(rest, done)
 
-    def _finish(self, merged: list[_Held], dead: list[_Held], done: set[int]) -> None:
-        if dead and not self._abandoned:
-            self._buffer.put_dlq([], [], [h.event for h in dead])
-        done.update(id(h) for h in (*merged, *dead))
-        self._buffer.ack_messages([h.token for h in (*merged, *dead)])
+    def _dead_letter(self, dead: list[_Held], done: set[int]) -> None:
+        part: list[_Held] = []
+        size = 0
+        for h in dead:
+            n = len(h.event.message.encode())
+            if part and (
+                len(part) >= _DEAD_LETTER_MAX_MESSAGES or size + n > _DEAD_LETTER_MAX_BYTES
+            ):
+                self._park(part, done)
+                part, size = [], 0
+            part.append(h)
+            size += n
+        self._park(part, done)
+
+    def _park(self, part: list[_Held], done: set[int]) -> None:
+        if not self._abandoned:  # else stop() has parked it
+            self._buffer.put_dlq([], [], [h.event for h in part])
+        self._finish(part, done)
+
+    def _finish(self, held: list[_Held], done: set[int]) -> None:
+        done.update(id(h) for h in held)
+        self._buffer.ack_messages([h.token for h in held])
 
 
 # ---- internals ----
