@@ -322,13 +322,17 @@ class _PostgresConnection:
     Autocommit like the SQLite connection, so a failed statement never leaves
     an aborted transaction behind. A dropped connection is replaced: reads are
     retried, and a write is preceded by a probe instead of being retried,
-    because a write whose connection died may already have been applied.
+    because a write whose connection died may already have been applied. A
+    server that goes silent counts as dropped after ``_postgres.TIMEOUT_S``.
     """
 
     def __init__(self, dsn: str) -> None:
         try:
             import psycopg
+            from psycopg.conninfo import conninfo_to_dict
             from psycopg.rows import dict_row
+
+            from hfao.storage import _postgres
         except ImportError as exc:
             raise ImportError(
                 "A postgresql:// control plane needs the psycopg driver: "
@@ -337,6 +341,11 @@ class _PostgresConnection:
         self._psycopg = psycopg
         self._dict_row = dict_row
         self._dsn = dsn
+        self._bounded = _postgres.bounded_connection_class()
+        # psycopg would wait for over two minutes. The DSN may set its own.
+        self._connect_timeout = (
+            conninfo_to_dict(dsn).get("connect_timeout") or _postgres.TIMEOUT_S
+        )
         self._closed = False
         self._con = self._connect()
 
@@ -344,8 +353,9 @@ class _PostgresConnection:
         # Without client_encoding, text from a SQL_ASCII database is bytes.
         # No server-side prepared statements: transaction poolers such as
         # PgBouncer hand each transaction to a different server session.
-        return self._psycopg.Connection[dict[str, Any]].connect(
+        return self._bounded.connect(
             self._dsn,
+            connect_timeout=self._connect_timeout,
             autocommit=True,
             prepare_threshold=None,
             row_factory=self._dict_row,

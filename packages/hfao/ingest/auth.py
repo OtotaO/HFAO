@@ -16,6 +16,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from starlette.concurrency import run_in_threadpool
@@ -36,6 +38,9 @@ CACHE_TTL_S = 5.0
 # After a control-plane failure, refuse straight away for this long instead of
 # queueing every request behind a connection attempt.
 _FAILURE_BACKOFF_S = 1.0
+# How long one lookup may keep the others waiting: a control-plane connection
+# that went silent (5 s) and its replacement.
+_LOOKUP_TIMEOUT_S = 6.0
 _WRITER_ROLES = ("member", "admin", "owner")
 _SQLITE_PREFIX = "sqlite:///"
 
@@ -55,6 +60,7 @@ class IngestAuth:
         self._dsn = control_plane_dsn
         self._control: ControlPlane | None = None
         self._lock = threading.Lock()
+        self._locked_at: float | None = None
         self._down_until = 0.0
         # Each value is (or starts with) the monotonic time it expires at.
         self._required: tuple[float, bool] = (0.0, True)
@@ -99,9 +105,29 @@ class IngestAuth:
 
     # ---- control-plane lookups (worker threads) ----
 
+    @contextmanager
+    def _lookup(self) -> Iterator[None]:
+        """One lookup at a time; refuses once the current one is overdue.
+
+        Everybody waits for the same moment, so a stalled control plane does
+        not leave a queue that is answered one timeout after the other.
+        """
+        if not self._lock.acquire(blocking=False):
+            now = time.monotonic()
+            overdue_at = (self._locked_at or now) + _LOOKUP_TIMEOUT_S
+            if not self._lock.acquire(timeout=max(overdue_at - now, 0.0)):
+                log.error("refusing ingest: the control plane does not answer")
+                raise IngestDenied(503, "control plane unreachable")
+        self._locked_at = time.monotonic()
+        try:
+            yield
+        finally:
+            self._locked_at = None
+            self._lock.release()
+
     def _lookup_required(self) -> bool:
         started = time.monotonic()
-        with self._lock:
+        with self._lookup():
             control = self._connect()
             try:
                 required = control is not None and any(
@@ -116,7 +142,7 @@ class IngestAuth:
 
     def _lookup_identity(self, header: str) -> Identity:
         started = time.monotonic()
-        with self._lock:
+        with self._lookup():
             control = self._connect()
             try:
                 identity = (
@@ -141,7 +167,7 @@ class IngestAuth:
     def _lookup_denied(self, identity: Identity, project_ids: set[str]) -> set[str]:
         started = time.monotonic()
         denied: set[str] = set()
-        with self._lock:
+        with self._lookup():
             control = self._connect()
             allowed: dict[tuple[str, str], float] = {}
             with bind_identity(identity):
