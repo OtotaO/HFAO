@@ -62,6 +62,25 @@ _CONNECTION_SETUP = (
 )
 
 
+# The daily costs of stored events, latest version of each. COALESCE folds
+# NULL and '' into the single '' group (§4.5 rule 4).
+_COST_KEYS = "project_id, date, user_id, agent_id, model, prompt_name"
+_HOT_COSTS = """
+    SELECT project_id,
+           CAST(start_time AS DATE)  AS date,
+           COALESCE(user_id, '')     AS user_id,
+           COALESCE(agent_id, '')    AS agent_id,
+           COALESCE(model, '')       AS model,
+           COALESCE(prompt_name, '') AS prompt_name,
+           SUM(total_cost_usd)       AS total_cost_usd,
+           SUM(total_tokens)         AS total_tokens,
+           COUNT(*)                  AS call_count
+    FROM events_current
+    WHERE {where}
+    GROUP BY 1, 2, 3, 4, 5, 6
+"""
+
+
 class DuckDBFileLockedError(duckdb.IOException):
     """Another process holds the DuckDB file's write lock (§6.1).
 
@@ -139,8 +158,40 @@ class DuckDBBackend:
                 self._running = outer
 
     def init_schema(self) -> None:
-        with self._lock:
+        with self._lock, self._transaction():
+            upgrade = {"cost_daily"} == self._catalog_relation_names() & {
+                "cost_daily", "cost_daily_purged",
+            }
             self._con.execute(_DDL_PATH.read_text())
+            if upgrade:
+                self._derive_purged_costs()
+
+    def _derive_purged_costs(self) -> None:
+        """Fill ``cost_daily_purged`` in a file from before it existed.
+
+        Such a file has only the totals of a purged date, in ``cost_daily``.
+        What they hold beyond the events still stored was purged.
+        """
+        self._con.execute(
+            f"""
+            INSERT INTO cost_daily_purged
+            WITH hot AS ({_HOT_COSTS.format(where="true")}),
+            dates AS (
+                SELECT project_id, date FROM (
+                    SELECT project_id, date, call_count AS n FROM cost_daily
+                    UNION ALL SELECT project_id, date, -call_count FROM hot
+                )
+                GROUP BY project_id, date HAVING sum(n) > 0
+            )
+            SELECT {_COST_KEYS},
+                   coalesce(k.total_cost_usd, 0) - coalesce(hot.total_cost_usd, 0),
+                   coalesce(k.total_tokens, 0) - coalesce(hot.total_tokens, 0),
+                   k.call_count - coalesce(hot.call_count, 0)
+            FROM cost_daily AS k SEMI JOIN dates USING (project_id, date)
+            LEFT JOIN hot USING ({_COST_KEYS})
+            WHERE k.call_count > coalesce(hot.call_count, 0)
+            """
+        )
 
     def write_events(self, events: Iterable[Observation]) -> int:
         return self._upsert("events", [_event_row(e) for e in events])
@@ -560,8 +611,10 @@ class DuckDBBackend:
     ) -> dict[str, int]:
         """DELETE rows older than ``before`` (§6.4). Returns counts per table.
 
-        ``cost_daily`` is brought up to date first, in the same transaction:
-        it is the only record of the purged events' cost (Q-27).
+        The costs of the deleted events move to ``cost_daily_purged`` in the
+        same transaction, so each is counted in exactly one place (Q-53).
+        An event goes with all its versions if the latest is that old:
+        otherwise a superseded one would take its place.
         """
         purge_specs = (
             ("events", "start_time"),
@@ -570,7 +623,17 @@ class DuckDBBackend:
         )
         counts: dict[str, int] = {}
         with self._query(), self._transaction():
-            self._rebuild_cost_daily(project_id)
+            old = "project_id = ? AND start_time < ?"
+            self._con.execute(
+                f"INSERT INTO cost_daily_purged {_HOT_COSTS.format(where=old)}",
+                [project_id, before],
+            )
+            self._con.execute(
+                "DELETE FROM events WHERE project_id = ? AND start_time >= ? "
+                "AND (trace_id, observation_id) IN "
+                f"(SELECT (trace_id, observation_id) FROM events_current WHERE {old})",
+                [project_id, before, project_id, before],
+            )
             for table, column in purge_specs:
                 where = f"project_id = ? AND {column} < ?"
                 pre = self._con.execute(
@@ -580,15 +643,16 @@ class DuckDBBackend:
                     f"DELETE FROM {table} WHERE {where}", [project_id, before]
                 )
                 counts[table] = int(pre[0]) if pre else 0
+            self._rebuild_cost_daily(project_id)
         return counts
 
     def refresh_cost_rollup(self) -> int:
-        """Rebuild cost_daily for the dates still in hot events (§8.3, Q-27).
+        """Rebuild cost_daily: stored events plus purged ones (§8.3, Q-27, Q-53).
 
         Aggregates by (project_id, date, user_id, agent_id, model, prompt_name)
         using empty-string sentinels for NULL group keys (§4.5 rule 4).
         Idempotent and atomic; safe to call from a periodic worker (60s
-        cadence per §8.3). Rows of dates retention has purged are kept.
+        cadence per §8.3).
         """
         with self._query():
             with self._transaction():
@@ -597,49 +661,23 @@ class DuckDBBackend:
         return int(row[0]) if row else 0
 
     def _rebuild_cost_daily(self, project_id: str | None = None) -> None:
-        """Replace each hot date's rollup rows (caller holds a transaction).
-
-        Only retention removes observations, so a date with fewer of them
-        than its rollup already counted has been partly purged; its complete
-        totals are kept rather than shrunk to the remainder.
-        """
-        scope = "" if project_id is None else "WHERE project_id = ?"
-        # GROUP BY the projected (COALESCEd) keys so NULL and '' fold into the
-        # single '' sentinel group; grouping on the raw columns produced two
-        # groups with the same projected key and a PK violation.
+        """Replace the rollup rows (caller holds a transaction)."""
+        where = "true" if project_id is None else "project_id = ?"
+        params = [] if project_id is None else [project_id]
         self._con.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE _hfao_stage_cost_daily AS
-            SELECT project_id,
-                   CAST(start_time AS DATE) AS date,
-                   COALESCE(user_id, '')     AS user_id,
-                   COALESCE(agent_id, '')    AS agent_id,
-                   COALESCE(model, '')       AS model,
-                   COALESCE(prompt_name, '') AS prompt_name,
-                   SUM(total_cost_usd)       AS total_cost_usd,
-                   SUM(total_tokens)         AS total_tokens,
-                   COUNT(*)                  AS call_count
-            FROM events_current
-            {scope}
-            GROUP BY 1, 2, 3, 4, 5, 6
-            """,
-            [] if project_id is None else [project_id],
-        )
-        dates = "SELECT project_id, date, SUM(call_count) AS n FROM {} GROUP BY 1, 2"
-        self._con.execute(
-            f"""
-            DELETE FROM _hfao_stage_cost_daily WHERE (project_id, date) IN (
-                SELECT (project_id, date)
-                FROM ({dates.format("_hfao_stage_cost_daily")}) AS hot
-                JOIN ({dates.format("cost_daily")}) AS kept USING (project_id, date)
-                WHERE hot.n < kept.n
+            SELECT {_COST_KEYS}, SUM(total_cost_usd), SUM(total_tokens), SUM(call_count)
+            FROM (
+                {_HOT_COSTS.format(where=where)}
+                UNION ALL
+                SELECT * FROM cost_daily_purged WHERE {where}
             )
-            """
+            GROUP BY {_COST_KEYS}
+            """,
+            [*params, *params],
         )
-        self._con.execute(
-            "DELETE FROM cost_daily WHERE (project_id, date) IN "
-            "(SELECT (project_id, date) FROM _hfao_stage_cost_daily)"
-        )
+        self._con.execute(f"DELETE FROM cost_daily WHERE {where}", params)
         self._con.execute("INSERT INTO cost_daily SELECT * FROM _hfao_stage_cost_daily")
         self._con.execute("DROP TABLE _hfao_stage_cost_daily")
 

@@ -585,9 +585,14 @@ class _StubClient:
 
     def query(self, sql: str, parameters: dict[str, object]) -> _StubResult:
         self.calls.append((sql, parameters))
-        return _StubResult(3)
+        res = _StubResult(3)
+        if "SELECT count()" not in sql:
+            res.result_rows = []  # no saved costs, no unfinished purge
+        return res
 
-    def command(self, sql: str, parameters: dict[str, object]) -> None:
+    def command(
+        self, sql: str, parameters: dict[str, object], settings: object = None
+    ) -> None:
         self.calls.append((sql, parameters))
         if self.fail:
             raise RuntimeError("mutation rejected")
@@ -608,12 +613,13 @@ def test_clickhouse_purge_binds_params_and_returns_counts() -> None:
     before = datetime(2026, 4, 1, 21, 0, 0, tzinfo=timezone(timedelta(hours=9)))
     counts = _stub_ch(client).purge_old(payload, before=before)
     assert counts == {"events": 3, "scores": 3, "causal_edges": 3}
-    alters = [c for c in client.calls if c[0].startswith("ALTER TABLE")]
-    assert len(alters) == 3
+    deletes = [c for c in client.calls if c[0].startswith("ALTER TABLE") and "DELETE" in c[0]]
+    assert len(deletes) == 3
     for sql, params in client.calls:
         assert payload not in sql
         assert params["p"] == payload
-        assert params["b"] == "2026-04-01 12:00:00.000"  # UTC instant
+        if "%(b)s" in sql:
+            assert params["b"] == "2026-04-01 12:00:00.000"  # UTC instant
 
 
 def test_clickhouse_purge_cutoff_is_parsed_as_utc() -> None:
@@ -623,10 +629,10 @@ def test_clickhouse_purge_cutoff_is_parsed_as_utc() -> None:
     to match the DateTime64(3, 'UTC') columns (§4.3, §6.4)."""
     client = _StubClient()
     _stub_ch(client).purge_old("p1", before=datetime(2026, 4, 1, tzinfo=timezone.utc))
-    assert len(client.calls) == 7  # cost snapshot, then count + delete per table
-    for sql, _params in client.calls:
-        assert "toDateTime64(%(b)s, 3, 'UTC')" in sql
-        assert "toDateTime64(%(b)s, 3)" not in sql
+    dated = [sql for sql, _params in client.calls if "%(b)s" in sql]
+    assert len(dated) == 6  # count + mark for events, count + delete for the others
+    for sql in dated:
+        assert sql.count("%(b)s") == sql.count("toDateTime64(%(b)s, 3, 'UTC')")
 
 
 def test_clickhouse_purge_propagates_errors_to_retention(tmp_path: Path) -> None:

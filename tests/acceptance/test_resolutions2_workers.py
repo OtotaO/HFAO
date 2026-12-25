@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import http.server
 import os
+import random
 import threading
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -27,7 +29,7 @@ from hfao.compute.causal.judge import (
 )
 from hfao.compute.worker import CausalAttributionWorker, JudgeBudget, JudgeLimitError
 from hfao.config import HFAOConfig
-from hfao.schema.events import Observation
+from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
@@ -265,3 +267,261 @@ def test_hugging_face_calls_count() -> None:
     count_requests(judge, JudgeBudget(0).spend)
     with pytest.raises(JudgeLimitError):
         judge.complete(system="s", user="u")
+
+
+# --------------------------------------------------------------------------- #
+# Q-53: costs of purged dates
+# --------------------------------------------------------------------------- #
+
+_DAY = datetime(2026, 4, 10, tzinfo=timezone.utc)
+_Totals = dict[Any, tuple[float, int, int]]
+
+
+def _obs(oid: str, at: datetime = _DAY, **kw: Any) -> Observation:
+    return Observation(
+        **{
+            "project_id": "p1", "trace_id": "t1", "observation_id": oid, "name": "step",
+            "type": "GENERATION", "start_time": at, "ingested_at": at, "event_version": 1,
+            "usage": TokenUsage(total_tokens=10), "cost": CostBreakdown(total_cost_usd=1.0),
+            **kw,
+        }
+    )
+
+
+def _hour(n: float) -> datetime:
+    return _DAY + timedelta(hours=n)
+
+
+def _costs(b: StorageBackend, by: str = "date", project: str = "p1") -> _Totals:
+    """``{key: (cost, tokens, calls)}``, without a refresh."""
+    rows = b.cost_rollup(
+        project, date_from=_hour(-240), date_to=_hour(240), group_by=[by]
+    )
+    return {
+        r[by]: (round(r["total_cost_usd"], 6), int(r["total_tokens"]), int(r["call_count"]))
+        for r in rows
+    }
+
+
+def _refreshed(b: StorageBackend) -> tuple[float, int, int]:
+    """The totals of ``_DAY`` after a refresh."""
+    b.refresh_cost_rollup()
+    return _costs(b).get(_DAY.date(), (0.0, 0, 0))
+
+
+class _Model:
+    """What the costs must be: the purged calls plus the stored ones."""
+
+    def __init__(self) -> None:
+        self.stored: dict[str, Observation] = {}
+        self.purged: list[Observation] = []
+
+    def purge(self, before: datetime) -> None:
+        old = [k for k, o in self.stored.items() if o.start_time < before]
+        self.purged += [self.stored.pop(k) for k in old]
+
+    def costs(self, key: Callable[[Observation], Any]) -> _Totals:
+        sums: dict[Any, list[float]] = defaultdict(lambda: [0.0, 0, 0])
+        for o in [*self.stored.values(), *self.purged]:
+            for i, x in enumerate((o.cost.total_cost_usd, o.usage.total_tokens, 1)):
+                sums[key(o)][i] += x
+        return {k: (round(c, 6), int(t), int(n)) for k, (c, t, n) in sums.items()}
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_costs_are_the_purged_plus_the_stored_calls(
+    backend: StorageBackend, seed: int
+) -> None:
+    rng = random.Random(seed)
+    model = _Model()
+    ids = 0
+
+    def new_event() -> Observation:
+        nonlocal ids
+        ids += 1
+        return variant(f"o{ids}", _hour(rng.uniform(0, 96)), 1)
+
+    def variant(oid: str, at: datetime, version: int) -> Observation:
+        return _obs(
+            oid, at.replace(microsecond=0), event_version=version,
+            # Whatever the client's or the buffer's delay was.
+            ingested_at=_hour(rng.uniform(-100, 300)),
+            user_id=rng.choice([None, "", "u1", "u2"]),
+            cost=CostBreakdown(total_cost_usd=rng.randrange(1000) / 100),
+            usage=TokenUsage(total_tokens=rng.randrange(100)),
+        )
+
+    for _ in range(45):
+        action = rng.random()
+        if action < 0.45:
+            batch = [new_event() for _ in range(rng.randrange(1, 6))]
+        elif action < 0.65 and model.stored:
+            # A new version, or the same one again; it may move within its hour.
+            o = rng.choice(list(model.stored.values()))
+            hour = o.start_time.replace(minute=0, second=0)
+            at = hour + timedelta(seconds=rng.randrange(3600))
+            batch = [variant(o.observation_id, at, o.event_version + 1)]
+        elif action < 0.75 and model.purged:
+            batch = [rng.choice(model.purged)]  # delivered again: counted again
+        else:
+            batch = []
+        if batch:
+            backend.write_events(batch)
+            model.stored |= {o.observation_id: o for o in batch}
+        elif action > 0.8:
+            before = _hour(rng.uniform(0, 100))
+            backend.purge_old("p1", before=before)
+            model.purge(before)
+        else:
+            backend.refresh_cost_rollup()
+        if rng.random() < 0.5:
+            backend.refresh_cost_rollup()
+            assert _costs(backend) == model.costs(lambda o: o.start_time.date())
+            assert _costs(backend, "user_id") == model.costs(lambda o: o.user_id or "")
+    assert model.purged
+
+
+def test_nothing_is_lost_or_doubled_while_purges_and_writes_race(
+    backend: StorageBackend,
+) -> None:
+    backend.write_events([_obs(f"a{i}", _hour(i % 24)) for i in range(200)])
+    backends = [backend, backend]
+    if isinstance(backend, ClickHouseBackend):
+        backends = [
+            ClickHouseBackend(backend._dsn)  # pyright: ignore[reportPrivateUsage]
+            for _ in range(2)
+        ]
+    errors: list[BaseException] = []
+    writing = threading.Event()
+
+    def guarded(work: Callable[[], None]) -> threading.Thread:
+        def run() -> None:
+            try:
+                work()
+            except BaseException as e:  # noqa: BLE001 — reported by the test
+                errors.append(e)
+
+        t = threading.Thread(target=run)
+        t.start()
+        return t
+
+    def purge(b: StorageBackend) -> Callable[[], None]:
+        def work() -> None:
+            while not writing.is_set():
+                b.purge_old("p1", before=_hour(30))
+                b.refresh_cost_rollup()
+
+        return work
+
+    purgers = [guarded(purge(b)) for b in backends]
+    seen = [0]
+    for i in range(25):
+        # Written later than it claims, as after a wait in the buffer.
+        backend.write_events([_obs(f"late{i}", _hour(i % 24))])
+        seen.append(_costs(backend).get(_DAY.date(), (0, 0, 0))[2])
+    writing.set()
+    for t in purgers:
+        t.join()
+    assert not errors
+    if isinstance(backend, ClickHouseBackend):  # DuckDB shows the last refresh
+        assert seen[1:] == list(range(201, 226))
+    assert _refreshed(backend) == (225.0, 2250, 225)
+    backend.purge_old("p1", before=_hour(30))
+    assert _refreshed(backend) == (225.0, 2250, 225)
+    for b in backends:
+        if b is not backend:
+            b.close()
+
+
+@pytest.mark.parametrize("step", [0, 1, 2])
+def test_an_interrupted_clickhouse_purge_is_finished_by_the_next(
+    step: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mark, the saved costs and the deletion are separate statements."""
+    b = _clickhouse()
+    b.write_events([_obs("a"), _obs("b", _hour(20))])
+    client: Any = b._client  # pyright: ignore[reportPrivateUsage]
+    real, done = client.command, [0]
+
+    def command(sql: str, **kw: Any) -> Any:
+        if done[0] == step:
+            raise OSError("connection lost")
+        done[0] += 1
+        return real(sql, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(client, "command", command)
+        with pytest.raises(OSError):
+            b.purge_old("p1", before=_hour(10))
+    assert _refreshed(b) == (2.0, 20, 2)
+    b.write_events([_obs("late")])
+    b.purge_old("p1", before=_hour(5))
+    assert _refreshed(b) == (3.0, 30, 3)
+    _command(b, "ALTER TABLE events DELETE WHERE 0")
+    assert [o.observation_id for o in b.get_trace("p1", "t1")] == ["b"]
+    b.close()
+
+
+def test_costs_of_projects_stay_apart(backend: StorageBackend) -> None:
+    for project in ("p1", "p", "1", "purged", ""):
+        backend.write_events([_obs("a", project_id=project)])
+    backend.purge_old("p", before=_hour(48))
+    backend.purge_old("", before=_hour(48))
+    backend.write_events([_obs("late", project_id="p")])
+    backend.refresh_cost_rollup()
+    for project, calls in (("p1", 1), ("p", 2), ("1", 1), ("purged", 1), ("", 1)):
+        assert _costs(backend, project=project)[_DAY.date()][2] == calls
+
+
+def test_a_duckdb_file_from_before_keeps_its_history(tmp_path: Path) -> None:
+    """It holds only the totals of purged dates, and some of their events."""
+    path = tmp_path / "hfao.duckdb"
+    b = DuckDBBackend(path)
+    b.init_schema()
+    b.write_events([_obs("am", user_id="u1"), _obs("pm", _hour(20)), _obs("gone", _hour(-48))])
+    b.refresh_cost_rollup()
+    con = b._con  # pyright: ignore[reportPrivateUsage]
+    con.execute("DROP TABLE cost_daily_purged")
+    con.execute("DELETE FROM events WHERE observation_id <> 'pm'")
+    b.close()
+
+    for _ in range(2):  # an upgrade happens once, however often it starts
+        b = DuckDBBackend(path)
+        b.init_schema()
+        assert _refreshed(b) == (2.0, 20, 2)
+        assert _costs(b)[_hour(-48).date()] == (1.0, 10, 1)
+        b.close()
+    b = DuckDBBackend(path)
+    b.init_schema()
+    b.write_events([_obs("late")])
+    b.purge_old("p1", before=_hour(48))
+    assert _refreshed(b) == (3.0, 30, 3)
+    b.close()
+
+
+def test_clickhouse_history_from_before_is_kept() -> None:
+    """Older releases saved a date's whole costs, or nothing at all."""
+    b = _clickhouse()
+    view_only, half = _hour(-48), _DAY
+    b.write_events([_obs("x", view_only), _obs("am", half), _obs("pm", _hour(20))])
+    saved_at = _hour(100)
+    run = f"{int(saved_at.timestamp()) * 10**9:020d}{'a' * 32}"
+    _command(
+        b,
+        "INSERT INTO cost_daily_mv SELECT concat(char(0), 'purged', char(0), "
+        f"'{run}', char(0), 'p1'), date, user_id, agent_id, model, prompt_name, "
+        "total_cost_usd, total_tokens, call_count FROM cost_daily_mv "
+        f"WHERE date = '{half.date()}'",
+    )
+    _command(b, "ALTER TABLE events DELETE WHERE observation_id != 'pm'")
+    b.init_schema()  # the upgraded server starts
+    b.init_schema()
+    want = {view_only.date(): (1.0, 10, 1), half.date(): (2.0, 20, 2)}
+    assert _costs(b) == want
+    b.write_events([_obs("l1", view_only), _obs("l2", half, ingested_at=_hour(101))])
+    want = {view_only.date(): (2.0, 20, 2), half.date(): (3.0, 30, 3)}
+    assert _costs(b) == want
+    for _ in range(2):
+        b.purge_old("p1", before=_hour(48))
+        assert _costs(b) == want
+    b.close()

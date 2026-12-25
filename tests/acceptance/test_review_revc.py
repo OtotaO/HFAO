@@ -148,7 +148,7 @@ def _two_late(b: StorageBackend) -> None:
     [
         ([_obs("noon")], _late, (6.0, 2)),
         ([_obs("noon")], _new_version, (5.0, 1)),
-        ([_obs("dawn", _hours(1)), _obs("noon")], _two_late, (11.0, 3)),
+        ([_obs("dawn", _hours(1)), _obs("noon")], _two_late, (12.0, 4)),
     ],
 )
 def test_purge_keeps_costs_written_since_the_previous_purge(

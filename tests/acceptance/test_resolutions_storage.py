@@ -237,11 +237,11 @@ def test_half_purged_date_keeps_its_complete_cost(backend: StorageBackend) -> No
     assert _costs(backend, by="model") == {"m1": (1.0, 10, 1), "m2": (2.0, 10, 1)}
 
 
-def test_late_event_does_not_replace_purged_history(backend: StorageBackend) -> None:
+def test_late_event_adds_to_purged_history(backend: StorageBackend) -> None:
     backend.write_events([_obs("a"), _obs("b")])
     _purge(backend, _DAY + timedelta(days=1))
     backend.write_events([_obs("late")])
-    assert _costs(backend) == {_DAY.date(): (2.0, 20, 2)}
+    assert _costs(backend) == {_DAY.date(): (3.0, 30, 3)}  # Q-53
 
 
 def test_saved_history_is_not_visible_as_another_project(ch: ClickHouseBackend) -> None:

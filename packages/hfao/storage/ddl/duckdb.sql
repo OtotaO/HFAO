@@ -102,3 +102,17 @@ CREATE TABLE IF NOT EXISTS cost_daily (
   call_count     BIGINT,
   PRIMARY KEY (project_id, date, user_id, agent_id, model, prompt_name)
 );
+
+-- Daily costs of the events retention has deleted; cost_daily includes them.
+-- Rows are only ever added, so one key may have several.
+CREATE TABLE IF NOT EXISTS cost_daily_purged (
+  project_id  VARCHAR NOT NULL,
+  date        DATE NOT NULL,
+  user_id     VARCHAR NOT NULL,
+  agent_id    VARCHAR NOT NULL,
+  model       VARCHAR NOT NULL,
+  prompt_name VARCHAR NOT NULL,
+  total_cost_usd DOUBLE,
+  total_tokens   BIGINT,
+  call_count     BIGINT
+);

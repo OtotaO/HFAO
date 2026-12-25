@@ -128,9 +128,9 @@ class StorageBackend(Protocol):
     def refresh_cost_rollup(self) -> int:
         """Bring the cost rollup up to date with the stored events.
 
-        DuckDB rebuilds ``cost_daily`` for every date still present in hot
-        events and keeps the rows of purged dates (§8.3, Q-27). A no-op on
-        ClickHouse, whose :meth:`cost_rollup` aggregates the events. Returns
+        DuckDB rebuilds ``cost_daily`` from the stored events and the saved
+        costs of the purged ones (§8.3, Q-27, Q-53). A no-op on ClickHouse,
+        whose :meth:`cost_rollup` aggregates the events. Returns
         the number of rollup rows (informational; callers usually ignore it).
         """
         ...
@@ -145,8 +145,9 @@ class StorageBackend(Protocol):
     ) -> list[dict[str, Any]]:
         """Cost per ``group_by`` key over the UTC dates in the window.
 
-        Counts the latest version of each event once, and covers dates
-        :meth:`purge_old` has removed from hot storage (Q-27).
+        Counts the latest version of each stored event once, plus the events
+        :meth:`purge_old` has removed (Q-27). An event that arrives, or is
+        delivered again, after its date was purged is added (Q-53).
         """
         ...
 
