@@ -449,16 +449,18 @@ def test_an_interrupted_clickhouse_purge_is_finished_by_the_next(
     """The mark, the saved costs and the deletion are separate statements."""
     b = _clickhouse()
     b.write_events([_obs("a"), _obs("b", _hour(20))])
-    client: Any = b._client  # pyright: ignore[reportPrivateUsage]
+    client: Any = b._connect()  # pyright: ignore[reportPrivateUsage]
     real, done = client.command, [0]
 
     def command(sql: str, **kw: Any) -> Any:
-        if done[0] == step:
-            raise OSError("connection lost")
-        done[0] += 1
+        if "events" in sql:
+            if done[0] == step:
+                raise OSError("connection lost")
+            done[0] += 1
         return real(sql, **kw)
 
     with monkeypatch.context() as m:
+        m.setattr(b, "_connect", lambda **_: client)
         m.setattr(client, "command", command)
         with pytest.raises(OSError):
             b.purge_old("p1", before=_hour(10))

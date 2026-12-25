@@ -12,8 +12,9 @@ import json
 import os
 import random
 import sqlite3
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ import pytest
 from hfao.compute.causal.static import shares_substring, stage1_static
 from hfao.compute.worker import ProjectRegistrar
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
+from hfao.storage import clickhouse_backend as chb
 from hfao.storage.clickhouse_backend import ClickHouseBackend, parse_dsn
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
@@ -204,3 +206,142 @@ def test_a_statement_that_timed_out_blocks_no_other(ch: ClickHouseBackend) -> No
         _run(ch, "SELECT sleep(3)")
     _set_timeout(ch, 10)
     assert ch.project_ids() == set()
+
+
+def test_a_long_purge_neither_fails_nor_stops_other_calls(ch: ClickHouseBackend) -> None:
+    ch.write_events([_obs("old"), _obs("new", _hour(48))])
+    _set_timeout(ch, 1)  # as when the mark takes longer than the client's timeout
+    _run(ch, "SYSTEM STOP MERGES events")  # no mutation is applied either
+    counts: list[dict[str, int]] = []
+    purge = threading.Thread(
+        target=lambda: counts.append(ch.purge_old("p1", before=_hour(24)))
+    )
+    purge.start()
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            assert _day_costs(ch) == (1.0, 10, 1)
+            time.sleep(0.05)
+        assert purge.is_alive()
+    finally:
+        _set_timeout(ch, 60)
+        _run(ch, "SYSTEM START MERGES events")
+        purge.join(20)
+    assert counts == [{"events": 1, "scores": 0, "causal_edges": 0}]
+    _apply(ch)
+    assert [o.observation_id for o in ch.get_trace("p1", "t1")] == ["new"]
+    assert _day_costs(ch) == (1.0, 10, 1)
+
+
+def test_a_purge_first_finishes_the_one_before(
+    ch: ClickHouseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If no pass lives to see its own mark applied, events still go."""
+    ch.write_events([_obs("a"), _obs("b", _hour(30)), _obs("c", _hour(60))])
+    connect: Callable[..., Any] = ch._connect  # pyright: ignore[reportPrivateUsage]
+
+    def mark_then_fail(**kw: Any) -> Any:
+        client = connect(**kw)
+        command = client.command
+
+        def run(sql: str, **k: Any) -> Any:
+            command(sql, **k)
+            if "UPDATE" in sql:
+                raise OSError("timed out")
+
+        client.command = run
+        return client
+
+    monkeypatch.setattr(ch, "_connect", mark_then_fail)
+    for before, left in ((24, ["a", "b", "c"]), (48, ["b", "c"]), (72, ["c"])):
+        with pytest.raises(OSError):
+            ch.purge_old("p1", before=_hour(before))
+        _apply(ch)
+        assert [o.observation_id for o in ch.get_trace("p1", "t1")] == left
+        assert _day_costs(ch) == _day_costs(ch, _hour(30)) == (1.0, 10, 1)
+
+
+def _old_save(b: ClickHouseBackend, at: datetime) -> None:
+    """What an earlier version saved before it purged a part of ``_DAY``."""
+    run = f"{int(at.timestamp()) * 10**9:020d}{'a' * 32}"
+    _run(
+        b,
+        f"INSERT INTO cost_daily_mv SELECT concat(char(0), 'purged', char(0), '{run}', "
+        "char(0), 'p1'), toDate(start_time), user_id, agent_id, model, prompt_name, "
+        "sum(total_cost_usd), sum(total_tokens), count() FROM events FINAL "
+        f"WHERE toDate(start_time) = '{at.date()}' GROUP BY ALL",
+    )
+
+
+@pytest.mark.parametrize("sent_again", ["before", "after", "both"])
+def test_a_stored_event_sent_again_across_the_upgrade_counts_once(
+    ch: ClickHouseBackend, sent_again: str
+) -> None:
+    again = _obs("pm", _hour(20), user_id="u1", ingested_at=_hour(23.5), event_version=2)
+    ch.write_events(
+        [_obs("am1"), _obs("am2", user_id="u1"), _obs("pm", _hour(20), user_id="u1")]
+    )
+    _old_save(ch, _hour(23))
+    _run(ch, "ALTER TABLE events DELETE WHERE observation_id != 'pm'")
+    if sent_again != "after":
+        # Keeps the first version, but still applies mutations.
+        _run(ch, "ALTER TABLE events MODIFY SETTING "
+                 "max_bytes_to_merge_at_max_space_in_pool = 1")
+        ch.write_events([again])
+    for _ in range(2):  # the upgraded server starts, more than once
+        ch.init_schema()
+        assert _day_costs(ch) == (3.0, 30, 3)
+    if sent_again != "before":
+        ch.write_events([again])
+    _run(ch, "OPTIMIZE TABLE events FINAL")
+    assert _day_costs(ch) == (3.0, 30, 3)
+    ch.write_events([_obs("late", ingested_at=_hour(24))])
+    for _ in range(2):
+        ch.purge_old("p1", before=_hour(24))
+        _apply(ch)
+        ch.init_schema()
+        assert _day_costs(ch) == (4.0, 40, 4)
+    by_user = ch.cost_rollup("p1", date_from=_DAY, date_to=_DAY, group_by=["user_id"])
+    assert [(r["user_id"], r["call_count"]) for r in by_user] == [("", 2), ("u1", 2)]
+
+
+def test_an_old_save_of_a_date_that_was_not_purged_adds_nothing(
+    ch: ClickHouseBackend,
+) -> None:
+    """The earlier version stopped between its two steps."""
+    ch.write_events([_obs("a"), _obs("b")])
+    _old_save(ch, _hour(23))
+    for _ in range(2):
+        ch.init_schema()
+        assert _day_costs(ch) == (2.0, 20, 2)
+        ch.purge_old("p1", before=_hour(24))
+        _apply(ch)
+        assert _day_costs(ch) == (2.0, 20, 2)
+
+
+def test_a_start_during_an_import_saves_no_live_date(
+    ch: ClickHouseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An insert is seen in ``cost_daily_mv`` a moment before ``events``."""
+    ch.write_events([_obs("purged")])
+    _run(ch, "ALTER TABLE events DELETE WHERE 1")
+    imported = [_obs("x", _hour(-24 * n)) for n in range(1, 4)]
+    ch.write_events(imported)
+    _run(ch, "ALTER TABLE events DELETE WHERE 1")
+    pauses: list[float] = []
+
+    def arrive(seconds: float) -> None:
+        pauses.append(seconds)
+        ch.write_events(imported[:2])
+
+    monkeypatch.setattr(chb.time, "sleep", arrive)
+    ch.init_schema()
+    assert len(pauses) == 1
+    # Only the two dates without events are saved.
+    client: Any = ch._client  # pyright: ignore[reportPrivateUsage]
+    saved = client.query(
+        "SELECT date FROM cost_daily_mv WHERE startsWith(project_id, char(0)) ORDER BY date"
+    ).result_rows
+    assert [r[0] for r in saved] == [_hour(-72).date(), _DAY.date()]
+    ch.init_schema()
+    assert len(pauses) == 1

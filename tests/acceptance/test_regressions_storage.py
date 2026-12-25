@@ -583,6 +583,8 @@ class _StubClient:
         self.fail = fail
         self.calls: list[tuple[str, dict[str, object]]] = []
 
+    def close(self) -> None: ...
+
     def query(self, sql: str, parameters: dict[str, object]) -> _StubResult:
         self.calls.append((sql, parameters))
         res = _StubResult(3)
@@ -603,6 +605,7 @@ def _stub_ch(client: _StubClient) -> chb.ClickHouseBackend:
 
     b = object.__new__(chb.ClickHouseBackend)
     b._client = client  # noqa: SLF001
+    b._connect = lambda **_: client  # type: ignore[method-assign]  # noqa: SLF001 — no server
     b._lock = threading.RLock()  # noqa: SLF001
     return b
 

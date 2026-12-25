@@ -42,12 +42,19 @@ def _hours(n: float) -> datetime:
     return _DAY + timedelta(hours=n)
 
 
+class _Applied(ClickHouseBackend):
+    """Its purges are applied before ``purge_old`` returns."""
+
+    def purge_old(self, project_id: str, *, before: datetime) -> dict[str, int]:
+        counts = super().purge_old(project_id, before=before)
+        self._client.command(
+            "ALTER TABLE events DELETE WHERE 0", settings={"mutations_sync": 1}
+        )
+        return counts
+
+
 def _connect(dsn: str) -> ClickHouseBackend:
-    """A backend whose purges are applied before ``purge_old`` returns."""
-    b = ClickHouseBackend(dsn)
-    client: Any = b._client  # pyright: ignore[reportPrivateUsage]
-    client.set_client_setting("mutations_sync", 1)
-    return b
+    return _Applied(dsn)
 
 
 @pytest.fixture

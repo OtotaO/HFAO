@@ -15,7 +15,8 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -148,26 +149,39 @@ _EDGE_COLUMNS = [
 # the table sums rows of equal key, and an interrupted purge may be saved again
 # by the next one. Of several saves of one mark and date the largest is complete.
 # Marks (14 digits) and run ids (52 characters) put the parts at fixed offsets.
-_MARK_0 = 7_258_118_400_000  # 2200-01-01 in ms, itself the mark of _DISCARD
+_MARK_0 = 7_258_118_400_000  # 2200-01-01 in ms
 _MARK_SPAN = 3_000_000_000_000  # DateTime64(3) ends in 2299
 _MARK = "toUnixTimestamp64Milli(ingested_at)"
-# The mark of rows whose costs are already in an old save (see below).
-_DISCARD = _MARK_0
-_SAVED_KEY = (
-    f"concat(char(0), 'gone', char(0), leftPad(toString({_MARK}), 14, '0'), char(0), "
-    "%(run)s, char(0), %(p)s)"
-)
-_IS_SAVED_KEY = (
-    "(startsWith(project_id, concat(char(0), 'gone', char(0))) "
-    "AND substring(project_id, 75) = %(p)s)"
-)
+_SAVED = "concat(char(0), 'gone', char(0))"
+_IS_SAVED_KEY = f"(startsWith(project_id, {_SAVED}) AND substring(project_id, 75) = %(p)s)"
 _COST_READS = 10  # at most, while purges are running
-# Saves made before marks existed: each holds a date's complete costs at the time
-# in its run id. Events of the date stored since then come on top.
-_IS_OLD_KEY = (
-    "(startsWith(project_id, concat(char(0), 'purged', char(0))) "
-    "AND substring(project_id, 62) = %(p)s)"
-)
+
+# What releases without marks purged is saved under a mark no event has.
+_BEFORE_MARKS = "leftPad('1', 14, '0')"
+# Some of them saved a date's whole costs, purged or not, under this key and a
+# run id that starts with the time in ns. Dates that _convert_old_saves() has
+# converted have a row with the second key.
+_OLD = "concat(char(0), 'purged', char(0))"
+_CONVERTED = "concat(char(0), 'converted', char(0))"
+
+# How long a purge waits for ClickHouse to apply a mark. Nothing else waits for
+# it, and the next daily pass has to find the mark applied.
+_PURGE_TIMEOUT_S = 24 * 60 * 60
+
+
+def _saved_key(mark: str, project: str) -> str:
+    return f"concat({_SAVED}, {mark}, char(0), %(run)s, char(0), {project})"
+
+
+# An insert may span more months than the 100 partitions allowed by default.
+_ANY_DATES = {"max_partitions_per_insert_block": 0}
+
+
+def _wait_for_mutations(client: Any) -> None:
+    """Wait until all earlier mutations of ``events`` are applied."""
+    client.command(
+        "ALTER TABLE events DELETE WHERE 0", settings={"mutations_sync": 1}
+    )
 
 
 def _new_run_id() -> str:
@@ -213,6 +227,16 @@ class ClickHouseBackend:
         client.params.pop("session_id", None)
         return client
 
+    @contextmanager
+    def _purge_client(self) -> Iterator[Any]:
+        """A connection for statements that may take hours. It does not hold
+        ``_lock``, so everything else goes on meanwhile."""
+        client = self._connect(send_receive_timeout=_PURGE_TIMEOUT_S)
+        try:
+            yield client
+        finally:
+            client.close()
+
     def close(self) -> None:
         with self._lock:
             self._client.close()
@@ -222,34 +246,131 @@ class ClickHouseBackend:
             self._client.command(f"CREATE DATABASE IF NOT EXISTS `{self._database}`")
             for stmt in _split_ddl(_DDL_PATH.read_text()):
                 self._client.command(stmt)
+            self._convert_old_saves()
             self._save_unsaved_history()
+
+    def _convert_old_saves(self) -> None:
+        """Turn each save of a whole date into the costs of its purged events.
+
+        Such a save counts the events stored at its time, also those that are
+        still there. They are subtracted once, now, because later versions of
+        them may replace the stored ones.
+        """
+        converted = (
+            f"SELECT substring(project_id, 12), date FROM cost_daily_mv "
+            f"WHERE startsWith(project_id, {_CONVERTED})"
+        )
+        old = (
+            f"startsWith(project_id, {_OLD}) "
+            f"AND (substring(project_id, 62), date) NOT IN ({converted})"
+        )
+        if not self._client.query(
+            f"SELECT count() FROM cost_daily_mv WHERE {old}"
+        ).result_rows[0][0]:
+            return
+        with self._purge_client() as client:
+            # Else events whose deletion is pending would count as stored.
+            _wait_for_mutations(client)
+            # Of several saves of a date the one with the most events is complete.
+            client.command(
+                f"""
+                INSERT INTO cost_daily_mv
+                WITH saves AS (
+                    SELECT substring(project_id, 62) AS p, date,
+                           substring(project_id, 9, 52) AS save,
+                           toString(user_id) AS u, toString(agent_id) AS a,
+                           toString(model) AS m, toString(prompt_name) AS n,
+                           sum(total_cost_usd) AS cost,
+                           toInt64(sum(total_tokens)) AS tokens,
+                           toInt64(sum(call_count)) AS calls
+                    FROM cost_daily_mv WHERE {old}
+                    GROUP BY p, date, save, u, a, m, n
+                ),
+                best AS (
+                    SELECT p, date, max((c, save)).2 AS run,
+                           intDiv(toInt64(substring(run, 1, 20)), 1000000) AS saved_at
+                    FROM (SELECT p, date, save, sum(calls) AS c FROM saves
+                          GROUP BY p, date, save)
+                    GROUP BY p, date
+                )
+                SELECT {_saved_key(_BEFORE_MARKS, "p")}, date, u, a, m, n,
+                       greatest(sum(cost), 0), greatest(sum(tokens), 0), sum(calls)
+                FROM (
+                    SELECT p, date, u, a, m, n, cost, tokens, calls FROM saves
+                    WHERE (p, date, save) IN (SELECT p, date, run FROM best)
+                    UNION ALL
+                    SELECT p, date, v.1, v.2, v.3, v.4, -v.5, -v.6, -1
+                    FROM (
+                        SELECT e.p AS p, e.date AS date,
+                               argMax(e.version, (e.event_version, e.at)) AS v
+                        FROM (
+                            SELECT toString(project_id) AS p, toDate(start_time) AS date,
+                                   toStartOfHour(start_time) AS hour,
+                                   trace_id, observation_id, event_version, {_MARK} AS at,
+                                   (user_id, toString(agent_id), toString(model),
+                                    toString(prompt_name), total_cost_usd,
+                                    toInt64(total_tokens)) AS version
+                            FROM events
+                            WHERE (toString(project_id), toDate(start_time)) IN (
+                                SELECT p, date FROM best
+                            )
+                        ) AS e
+                        INNER JOIN best ON best.p = e.p AND best.date = e.date
+                        WHERE e.at < best.saved_at
+                        GROUP BY e.p, e.date, e.hour, e.trace_id, e.observation_id
+                    )
+                )
+                GROUP BY p, date, u, a, m, n
+                HAVING sum(calls) > 0
+                UNION ALL
+                SELECT concat({_CONVERTED}, p), date, '', '', '', '', 0, 0, 1 FROM best
+                """,
+                parameters={"run": _new_run_id()},
+                settings=_ANY_DATES,
+            )
 
     def _save_unsaved_history(self) -> None:
         """Save the dates purged by releases that did not save their costs.
 
         Only ``cost_daily_mv`` still knows them. Once late events arrive they
-        could not be told from ordinary dates. Time 0 in the run id: no event
-        was stored when the totals were taken. Dates of the last days are left
-        out because their first events may be arriving just now.
+        could not be told from ordinary dates. A date whose first events are
+        arriving just now looks the same for a moment, as one statement does not
+        see both tables at the same instant: hence the second look.
         """
-        self._client.command(
-            """
-            INSERT INTO cost_daily_mv
-            SELECT concat(char(0), 'purged', char(0), %(run)s, char(0), project_id),
-                   date, user_id, agent_id, model, prompt_name,
-                   total_cost_usd, total_tokens, call_count
-            FROM cost_daily_mv
+        found = self._client.query(
+            f"""
+            SELECT toString(project_id) AS p, groupUniqArray(date) FROM cost_daily_mv
             WHERE NOT startsWith(project_id, char(0)) AND date < today() - 2
               AND (toString(project_id), date) NOT IN (
                   SELECT toString(project_id), toDate(start_time) FROM events
                   UNION DISTINCT
-                  SELECT if(startsWith(project_id, concat(char(0), 'gone', char(0))),
-                            substring(project_id, 75), substring(project_id, 62)), date
-                  FROM cost_daily_mv WHERE startsWith(project_id, char(0))
+                  SELECT if(startsWith(project_id, {_SAVED}),
+                            substring(project_id, 75), substring(project_id, 12)), date
+                  FROM cost_daily_mv
+                  WHERE startsWith(project_id, {_SAVED})
+                     OR startsWith(project_id, {_CONVERTED})
               )
-            """,
-            parameters={"run": "0" * 20 + uuid4().hex},
-        )
+            GROUP BY p
+            """
+        ).result_rows
+        if not found:
+            return
+        time.sleep(1)  # an insert writes the two tables one after the other
+        for project_id, dates in found:
+            self._client.command(
+                f"""
+                INSERT INTO cost_daily_mv
+                SELECT {_saved_key(_BEFORE_MARKS, "project_id")},
+                       date, user_id, agent_id, model, prompt_name,
+                       total_cost_usd, total_tokens, call_count
+                FROM cost_daily_mv
+                WHERE project_id = %(p)s AND date IN %(dates)s AND date NOT IN (
+                    SELECT toDate(start_time) FROM events WHERE project_id = %(p)s
+                )
+                """,
+                parameters={"run": _new_run_id(), "p": project_id, "dates": tuple(dates)},
+                settings=_ANY_DATES,
+            )
 
     def write_events(self, events: Iterable[Observation]) -> int:
         rows = [_event_row(e) for e in events]
@@ -555,43 +676,46 @@ class ClickHouseBackend:
         described at ``_MARK_0``. A purge that stops half-way loses and doubles
         nothing: what it had marked is finished by the next one.
         """
-        covered, old_saves = self._covered_by_old_save(project_id)
-        params = {
-            "p": project_id,
-            "b": _utc_text(before),
-            "run": _new_run_id(),
-            "mark": _MARK_0 + 1 + secrets.randbelow(_MARK_SPAN),
-            **old_saves,
-        }
+        params: dict[str, Any] = {"p": project_id, "b": _utc_text(before)}
         old = "project_id = %(p)s AND {} < toDateTime64(%(b)s, 3, 'UTC')"
         # The version of an event that counts is the latest within its hour (see
         # the table's sorting key). If that one is purged, the others must go too.
         hour = "toStartOfHour(start_time) = toStartOfHour(toDateTime64(%(b)s, 3, 'UTC'))"
-        counts: dict[str, int] = {}
-        with self._lock:
-            # Listed before marking: the mutation waits for all earlier ones, so
-            # these marks are complete afterwards. Another purge's later mark may
-            # not be, and is left to that purge.
+        unmarked = f"{_MARK} < {_MARK_0}"
+
+        def count(client: Any, table: str, where: str) -> int:
+            rows = client.query(
+                f"SELECT count() FROM {table} WHERE {where}", parameters=params
+            ).result_rows
+            return int(rows[0][0])
+
+        with self._purge_client() as client:
+            expired = f"{old.format('start_time')} AND {unmarked}"
+            counts = {"events": count(client, "events", expired)}
+            for table, column in (("scores", "timestamp"), ("causal_edges", "computed_at")):
+                where = old.format(column)
+                counts[table] = count(client, table, where)
+                client.command(f"ALTER TABLE {table} DELETE WHERE {where}", parameters=params)
+            # First what an interrupted purge has left, so that each pass gets
+            # further even if none lives to see its own mark applied.
             marks = [
                 int(r[0])
-                for r in self._client.query(
+                for r in client.query(
                     f"SELECT DISTINCT {_MARK} FROM events "
-                    f"WHERE project_id = %(p)s AND {_MARK} >= {_MARK_0}",
+                    f"WHERE project_id = %(p)s AND NOT ({unmarked})",
                     parameters=params,
                 ).result_rows
             ]
-            found = self._client.query(
-                f"SELECT count() FROM events WHERE {old.format('start_time')} "
-                f"AND {_MARK} < {_MARK_0}",
-                parameters=params,
-            ).result_rows
-            counts["events"] = int(found[0][0])
-            if marks or counts["events"]:
-                self._client.command(
+            if marks:
+                _wait_for_mutations(client)
+                self._delete_marked(client, project_id, marks)
+            if counts["events"]:
+                mark = _MARK_0 + secrets.randbelow(_MARK_SPAN)
+                client.command(
                     f"""
-                    ALTER TABLE events UPDATE ingested_at = fromUnixTimestamp64Milli(
-                        if({covered}, {_DISCARD}, %(mark)s), 'UTC')
-                    WHERE project_id = %(p)s AND {_MARK} < {_MARK_0} AND (
+                    ALTER TABLE events
+                    UPDATE ingested_at = fromUnixTimestamp64Milli(%(mark)s, 'UTC')
+                    WHERE project_id = %(p)s AND {unmarked} AND (
                         {old.format("start_time")}
                         OR {hour} AND (trace_id, observation_id) IN (
                             SELECT trace_id, observation_id FROM events FINAL
@@ -599,72 +723,31 @@ class ClickHouseBackend:
                         )
                     )
                     """,
-                    parameters=params,
+                    parameters={**params, "mark": mark},
                     settings={"mutations_sync": 1},
                 )
-                params["marks"] = [*marks, params["mark"], _DISCARD]
-                self._client.command(
-                    f"""
-                    INSERT INTO cost_daily_mv
-                    SELECT {_SAVED_KEY} AS key, toDate(start_time) AS date,
-                           user_id, agent_id, model, prompt_name,
-                           sum(total_cost_usd), sum(total_tokens), count()
-                    FROM events FINAL
-                    WHERE project_id = %(p)s
-                      AND {_MARK} IN %(marks)s AND {_MARK} != {_DISCARD}
-                    GROUP BY key, date, user_id, agent_id, model, prompt_name
-                    """,
-                    parameters=params,
-                )
-                self._client.command(
-                    "ALTER TABLE events DELETE "
-                    f"WHERE project_id = %(p)s AND {_MARK} IN %(marks)s",
-                    parameters=params,
-                )
-            for table, column in (("scores", "timestamp"), ("causal_edges", "computed_at")):
-                where = old.format(column)
-                pre = self._client.query(
-                    f"SELECT count() FROM {table} WHERE {where}", parameters=params
-                )
-                rows = pre.result_rows
-                counts[table] = int(rows[0][0]) if rows else 0
-                self._client.command(
-                    f"ALTER TABLE {table} DELETE WHERE {where}", parameters=params
-                )
+                self._delete_marked(client, project_id, [mark])
         return counts
 
-    def _covered_by_old_save(self, project_id: str) -> tuple[str, dict[str, Any]]:
-        """Whether an event's cost is in an old save: a predicate, its parameters.
-
-        Of the old saves of a date the one that counted the most events stands,
-        and of equals the latest. ``old_runs`` names them.
-        """
-        with self._lock:
-            rows = self._client.query(
-                f"""
-                SELECT toRelativeDayNum(date),
-                       argMax(run, (calls, run)) AS best,
-                       intDiv(toUInt64(substring(best, 1, 20)), 1000000)
-                FROM (
-                    SELECT date, substring(project_id, 9, 52) AS run,
-                           sum(call_count) AS calls
-                    FROM cost_daily_mv WHERE {_IS_OLD_KEY}
-                    GROUP BY date, run
-                )
-                GROUP BY date
-                """,
-                parameters={"p": project_id},
-            ).result_rows
-        if not rows:
-            return "0", {}
-        return (
-            f"{_MARK} < transform(toRelativeDayNum(toDate(start_time)), "
-            "%(old_days)s, %(old_times)s, 0)",
-            {
-                "old_days": [int(r[0]) for r in rows],
-                "old_runs": [str(r[1]) for r in rows],
-                "old_times": [int(r[2]) for r in rows],
-            },
+    def _delete_marked(self, client: Any, project_id: str, marks: list[int]) -> None:
+        """Save the costs of the marked events, then delete them."""
+        params = {"p": project_id, "marks": marks, "run": _new_run_id()}
+        client.command(
+            f"""
+            INSERT INTO cost_daily_mv
+            SELECT {_saved_key(f"leftPad(toString({_MARK}), 14, '0')", "%(p)s")} AS key,
+                   toDate(start_time) AS date, user_id, agent_id, model, prompt_name,
+                   sum(total_cost_usd), sum(total_tokens), count()
+            FROM events FINAL
+            WHERE project_id = %(p)s AND {_MARK} IN %(marks)s
+            GROUP BY key, date, user_id, agent_id, model, prompt_name
+            """,
+            parameters=params,
+            settings=_ANY_DATES,
+        )
+        client.command(
+            f"ALTER TABLE events DELETE WHERE project_id = %(p)s AND {_MARK} IN %(marks)s",
+            parameters=params,
         )
 
     def refresh_cost_rollup(self) -> int:
@@ -692,17 +775,10 @@ class ClickHouseBackend:
         if bad:
             raise ValueError(f"Invalid group_by columns: {sorted(bad)}")
         select_cols = ", ".join(group_by) if group_by else "date"
-        covered, old_saves = self._covered_by_old_save(project_id)
-        old_run = "''"
-        if old_saves:
-            old_run = (
-                "transform(toRelativeDayNum(date), %(old_days)s, %(old_runs)s, '')"
-            )
         # The sum of these sources, by ``src``:
         #   hot    stored events, latest version of each, by mark (0 is none);
         #   saved  costs of a mark: of its runs, the one that counted the most
         #          events. It replaces the hot events with that mark and date;
-        #   old    costs saved before there were marks;
         #   view   only for dates with none of the above, purged before costs
         #          were saved. It counts every version of a re-versioned event.
         sql = f"""
@@ -726,20 +802,16 @@ class ClickHouseBackend:
                     FROM events FINAL
                     WHERE project_id = %(p)s
                       AND toDate(start_time) BETWEEN %(df)s AND %(dt)s
-                      AND {_MARK} != {_DISCARD} AND NOT ({covered})
                     GROUP BY mark, date, user_id, agent_id, model, prompt_name
                     UNION ALL
-                    SELECT multiIf(project_id = %(p)s, 'view', {_IS_SAVED_KEY}, 'saved', 'old')
-                               AS src,
+                    SELECT if(project_id = %(p)s, 'view', 'saved') AS src,
                            if(src = 'saved', substring(project_id, 22, 52), '') AS run,
-                           multiIf(src = 'saved', toInt64(substring(project_id, 7, 14)),
-                                   src = 'old', -1, -2) AS mark,
+                           if(src = 'saved', toInt64(substring(project_id, 7, 14)), -1) AS mark,
                            date, user_id, agent_id, model, prompt_name,
                            total_cost_usd, total_tokens, call_count
                     FROM cost_daily_mv
                     WHERE date BETWEEN %(df)s AND %(dt)s
-                      AND (project_id = %(p)s OR {_IS_SAVED_KEY}
-                           OR {_IS_OLD_KEY} AND substring(project_id, 9, 52) = {old_run})
+                      AND (project_id = %(p)s OR {_IS_SAVED_KEY})
                 )
             )
         )
@@ -747,9 +819,7 @@ class ClickHouseBackend:
         GROUP BY {select_cols}
         ORDER BY 1
         """
-        params = {
-            "p": project_id, "df": date_from.date(), "dt": date_to.date(), **old_saves,
-        }
+        params = {"p": project_id, "df": date_from.date(), "dt": date_to.date()}
         # A statement does not see both tables at the same instant. If a purge has
         # saved costs meanwhile, it may have counted events twice: ask again.
         saves = self._count_saves(project_id)
