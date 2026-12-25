@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
+import duckdb
 import pytest
-from hfao.compute.causal import attribute_failure
-from hfao.compute.causal.judge import HFJudge, select_usable_judge
+from hfao.compute.causal import AttributionResult, attribute_failure, counterfactual
+from hfao.compute.causal.counterfactual import DeterministicReplayDriver
+from hfao.compute.causal.judge import HFJudge, JudgeHypothesis, select_usable_judge
 from hfao.config import HFAOConfig
+from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
@@ -304,3 +307,182 @@ def test_no_provider_skips_stage3_without_stub_edges(
     assert result.skipped_judge is True
     assert "no judge provider is available" in caplog.text
     assert {e.method for e in backend.get_causal_edges("p1", "t1")} == {"STATIC"}
+
+
+# --------------------------------------------------------------------------- #
+# Q-30: one STATIC edge per (source, target)
+# --------------------------------------------------------------------------- #
+
+_LONG = "the customer balance is 4711 euros as of today"
+
+
+def _multi_edge_trace() -> list[Observation]:
+    """``root`` is o1's parent, hands off to it, and is quoted by its input."""
+    return [
+        _obs("root", type="AGENT", agent_id="a", handoff_target_agent_id="b", output=_LONG),
+        _obs(
+            "o1", at=_DAY + timedelta(hours=13), type="TOOL", agent_id="b",
+            parent_observation_id="root", input=_LONG, status="error",
+        ),
+    ]
+
+
+def test_stage1_returns_exactly_what_is_stored(backend: StorageBackend) -> None:
+    backend.write_events(_multi_edge_trace())
+    result = attribute_failure(
+        backend, project_id="p1", trace_id="t1", config=HFAOConfig(),
+        judge=_Judge("o1"),
+    )
+    [static] = [e for e in result.edges if e.method == "STATIC"]
+    assert result.static_edge_count == 1
+    # The strongest class wins and the evidence of all three is kept.
+    assert (static.edge_type, static.confidence) == ("HANDOFF", 0.95)
+    for part in ("handoff_target_agent_id", "arguments quote", "parent/child"):
+        assert part in static.evidence
+    assert sorted(
+        (e.method, e.edge_type, e.evidence) for e in backend.get_causal_edges("p1", "t1")
+    ) == sorted((e.method, e.edge_type, e.evidence) for e in result.edges)
+
+
+# --------------------------------------------------------------------------- #
+# Q-31: a re-run replaces, per method, what its stages produce
+# --------------------------------------------------------------------------- #
+
+
+class _Judge:
+    """Blames the given observations; no arguments means it fails."""
+
+    model = "scripted"
+
+    def __init__(self, *blamed: str) -> None:
+        self._blamed = blamed
+
+    def attribute(
+        self, observations: Sequence[Observation], candidates: Sequence[Observation]
+    ) -> list[JudgeHypothesis]:
+        if not self._blamed:
+            raise RuntimeError("judge unreachable")
+        return [JudgeHypothesis(o, 0.5, "because") for o in self._blamed]
+
+
+def _attribute(b: StorageBackend, judge: _Judge) -> AttributionResult:
+    return attribute_failure(
+        b, project_id="p1", trace_id="t1", config=HFAOConfig(), judge=judge
+    )
+
+
+def _stored(b: StorageBackend, method: str) -> set[str]:
+    return {
+        e.target_observation_id
+        for e in b.get_causal_edges("p1", "t1")
+        if e.method == method
+    }
+
+
+def test_rerun_replaces_hypotheses_but_a_skipped_judge_keeps_them(
+    backend: StorageBackend,
+) -> None:
+    backend.write_events(_multi_edge_trace())
+    _attribute(backend, _Judge("root"))
+    _attribute(backend, _Judge("o1"))
+    assert _stored(backend, "LLM_JUDGE") == {"o1"}
+
+    # Stage 1 runs again and no longer finds an edge; the judge is down.
+    backend.write_events(
+        [_obs("root", event_version=2), _obs("o1", event_version=2, status="error",
+                                             at=_DAY + timedelta(hours=13))]
+    )
+    assert _attribute(backend, _Judge()).skipped_judge is True
+    assert _stored(backend, "STATIC") == set()
+    assert _stored(backend, "LLM_JUDGE") == {"o1"}
+
+    # The judge ran and blamed nothing that exists: that is a result too.
+    assert _attribute(backend, _Judge("no-such-span")).skipped_judge is False
+    assert _stored(backend, "LLM_JUDGE") == set()
+
+
+def test_rerun_without_a_replay_keeps_verified_edges(
+    backend: StorageBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(counterfactual, "_DRIVERS", {})
+    meta = {"framework": "langgraph", "langgraph.thread_id": "th"}
+    backend.write_events(
+        [_obs("root"), _obs("o1", parent_observation_id="root", status="error", metadata=meta)]
+    )
+    counterfactual.register_driver(DeterministicReplayDriver(flips={"o1": True}))
+    _attribute(backend, _Judge("o1"))
+    assert _stored(backend, "COUNTERFACTUAL_REPLAY") == {"o1"}
+
+    counterfactual.clear_drivers()  # e.g. a process without the framework
+    _attribute(backend, _Judge("o1"))
+    assert _stored(backend, "COUNTERFACTUAL_REPLAY") == {"o1"}
+    counterfactual.register_driver(DeterministicReplayDriver(raises_for={"o1"}))
+    _attribute(backend, _Judge("o1"))
+    assert _stored(backend, "COUNTERFACTUAL_REPLAY") == {"o1"}
+
+    counterfactual.register_driver(DeterministicReplayDriver())  # replayed, no flip
+    _attribute(backend, _Judge("o1"))
+    assert _stored(backend, "COUNTERFACTUAL_REPLAY") == set()
+
+
+def _edge(target: str, method: Method = "STATIC", **kw: Any) -> CausalEdge:
+    return CausalEdge(
+        **{
+            "project_id": "p1",
+            "trace_id": "t1",
+            "source_observation_id": "s",
+            "target_observation_id": target,
+            "edge_type": "DATAFLOW",
+            "confidence": 0.5,
+            "method": method,
+            "evidence": "",
+            "replay_supported": False,
+            "computed_at": _DAY,
+            **kw,
+        }
+    )
+
+
+def test_replace_causal_edges_scope(backend: StorageBackend) -> None:
+    backend.write_causal_edges(
+        [
+            _edge("a"), _edge("b"), _edge("a", "LLM_JUDGE"),
+            _edge("a", trace_id="t2"), _edge("a", project_id="p2"),
+        ]
+    )
+    # An older computed_at must still win over the rows it replaces.
+    new = _edge("a", confidence=0.9, computed_at=_DAY - timedelta(days=40))
+    assert backend.replace_causal_edges("p1", "t1", [new], ["STATIC"]) == 1
+    got = {(e.target_observation_id, e.method): e for e in backend.get_causal_edges("p1", "t1")}
+    assert set(got) == {("a", "STATIC"), ("a", "LLM_JUDGE")}
+    assert got["a", "STATIC"].confidence == pytest.approx(0.9)
+    assert len(backend.get_causal_edges("p1", "t2")) == 1
+    assert len(backend.get_causal_edges("p2", "t1")) == 1
+
+    assert backend.replace_causal_edges("p1", "t1", [], []) == 0  # nothing ran
+    assert len(backend.get_causal_edges("p1", "t1")) == 2
+    assert backend.replace_causal_edges("p1", "t1", [], ["STATIC", "LLM_JUDGE"]) == 0
+    assert backend.get_causal_edges("p1", "t1") == []
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [_edge("a", project_id="p2"), _edge("a", trace_id="t2"), _edge("a", "LLM_JUDGE")],
+)
+def test_replace_causal_edges_rejects_edges_outside_its_scope(
+    backend: StorageBackend, stray: CausalEdge
+) -> None:
+    backend.write_causal_edges([_edge("kept")])
+    with pytest.raises(ValueError, match="outside"):
+        backend.replace_causal_edges("p1", "t1", [stray], ["STATIC"])
+    assert len(backend.get_causal_edges("p1", "t1")) == 1
+
+
+def test_duckdb_replace_is_atomic() -> None:
+    b = DuckDBBackend(":memory:")
+    b.init_schema()
+    b.write_causal_edges([_edge("kept")])
+    bad = _edge("new", confidence="not a number")
+    with pytest.raises(duckdb.Error):
+        b.replace_causal_edges("p1", "t1", [bad], ["STATIC"])
+    assert _stored(b, "STATIC") == {"kept"}

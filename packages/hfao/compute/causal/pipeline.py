@@ -12,12 +12,10 @@ Triggers per §8.1:
   * any observation with ``status == "error"``;
   * a manual ``attribute_failure(...)`` call.
 
-Re-runs **upsert** by the ``(project_id, trace_id, source, target,
-method)`` key (``INSERT OR REPLACE`` / ``ReplacingMergeTree``): an edge
-whose key is regenerated is updated, not duplicated. Edges from an earlier
-run whose key is *not* regenerated (e.g. a different judge verdict) are
-**not** removed; readers can only tell runs apart by ``computed_at``.
-Replace-vs-accumulate semantics are SPEC §16 Q-31 (pending).
+Re-runs **replace** (§16 Q-31): the new edges take the place of the trace's
+stored edges, per method and only for stages that ran. A skipped judge keeps
+the earlier ``LLM_JUDGE`` rows, and a Stage 2 that completed no replay keeps
+the earlier ``COUNTERFACTUAL_REPLAY`` rows.
 """
 
 from __future__ import annotations
@@ -40,7 +38,7 @@ from hfao.compute.causal.static import stage1_static
 
 if TYPE_CHECKING:
     from hfao.config import HFAOConfig
-    from hfao.schema.causal import CausalEdge
+    from hfao.schema.causal import CausalEdge, Method
     from hfao.schema.events import Observation
     from hfao.schema.scores import Score
     from hfao.storage import StorageBackend
@@ -97,7 +95,7 @@ def attribute_failure(
     ----------
     backend
         Storage backend implementing the ``StorageBackend`` protocol; used
-        for read (``get_trace``) and write (``write_causal_edges``).
+        for read (``get_trace``) and write (``replace_causal_edges``).
     project_id, trace_id
         Identify the trace to attribute.
     config
@@ -106,8 +104,8 @@ def attribute_failure(
         Optional explicit judge. Useful for tests (``DeterministicJudge``) and
         for callers that want to share a configured client across many calls.
     persist
-        When ``True`` (default), write the resulting edges back via the
-        backend. Tests pass ``False`` to inspect the result without DB
+        When ``True`` (default), replace the stored edges of the stages that
+        ran. Tests pass ``False`` to inspect the result without DB
         side effects.
     force
         When ``True``, run the pipeline even if :func:`should_attribute`
@@ -178,8 +176,13 @@ def attribute_failure(
             skipped_judge = True
 
     edges = list(static_edges) + list(judge_edges) + list(stage2.edges)
-    if persist and edges:
-        backend.write_causal_edges(edges)
+    if persist:
+        ran: list[Method] = ["STATIC"]
+        if stage2.candidates_evaluated > len(stage2.driver_errors):
+            ran.append("COUNTERFACTUAL_REPLAY")
+        if not skipped_judge:
+            ran.append("LLM_JUDGE")
+        backend.replace_causal_edges(project_id, trace_id, edges, ran)
     return AttributionResult(
         trace_id=trace_id,
         edges=edges,

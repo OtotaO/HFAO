@@ -7,11 +7,11 @@ allowed outside this package (Appendix C rule 4).
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
-from hfao.schema.causal import CausalEdge
+from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
@@ -27,6 +27,23 @@ class StorageBackend(Protocol):
     def write_scores(self, scores: Iterable[Score]) -> int: ...
 
     def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int: ...
+
+    def replace_causal_edges(
+        self,
+        project_id: str,
+        trace_id: str,
+        edges: Iterable[CausalEdge],
+        methods: Collection[Method],
+    ) -> int:
+        """Make ``edges`` the trace's only edges of the given ``methods``.
+
+        Edges of other methods are kept, so a re-run passes just the methods
+        whose stage ran (§16 Q-31). Returns the number of edges written.
+        Raises ``ValueError``, changing nothing, if an edge belongs to
+        another project, trace or method. Atomic on DuckDB; on ClickHouse a
+        reader may briefly see none of the edges.
+        """
+        ...
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]: ...
 
@@ -95,4 +112,20 @@ class StorageBackend(Protocol):
         ...
 
 
-__all__ = ["StorageBackend"]
+def edges_in_scope(
+    project_id: str,
+    trace_id: str,
+    edges: Iterable[CausalEdge],
+    methods: Collection[Method],
+) -> list[CausalEdge]:
+    """``edges`` as a list, checked for :meth:`~StorageBackend.replace_causal_edges`."""
+    out = list(edges)
+    if any(
+        e.project_id != project_id or e.trace_id != trace_id or e.method not in methods
+        for e in out
+    ):
+        raise ValueError("edges outside the replaced project, trace or methods")
+    return out
+
+
+__all__ = ["StorageBackend", "edges_in_scope"]

@@ -1,10 +1,10 @@
 """Stage 1 — static dataflow extraction (SPEC §8.1).
 
-Builds a directed multigraph of :class:`CausalEdge` records from a single
-trace's observations, using only static lexical/structural analysis (no
+Builds the static :class:`CausalEdge` records of a single trace's
+observations, using only static lexical/structural analysis (no
 LLM, no replay). The five edge classes per §8.1:
 
-  * **parent/child span** — always emitted, low base confidence.
+  * **parent/child span** — always found, low base confidence.
   * **HANDOFF** — explicit ``handoff_target_agent_id`` set, or the OTel-GenAI
     handoff operation, or A2A task lineage from ``metadata['a2a.task_id']``.
   * **TOOL_DEPENDENCY** — tool args contain a substring (``≥ MIN_LEN`` chars)
@@ -14,6 +14,10 @@ LLM, no replay). The five edge classes per §8.1:
   * **DATAFLOW (retrieval→generation)** — a ``RETRIEVAL``'s output appears in
     the next ``GENERATION``'s input.
 
+Several classes can link the same pair of observations. The ``causal_edges``
+key holds one STATIC row per (source, target), so they are collapsed to one
+edge: the highest-confidence class, with the evidence of all (§16 Q-30).
+
 Tunables per §8.1:
 
   * ``MIN_LEN`` — substring match length, 32 chars.
@@ -22,7 +26,7 @@ Tunables per §8.1:
     unless an embedding hook is wired (Phase 2).
 
 Output is deterministic given an input observation list: edges are returned
-sorted by ``(source_observation_id, target_observation_id, edge_type)``.
+sorted by ``(source_observation_id, target_observation_id)``.
 
 ``replay_supported`` is set per edge from the framework of the edge's
 target — the same key and predicate Stage 2's ``rank_for_replay`` uses.
@@ -37,6 +41,8 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
+
+import msgspec
 
 from hfao.compute.causal.replay_support import framework_of, is_replay_supported
 from hfao.schema.causal import CausalEdge
@@ -90,11 +96,20 @@ def stage1_static(observations: list[Observation]) -> list[CausalEdge]:
     edges.extend(_prompt_conditioning(observations, ctx))
     edges.extend(_retrieval_to_generation(observations, ctx))
 
-    # Stable sort for deterministic test assertions + reproducible writes.
-    edges.sort(
-        key=lambda e: (e.source_observation_id, e.target_observation_id, e.edge_type)
-    )
-    return edges
+    return _collapse(edges)
+
+
+def _collapse(edges: list[CausalEdge]) -> list[CausalEdge]:
+    """One edge per (source, target), sorted by that pair (§16 Q-30)."""
+    pairs: dict[tuple[str, str], list[CausalEdge]] = {}
+    for e in edges:
+        pairs.setdefault((e.source_observation_id, e.target_observation_id), []).append(e)
+    out: list[CausalEdge] = []
+    for _, group in sorted(pairs.items()):
+        group.sort(key=lambda e: (-e.confidence, e.edge_type))
+        evidence = "; ".join(dict.fromkeys(e.evidence for e in group))
+        out.append(msgspec.structs.replace(group[0], evidence=evidence))
+    return out
 
 
 # --------------------------------------------------------------------------- #

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,10 +21,11 @@ from urllib.parse import unquote, urlparse
 
 import msgspec
 
-from hfao.schema.causal import CausalEdge
+from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
 from hfao.storage import _sql_guard as guard
+from hfao.storage import edges_in_scope
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "clickhouse.sql"
 
@@ -198,6 +199,24 @@ class ClickHouseBackend:
         with self._lock:
             self._client.insert("causal_edges", rows, column_names=_EDGE_COLUMNS)
         return len(rows)
+
+    def replace_causal_edges(
+        self,
+        project_id: str,
+        trace_id: str,
+        edges: Iterable[CausalEdge],
+        methods: Collection[Method],
+    ) -> int:
+        scoped = edges_in_scope(project_id, trace_id, edges, methods)
+        if not methods:
+            return 0
+        with self._lock:
+            self._client.command(
+                "DELETE FROM causal_edges WHERE project_id = %(p)s "
+                "AND trace_id = %(t)s AND method IN %(m)s",
+                parameters={"p": project_id, "t": trace_id, "m": tuple(methods)},
+            )
+            return self.write_causal_edges(scoped)
 
     def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
         sql = (

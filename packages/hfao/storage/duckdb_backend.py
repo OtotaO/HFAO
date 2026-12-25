@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -16,10 +16,11 @@ from typing import Any, cast
 import duckdb
 import msgspec
 
-from hfao.schema.causal import CausalEdge
+from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage, ToolCall
 from hfao.schema.scores import Score
 from hfao.storage import _sql_guard as guard
+from hfao.storage import edges_in_scope
 
 _DDL_PATH = Path(__file__).parent / "ddl" / "duckdb.sql"
 
@@ -98,6 +99,23 @@ class DuckDBBackend:
     def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int:
         return self._upsert("causal_edges", [_edge_row(e) for e in edges])
 
+    def replace_causal_edges(
+        self,
+        project_id: str,
+        trace_id: str,
+        edges: Iterable[CausalEdge],
+        methods: Collection[Method],
+    ) -> int:
+        rows = [_edge_row(e) for e in edges_in_scope(project_id, trace_id, edges, methods)]
+        with self._lock, self._transaction():
+            self._con.execute(
+                "DELETE FROM causal_edges WHERE project_id = ? AND trace_id = ? "
+                "AND list_contains(?, method)",
+                [project_id, trace_id, list(methods)],
+            )
+            self._upsert_rows("causal_edges", rows)
+        return len(rows)
+
     @contextmanager
     def _transaction(self) -> Iterator[None]:
         """All-or-nothing block (caller holds the lock)."""
@@ -120,44 +138,43 @@ class DuckDBBackend:
         """
         if not rows:
             return 0
-        with self._lock:
-            key_idx = self._pk_indices(table)
-            latest: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-            for r in rows:
-                latest[tuple(r[i] for i in key_idx)] = r
-            unique = list(latest.values())
-            per_chunk = _BULK_CHUNK_ROWS
-            stage = f"_hfao_stage_{table}"
-            self._con.execute("BEGIN TRANSACTION")
-            try:
-                # Stage into a constraint-free temp table, then upsert once:
-                # per-statement primary-key maintenance dominates otherwise.
-                self._con.execute(
-                    f"CREATE OR REPLACE TEMP TABLE {stage} AS "
-                    f"SELECT * FROM {table} LIMIT 0"
-                )
-                # Column-wise binding: one LIST parameter per column, expanded
-                # with unnest, then cast to the staged column types.
-                types = self._column_types(table)
-                cols_sql = ", ".join(f"unnest(CAST(? AS {t}[]))" for t in types)
-                for start in range(0, len(unique), per_chunk):
-                    chunk = unique[start : start + per_chunk]
-                    params: list[list[Any]] = []
-                    for i, t in enumerate(types):
-                        col = [r[i] for r in chunk]
-                        if t.startswith("MAP("):
-                            # Explicit key/value form: DuckDB mis-infers a
-                            # list mixing empty and non-empty dicts.
-                            col = [_as_duck_map(v) for v in col]
-                        params.append(col)
-                    self._con.execute(f"INSERT INTO {stage} SELECT {cols_sql}", params)
-                self._con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM {stage}")
-                self._con.execute(f"DROP TABLE {stage}")
-                self._con.execute("COMMIT")
-            except BaseException:
-                self._con.execute("ROLLBACK")
-                raise
+        with self._lock, self._transaction():
+            self._upsert_rows(table, rows)
         return len(rows)
+
+    def _upsert_rows(self, table: str, rows: list[tuple[Any, ...]]) -> None:
+        """:meth:`_upsert` inside the caller's transaction."""
+        if not rows:
+            return
+        key_idx = self._pk_indices(table)
+        latest: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        for r in rows:
+            latest[tuple(r[i] for i in key_idx)] = r
+        unique = list(latest.values())
+        per_chunk = _BULK_CHUNK_ROWS
+        stage = f"_hfao_stage_{table}"
+        # Stage into a constraint-free temp table, then upsert once:
+        # per-statement primary-key maintenance dominates otherwise.
+        self._con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {stage} AS SELECT * FROM {table} LIMIT 0"
+        )
+        # Column-wise binding: one LIST parameter per column, expanded
+        # with unnest, then cast to the staged column types.
+        types = self._column_types(table)
+        cols_sql = ", ".join(f"unnest(CAST(? AS {t}[]))" for t in types)
+        for start in range(0, len(unique), per_chunk):
+            chunk = unique[start : start + per_chunk]
+            params: list[list[Any]] = []
+            for i, t in enumerate(types):
+                col = [r[i] for r in chunk]
+                if t.startswith("MAP("):
+                    # Explicit key/value form: DuckDB mis-infers a
+                    # list mixing empty and non-empty dicts.
+                    col = [_as_duck_map(v) for v in col]
+                params.append(col)
+            self._con.execute(f"INSERT INTO {stage} SELECT {cols_sql}", params)
+        self._con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM {stage}")
+        self._con.execute(f"DROP TABLE {stage}")
 
     def _column_types(self, table: str) -> list[str]:
         cached = self._type_cache.get(table)

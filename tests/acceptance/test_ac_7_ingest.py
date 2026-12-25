@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,7 +29,7 @@ import pytest
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
 from hfao.ingest.server import IngestWriter, create_app
-from hfao.schema.causal import CausalEdge
+from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
@@ -161,6 +161,15 @@ def test_dlq_on_persistent_storage_failure(
             return len(list(scores))
 
         def write_causal_edges(self, edges: Iterable[CausalEdge]) -> int:
+            return len(list(edges))
+
+        def replace_causal_edges(
+            self,
+            project_id: str,
+            trace_id: str,
+            edges: Iterable[CausalEdge],
+            methods: Collection[Method],
+        ) -> int:
             return len(list(edges))
 
         def get_trace(self, project_id: str, trace_id: str) -> list[Observation]:
