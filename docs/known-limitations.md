@@ -302,8 +302,8 @@ Q-22 to Q-61 are resolved in
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-One question is open. SPEC §16 holds a proposed answer, which is neither decided nor
-implemented:
+Two questions are open. SPEC §16 holds a proposed answer for each; neither is decided
+or implemented:
 
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
