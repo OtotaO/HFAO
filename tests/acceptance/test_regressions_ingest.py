@@ -114,6 +114,7 @@ def test_serve_entrypoint_serves_and_persists(tmp_path: Path) -> None:
         "HFAO_BACKEND": "duckdb",
         "HFAO_DUCKDB_PATH": str(db),
         "HFAO_BODIES_PATH": str(tmp_path / "bodies"),
+        "HFAO_CONTROL_PLANE_DSN": f"sqlite:///{tmp_path / 'control.db'}",
         "HFAO_INGEST_HOST": "127.0.0.1",
         "HFAO_INGEST_PORT": str(port),
     }

@@ -7,6 +7,9 @@ SPEC §7. ASGI app fronted by Granian in production exposing:
 - ``GET /health`` — liveness
 - ``GET /metrics`` — Prometheus counters (§7.3)
 
+Both OTLP endpoints require an API key once one has been issued (§16 Q-22,
+:mod:`hfao.ingest.auth`).
+
 A background ``IngestWriter`` drains the configured ``IngestBuffer`` in
 batches and writes to the storage backend. Backpressure on 80% buffer
 fill returns 429 with ``Retry-After: 1`` (§7.3). The buffer is selected
@@ -39,6 +42,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from hfao.config import HFAOConfig
+from hfao.ingest.auth import IngestAuth, IngestDenied
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import IngestBuffer, Rows, make_buffer
 from hfao.ingest.flush import bisect_rows, is_connection_error, store_rows
@@ -53,7 +57,9 @@ from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_log_spans, parse_traces
 from hfao.ingest.prices import PriceTable, load_prices
 from hfao.ingest.redact import RedactionConfig, Redactor
+from hfao.mcp_server.auth import Identity
 from hfao.schema.events import Observation
+from hfao.schema.otlp import Span
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
 
@@ -201,6 +207,7 @@ def create_app(
         LocalBodyStore(config.bodies_path),
         threshold_bytes=config.body_offload_threshold_bytes,
     )
+    auth = IngestAuth(config.control_plane_dsn)
     metrics = _Metrics(config.project)
 
     async def health(_: Request) -> Response:
@@ -210,7 +217,10 @@ def create_app(
         return Response(metrics.render(), media_type=metrics.content_type)
 
     async def guarded(handle: Awaitable[Response]) -> Response:
-        response = await handle
+        try:
+            response = await handle
+        except IngestDenied as e:
+            return _denied(e)
         if response.status_code == 429:
             metrics.count_rejected()
         return response
@@ -219,6 +229,7 @@ def create_app(
         return await guarded(
             _handle_traces(
                 request,
+                auth=auth,
                 buffer=buffer,
                 config=config,
                 redactor=redactor,
@@ -229,7 +240,7 @@ def create_app(
 
     async def v1_logs(request: Request) -> Response:
         return await guarded(
-            _handle_logs(request, buffer=buffer, config=config, redactor=redactor)
+            _handle_logs(request, auth=auth, buffer=buffer, config=config, redactor=redactor)
         )
 
     @contextlib.asynccontextmanager
@@ -245,6 +256,7 @@ def create_app(
             finally:
                 # After the span writer: the last merge attempt needs its rows.
                 merger.stop()
+                auth.close()
 
     return Starlette(
         debug=False,
@@ -256,6 +268,21 @@ def create_app(
             Route("/v1/logs", v1_logs, methods=["POST"]),
         ],
     )
+
+
+def _denied(e: IngestDenied) -> Response:
+    headers: dict[str, str] = {}
+    if e.status == 401:
+        headers["WWW-Authenticate"] = "Bearer"
+    elif e.status == 503:
+        headers["Retry-After"] = "1"
+    return JSONResponse({"error": str(e)}, status_code=e.status, headers=headers)
+
+
+def _foreign(projects: set[str], identity: Identity | None) -> str:
+    """Why spans of ``projects`` are refused; says the same of unknown projects."""
+    slug = identity.workspace_slug if identity is not None else ""
+    return f"project(s) {', '.join(sorted(projects)[:5])} not in workspace {slug}"
 
 
 def _too_busy() -> Response:
@@ -340,12 +367,14 @@ def _otlp_response(msg: Message, content_type: str) -> Response:
 async def _handle_traces(
     request: Request,
     *,
+    auth: IngestAuth,
     buffer: IngestBuffer,
     config: HFAOConfig,
     redactor: Redactor,
     body_offloader: BodyOffloader,
     prices: PriceTable,
 ) -> Response:
+    identity = await auth.identify(request.headers.get("authorization"))
     if buffer.near_full():
         return _too_busy()
     body = await _read_body(request, config.ingest_max_body_bytes)
@@ -362,52 +391,78 @@ async def _handle_traces(
 
     observations: list[Observation] = []
     scores: list[Score] = []
-    rejected = 0
+    failed = 0
+    # One poison span must not fail (500) and drop the whole export batch:
+    # process each span fully, and buffer it only on success.
+    normalized: list[tuple[Span, list[Observation]]] = []
     for sp in spans:
-        # One poison span must not fail (500) and drop the whole export
-        # batch: process each span fully, and buffer it only on success.
+        try:
+            group = normalize(sp, default_project_id=config.project, prices=prices)
+            normalized.append((sp, group))
+        except Exception:  # noqa: BLE001
+            failed += _dropped(sp)
+    # Decided before a body is offloaded: refused spans must leave no trace.
+    denied = await auth.denied_projects(
+        identity, {obs.project_id for _, group in normalized for obs in group}
+    )
+    foreign = 0
+    for sp, group in normalized:
+        if denied and any(obs.project_id in denied for obs in group):
+            foreign += 1
+            continue
         try:
             span_obs = [
-                body_offloader.offload(redactor.redact_observation(obs))
-                for obs in normalize(sp, default_project_id=config.project, prices=prices)
+                body_offloader.offload(redactor.redact_observation(obs)) for obs in group
             ]
             span_scores = [
                 redactor.redact_score(s)
                 for s in normalize_scores(sp, default_project_id=config.project)
             ]
         except Exception:  # noqa: BLE001
-            log.exception(
-                "dropping span that failed ingest processing (trace_id=%s span_id=%s)",
-                sp.trace_id,
-                sp.span_id,
-            )
-            rejected += 1
+            failed += _dropped(sp)
             continue
         observations.extend(span_obs)
         scores.extend(span_scores)
-    # Re-check after the (awaited) body read: concurrent uploads may have
-    # filled the buffer meanwhile. No await between here and put().
+    if foreign and not observations:
+        raise IngestDenied(403, _foreign(denied, identity))
+    # Re-check after the awaits above: concurrent uploads may have filled the
+    # buffer meanwhile. No await between here and put().
     if buffer.near_full():
         return _too_busy()
     buffer.put(observations, scores)
     resp = trace_service_pb2.ExportTraceServiceResponse()
-    if rejected:
+    if failed or foreign:
         # OTLP/HTTP: a partially accepted request MUST report the rejected
         # count and an error message so the client knows data was dropped.
-        resp.partial_success.rejected_spans = rejected
-        resp.partial_success.error_message = (
-            f"{rejected} span(s) rejected: failed ingest processing (see server log)"
-        )
+        reasons: list[str] = []
+        if failed:
+            reasons.append(f"{failed} span(s) rejected: failed ingest processing (see server log)")
+        if foreign:
+            reasons.append(f"{foreign} span(s) rejected: {_foreign(denied, identity)}")
+        resp.partial_success.rejected_spans = failed + foreign
+        resp.partial_success.error_message = "; ".join(reasons)
     return _otlp_response(resp, content_type)
+
+
+def _dropped(sp: Span) -> int:
+    """Log the exception being handled for ``sp``; the number of spans lost."""
+    log.exception(
+        "dropping span that failed ingest processing (trace_id=%s span_id=%s)",
+        sp.trace_id,
+        sp.span_id,
+    )
+    return 1
 
 
 async def _handle_logs(
     request: Request,
     *,
+    auth: IngestAuth,
     buffer: IngestBuffer,
     config: HFAOConfig,
     redactor: Redactor,
 ) -> Response:
+    identity = await auth.identify(request.headers.get("authorization"))
     if buffer.near_full():
         return _too_busy()
     body = await _read_body(request, config.ingest_max_body_bytes)
@@ -422,8 +477,7 @@ async def _handle_logs(
     # Each gen_ai.* record arrives as a synthetic span carrying the record's
     # own trace/span ids and resource attributes, so project resolution
     # matches /v1/traces (resource → record → server default).
-    scores: list[Score] = []
-    messages: list[MessageEvent] = []
+    accepted: list[tuple[str, list[Score], list[MessageEvent]]] = []
     invalid = 0
     unmerged = 0
     for synthetic in records:
@@ -437,10 +491,12 @@ async def _handle_logs(
             invalid += 1
             continue
         try:
+            [obs] = normalize(synthetic, default_project_id=config.project)
+            scs: list[Score] = []
+            msgs: list[MessageEvent] = []
             if is_message:
-                [obs] = normalize(synthetic, default_project_id=config.project)
                 body_json = message_body(synthetic.name, synthetic.attributes)
-                messages.append(
+                msgs.append(
                     MessageEvent(
                         project_id=obs.project_id,
                         trace_id=obs.trace_id,
@@ -451,10 +507,11 @@ async def _handle_logs(
                     )
                 )
             else:
-                scores.extend(
+                scs.extend(
                     redactor.redact_score(s)
                     for s in normalize_scores(synthetic, default_project_id=config.project)
                 )
+            accepted.append((obs.project_id, scs, msgs))
         except Exception:  # noqa: BLE001
             log.exception("dropping log record that failed ingest processing")
             invalid += 1
@@ -465,18 +522,28 @@ async def _handle_logs(
             "messages and choices only",
             unmerged,
         )
+    denied = await auth.denied_projects(identity, {project for project, _, _ in accepted})
+    allowed = [a for a in accepted if a[0] not in denied]
+    foreign = len(accepted) - len(allowed)
+    if foreign and not allowed:
+        raise IngestDenied(403, _foreign(denied, identity))
     # No await between here and the puts.
     if buffer.near_full():
         return _too_busy()
-    buffer.put([], scores)
-    buffer.put_messages(messages)
+    buffer.put([], [s for _, scs, _ in allowed for s in scs])
+    buffer.put_messages([m for _, _, msgs in allowed for m in msgs])
     resp = logs_service_pb2.ExportLogsServiceResponse()
-    if invalid:
-        resp.partial_success.rejected_log_records = invalid
-        resp.partial_success.error_message = (
-            f"{invalid} log record(s) rejected: gen_ai records need a trace_id and "
-            "span_id (or failed processing; see server log)"
-        )
+    if invalid or foreign:
+        reasons: list[str] = []
+        if invalid:
+            reasons.append(
+                f"{invalid} log record(s) rejected: gen_ai records need a trace_id and "
+                "span_id (or failed processing; see server log)"
+            )
+        if foreign:
+            reasons.append(f"{foreign} log record(s) rejected: {_foreign(denied, identity)}")
+        resp.partial_success.rejected_log_records = invalid + foreign
+        resp.partial_success.error_message = "; ".join(reasons)
     return _otlp_response(resp, content_type)
 
 

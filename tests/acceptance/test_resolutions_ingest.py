@@ -1,10 +1,12 @@
-"""SPEC §16 resolutions on the ingest plane: Q-23, Q-24 and Q-44."""
+"""SPEC §16 resolutions on the ingest plane: Q-22, Q-23, Q-24 and Q-44."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -12,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import hfao.ingest.auth as auth_mod
 import hfao.ingest.messages as messages_mod
 import hfao.ingest.server as server_mod
 import msgspec
@@ -28,6 +31,7 @@ from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation, TokenUsage
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
+from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
@@ -191,22 +195,52 @@ def project() -> str:
 
 
 # --------------------------------------------------------------------------
-# an ingest app whose buffer the test drains
+# Q-22 — API keys on the OTLP endpoints
 # --------------------------------------------------------------------------
 
 
+class _Tenants:
+    """Two workspaces with a project each, in a SQLite control plane."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.dsn = f"sqlite:///{tmp_path / 'control.db'}"
+        self.control = ControlPlane(self.dsn)
+        self.control.init_schema()
+        self.mine = self.control.create_workspace(slug="mine", name="Mine")["id"]
+        other = self.control.create_workspace(slug="other", name="Other")["id"]
+        self.project = self.control.create_project(workspace_id=self.mine, slug="a", name="A")["id"]
+        self.foreign = self.control.create_project(workspace_id=other, slug="b", name="B")["id"]
+
+    def issue(self, role: str = "member") -> tuple[str, str]:
+        raw, meta = self.control.issue_api_key(workspace_id=self.mine, role=role, name="k")
+        return raw, meta["id"]
+
+
 @pytest.fixture
-def ingest(tmp_path: Path) -> Iterator[tuple[TestClient, MemoryBuffer]]:
+def tenants(tmp_path: Path) -> Iterator[_Tenants]:
+    t = _Tenants(tmp_path)
+    yield t
+    t.control.close()
+
+
+@pytest.fixture
+def ingest(tenants: _Tenants, tmp_path: Path) -> Iterator[tuple[TestClient, MemoryBuffer]]:
     db = DuckDBBackend(":memory:")
     db.init_schema()
     buf = MemoryBuffer()
     cfg = HFAOConfig(
+        project=tenants.project,
+        control_plane_dsn=tenants.dsn,
         bodies_path=str(tmp_path / "bodies"),
         body_offload_threshold_bytes=64,
     )
     # No lifespan: queued rows and messages stay in the buffer to be looked at.
     yield TestClient(create_app(backend=db, buffer=buf, config=cfg)), buf
     db.close()
+
+
+def _bearer(key: str) -> dict[str, str]:
+    return {**_PB, "authorization": f"Bearer {key}"}
 
 
 def _bodies(project: str) -> list[tuple[str, bytes]]:
@@ -219,6 +253,201 @@ def _bodies(project: str) -> list[tuple[str, bytes]]:
 def _queued(buf: MemoryBuffer) -> int:
     obs, scores = buf.drain(timeout=0)
     return len(obs) + len(scores) + len(buf.take_messages())
+
+
+def test_ingest_is_open_until_the_first_key_exists(
+    ingest: tuple[TestClient, MemoryBuffer],
+    tenants: _Tenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, buf = ingest
+    monkeypatch.setattr(auth_mod, "CACHE_TTL_S", 0.0)
+    for path, body in _bodies("anything"):
+        assert client.post(path, content=body, headers=_PB).status_code == 200
+        assert _queued(buf) == 1
+        # A PAT is verified even while ingest is open.
+        assert client.post(path, content=body, headers=_bearer("hfao_pat_x")).status_code == 401
+        other = {**_PB, "authorization": "Bearer some-proxy-token"}
+        assert client.post(path, content=body, headers=other).status_code == 200
+        assert _queued(buf) == 1
+
+    raw, _ = tenants.issue()
+    for path, body in _bodies(tenants.project):
+        refused = client.post(path, content=body, headers=_PB)
+        assert refused.status_code == 401
+        assert refused.headers["www-authenticate"] == "Bearer"
+        assert client.post(path, content=body, headers=other).status_code == 401
+        assert _queued(buf) == 0
+        assert client.post(path, content=body, headers=_bearer(raw)).status_code == 200
+        assert _queued(buf) == 1
+
+
+def test_missing_control_plane_file_is_not_created(tmp_path: Path) -> None:
+    db = DuckDBBackend(":memory:")
+    path = tmp_path / "nowhere" / "control.db"
+    cfg = HFAOConfig(control_plane_dsn=f"sqlite:///{path}", bodies_path=str(tmp_path / "b"))
+    client = TestClient(create_app(backend=db, buffer=MemoryBuffer(), config=cfg))
+    body = _traces(("p", _SPAN))
+    assert client.post("/v1/traces", content=body, headers=_PB).status_code == 200
+    assert client.post("/v1/traces", content=body, headers=_bearer("hfao_pat_x")).status_code == 401
+    assert not path.parent.exists()
+
+
+def test_viewer_foreign_and_unknown_projects_get_403(
+    ingest: tuple[TestClient, MemoryBuffer], tenants: _Tenants, tmp_path: Path
+) -> None:
+    client, buf = ingest
+    member, _ = tenants.issue()
+    viewer, _ = tenants.issue("viewer")
+    errors: list[str] = []
+    for project in (tenants.foreign, "never-heard-of", "nul\0byte"):
+        for path, body in _bodies(project):
+            r = client.post(path, content=body, headers=_bearer(member))
+            assert r.status_code == 403
+            errors.append(r.json()["error"].replace(project, "X"))
+    # A key cannot probe which ids exist elsewhere.
+    assert len(set(errors)) == 1
+    for path, body in _bodies(tenants.project):
+        assert client.post(path, content=body, headers=_bearer(viewer)).status_code == 403
+    big = _traces((tenants.foreign, _SPAN), attrs={"gen_ai.input.messages": "x" * 500})
+    assert client.post("/v1/traces", content=big, headers=_bearer(member)).status_code == 403
+    assert _queued(buf) == 0
+    # Not even an offloaded body reached the other tenant's directory.
+    assert not [p for p in (tmp_path / "bodies").rglob("*") if p.is_file()]
+
+
+def test_foreign_part_of_a_request_is_reported_not_dropped_silently(
+    ingest: tuple[TestClient, MemoryBuffer], tenants: _Tenants
+) -> None:
+    client, buf = ingest
+    raw, _ = tenants.issue()
+    mixed = _traces((tenants.project, _SPAN), (tenants.foreign, "aa" * 8), evaluation=True)
+    r = client.post("/v1/traces", content=mixed, headers=_bearer(raw))
+    assert r.status_code == 200
+    reply = trace_service_pb2.ExportTraceServiceResponse.FromString(r.content)
+    assert reply.partial_success.rejected_spans == 1
+    assert tenants.foreign in reply.partial_success.error_message
+    obs, scores = buf.drain(timeout=0)
+    assert [o.project_id for o in obs] == [s.project_id for s in scores] == [tenants.project]
+
+    logs = logs_service_pb2.ExportLogsServiceRequest()
+    for project in (tenants.project, tenants.foreign):
+        for name in ("gen_ai.user.message", "gen_ai.evaluation.result"):
+            logs.MergeFromString(_logs(project, (name, "hi")))
+    r = client.post("/v1/logs", content=logs.SerializeToString(), headers=_bearer(raw))
+    assert r.status_code == 200
+    log_reply = logs_service_pb2.ExportLogsServiceResponse.FromString(r.content)
+    assert log_reply.partial_success.rejected_log_records == 2
+    assert tenants.foreign in log_reply.partial_success.error_message
+    _, scores = buf.drain(timeout=0)
+    assert [s.project_id for s in scores] == [tenants.project]
+    assert [m.project_id for _, m in buf.take_messages()] == [tenants.project]
+
+
+def test_default_project_must_belong_to_the_workspace_too(
+    tenants: _Tenants, tmp_path: Path
+) -> None:
+    """A span without a project id resolves to HFAO_PROJECT, checked likewise."""
+    raw, _ = tenants.issue()
+    req = trace_service_pb2.ExportTraceServiceRequest.FromString(_traces(("x", _SPAN)))
+    del req.resource_spans[0].resource.attributes[:]
+    for project, status in ((tenants.project, 200), (tenants.foreign, 403)):
+        cfg = HFAOConfig(
+            project=project, control_plane_dsn=tenants.dsn, bodies_path=str(tmp_path / "b")
+        )
+        app = create_app(backend=DuckDBBackend(":memory:"), buffer=MemoryBuffer(), config=cfg)
+        r = TestClient(app).post(
+            "/v1/traces", content=req.SerializeToString(), headers=_bearer(raw)
+        )
+        assert r.status_code == status
+
+
+def test_basic_presentation_of_the_key(
+    ingest: tuple[TestClient, MemoryBuffer], tenants: _Tenants
+) -> None:
+    client, _ = ingest
+    raw, _ = tenants.issue()
+    body = _traces((tenants.project, _SPAN))
+    for slug, status in (("mine", 200), ("other", 401)):
+        token = base64.b64encode(f"{slug}:{raw}".encode()).decode()
+        headers = {**_PB, "authorization": f"Basic {token}"}
+        assert client.post("/v1/traces", content=body, headers=headers).status_code == status
+
+
+def test_keys_are_cached_but_a_revoked_key_stops_within_the_ttl(
+    ingest: tuple[TestClient, MemoryBuffer],
+    tenants: _Tenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = ingest
+    monkeypatch.setattr(auth_mod, "CACHE_TTL_S", 1.0)
+    tenants.issue()  # keeps ingest closed after the revocation below
+    raw, key_id = tenants.issue()
+    verified: list[str] = []
+    real = ControlPlane.verify_api_key
+
+    def counting(self: ControlPlane, key: str) -> dict[str, Any] | None:
+        verified.append(key)
+        return real(self, key)
+
+    monkeypatch.setattr(ControlPlane, "verify_api_key", counting)
+    body = _traces((tenants.project, _SPAN))
+
+    def post() -> int:
+        return client.post("/v1/traces", content=body, headers=_bearer(raw)).status_code
+
+    started = time.monotonic()
+    codes = {post() for _ in range(20)}
+    assert codes == {200}
+    if time.monotonic() - started < 0.9:
+        assert len(verified) == 1  # each verification writes last_used_at
+    tenants.control.revoke_api_key(key_id)
+    revoked = time.monotonic()
+    _wait(lambda: post() == 401, timeout=5)
+    assert time.monotonic() - revoked < 2.0
+
+
+def test_unreachable_control_plane_fails_closed_and_recovers(
+    ingest: tuple[TestClient, MemoryBuffer],
+    tenants: _Tenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, buf = ingest
+    raw, _ = tenants.issue()
+    monkeypatch.setattr(auth_mod, "_FAILURE_BACKOFF_S", 0.0)
+
+    def down(self: ControlPlane) -> None:
+        raise sqlite3.OperationalError("unreachable")
+
+    with monkeypatch.context() as m:
+        m.setattr(ControlPlane, "init_schema", down)
+        for path, body in _bodies(tenants.project):
+            for headers in (_PB, _bearer(raw)):
+                r = client.post(path, content=body, headers=headers)
+                assert r.status_code == 503
+                assert r.headers["retry-after"] == "1"
+    assert _queued(buf) == 0
+    for path, body in _bodies(tenants.project):
+        assert client.post(path, content=body, headers=_bearer(raw)).status_code == 200
+
+
+def test_connection_lost_after_start_fails_closed(
+    ingest: tuple[TestClient, MemoryBuffer],
+    tenants: _Tenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = ingest
+    raw, _ = tenants.issue()
+    body = _traces((tenants.project, _SPAN))
+    assert client.post("/v1/traces", content=body, headers=_bearer(raw)).status_code == 200
+
+    def down(self: ControlPlane, project_id: str) -> dict[str, Any]:
+        raise sqlite3.OperationalError("connection lost")
+
+    other = tenants.control.create_project(workspace_id=tenants.mine, slug="c", name="C")["id"]
+    monkeypatch.setattr(ControlPlane, "get_project", down)
+    body = _traces((other, _SPAN))
+    assert client.post("/v1/traces", content=body, headers=_bearer(raw)).status_code == 503
 
 
 # --------------------------------------------------------------------------
