@@ -31,7 +31,12 @@ from hfao.storage.duckdb_backend import DuckDBBackend
 from tests.acceptance.test_ac_9_mcp import (
     Env,
     _call_error,
+    _call_ok,
+    _client,
+    _eval_scores,
+    _run,
     _running,
+    _seed_dataset,
 )
 
 _ALLOW = "HFAO_WEBHOOK_ALLOW_PRIVATE"
@@ -456,3 +461,47 @@ def test_https_checks_the_certificate_against_the_name(
             "HTTP request failed",
         )
         assert len(receiver.requests) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Q-32: MCP run_eval is a write tool
+# --------------------------------------------------------------------------- #
+
+
+def test_run_eval_needs_member_and_a_writable_server() -> None:
+    env = Env()
+    dataset = _seed_dataset(env)
+    with _Receiver(status=200) as runtime:
+        args = {
+            "project": env.project_a,
+            "dataset": dataset,
+            "evaluators": ["exact_match"],
+            "runtime_url": f"http://127.0.0.1:{runtime.port}/run",
+        }
+        read_only = build_asgi_app(HFAOConfig(mcp_read_only=True), env.backend, env.control)
+        with _running(read_only) as url:
+            for key in (env.key_a, env.member_key_a):
+                assert "read-only" in _call_error(url, key, "run_eval", args)
+        with _running(build_asgi_app(HFAOConfig(), env.backend, env.control)) as url:
+            assert "lacks permission" in _call_error(url, env.viewer_key_a, "run_eval", args)
+            # Refused before any request is made or score written.
+            assert runtime.requests == []
+            assert _eval_scores(env) == 0
+            # No URL restriction in v1: a loopback runtime is called.
+            _call_ok(url, env.member_key_a, "run_eval", args)
+    assert [path for path, _host, _body in runtime.requests] == ["/run"]
+    assert _eval_scores(env) == 1
+
+
+def test_mcp_tool_descriptions_state_eval_requests_and_keyword_search() -> None:
+    env = Env()
+
+    async def describe(url: str) -> dict[str, str]:
+        async with _client(url, env.key_a) as client:
+            tools = await client.list_tools()
+        return {t.name: " ".join((t.description or "").split()) for t in tools}
+
+    with _running(build_asgi_app(HFAOConfig(), env.backend, env.control)) as url:
+        tools = _run(describe(url))
+    assert "``runtime_url`` makes the server send" in tools["run_eval"]
+    assert "caller-chosen host" in tools["run_eval"]

@@ -84,7 +84,7 @@ Side-by-side comparison of two traces (spans, cost, status, scores).
 
 ### `run_eval`
 
-Launch an offline eval run against a dataset. Calls :func:`hfao.compute.eval.runner.run_eval`, which iterates the dataset, invokes the runtime (HTTP if ``runtime_url`` is provided, echo runtime otherwise), runs each evaluator, and persists scores with the new ``eval_run_id`` so the cockpit Evals tab + MCP queries can aggregate them. Gated by ``HFAO_MCP_READ_ONLY``; requires ``eval:run``.
+Launch an offline eval run against a dataset. Calls :func:`hfao.compute.eval.runner.run_eval`, which iterates the dataset, invokes the runtime (HTTP if ``runtime_url`` is provided, echo runtime otherwise), runs each evaluator, and persists scores with the new ``eval_run_id`` so the cockpit Evals tab + MCP queries can aggregate them. ``runtime_url`` makes the server send each item's input and metadata in HTTP requests to that caller-chosen host; hosts are not restricted. Writes scores, so it is refused when ``HFAO_MCP_READ_ONLY`` is set and needs the member role or above (``eval:run``).
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |
