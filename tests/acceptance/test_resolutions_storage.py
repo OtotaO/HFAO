@@ -29,7 +29,7 @@ from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
 from hfao.schema.scores import Score
 from hfao.storage import StorageBackend
-from hfao.storage.clickhouse_backend import ClickHouseBackend
+from hfao.storage.clickhouse_backend import ClickHouseBackend, parse_dsn
 from hfao.storage.duckdb_backend import DuckDBBackend
 
 _CH_DSN = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
@@ -37,14 +37,16 @@ _DAY = datetime(2026, 4, 10, tzinfo=timezone.utc)
 
 
 def _clickhouse() -> ClickHouseBackend:
-    """A backend on a new database of its own."""
+    """A backend on a new database, named after the one in the DSN so that
+    test runs given different databases of one server do not collide."""
     if not _CH_DSN:
         pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+    name = f"{parse_dsn(_CH_DSN)['database']}_resolutions"
     admin = ClickHouseBackend(_CH_DSN)
-    _command(admin, "DROP DATABASE IF EXISTS hfao_resolutions SYNC")
-    _command(admin, "CREATE DATABASE hfao_resolutions")
+    _command(admin, f"DROP DATABASE IF EXISTS `{name}` SYNC")
+    _command(admin, f"CREATE DATABASE `{name}`")
     admin.close()
-    b = ClickHouseBackend(urlparse(_CH_DSN)._replace(path="/hfao_resolutions").geturl())
+    b = ClickHouseBackend(urlparse(_CH_DSN)._replace(path=f"/{name}").geturl())
     b.init_schema()
     return b
 
