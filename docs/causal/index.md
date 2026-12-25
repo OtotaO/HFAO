@@ -80,9 +80,8 @@ for e in sorted(result.edges, key=lambda e: e.confidence, reverse=True):
 ```
 
 ```text
-static=5 judge=1 replay_flipped=0 skipped_judge=False
-0.80 STATIC     DATAFLOW            o1->o2 replay_supported=False | RETRIEVAL output appears in the next GENERATION's input — likely RAG conditioning
-0.70 STATIC     PROMPT_CONDITIONING o1->o2 replay_supported=False | GENERATION input contains a sibling observation's output verbatim
+static=4 judge=1 replay_flipped=0 skipped_judge=False
+0.80 STATIC     DATAFLOW            o1->o2 replay_supported=False | RETRIEVAL output appears in the next GENERATION's input — likely RAG conditioning; GENERATION input contains a sibling observation's output verbatim
 0.60 LLM_JUDGE  DECISIVE_ERROR      o3->o3 replay_supported=False | claimed fiscal year does not match the source
 0.30 STATIC     DATAFLOW            o0->o1 replay_supported=False | parent/child span relation from OTLP span graph
 0.30 STATIC     DATAFLOW            o0->o2 replay_supported=False | parent/child span relation from OTLP span graph
@@ -99,8 +98,8 @@ pipeline gives you: structure and a ranked guess.
 
 | Argument | Meaning |
 | :-- | :-- |
-| `judge` | A judge object. When omitted, `select_judge(config)` builds one from `HFAO_JUDGE_PROVIDER` / `HFAO_JUDGE_MODEL`. |
-| `persist` | `True` (default) writes the edges to the backend. |
+| `judge` | A judge object. When omitted, one is chosen from `HFAO_JUDGE_PROVIDER` / `HFAO_JUDGE_MODEL` and the installed SDKs ([Judges](#judges)); with none usable, Stage 3 is skipped. |
+| `persist` | `True` (default) stores the edges, replacing those of an earlier run ([Reading edges](#reading-edges)). |
 | `force` | Run even when the trace has no failure signal. |
 
 Without `force`, the pipeline runs when some observation has
@@ -119,6 +118,10 @@ Without `force`, the pipeline runs when some observation has
 | A tool call's arguments contain ≥ 32 characters of an earlier observation's output | `TOOL_DEPENDENCY` | 0.85 |
 | A `GENERATION`'s input contains ≥ 32 characters of an earlier sibling's output | `PROMPT_CONDITIONING` | 0.70 |
 | A `RETRIEVAL`'s output appears in the next `GENERATION`'s input | `DATAFLOW` | 0.80 |
+
+When several rules link the same two observations, one `STATIC` edge is
+returned: the type with the highest confidence, with the evidence of all the
+rules joined by "; ". The `o1->o2` edge above is such a case.
 
 Matching is by exact substring (`MIN_LEN = 32`) and looks back at most 50
 observations (`MAX_LOOKBACK_SPANS`). The optional embedding-similarity match
@@ -154,16 +157,23 @@ A hypothesis naming an observation id that is not in the trace is dropped.
 dependency of `hfao`; install the one you use.
 
 !!! warning "Check `skipped_judge`"
-    `select_judge` tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
-    Anthropic, OpenAI and Hugging Face, and takes a rung only when its SDK is
-    importable and its credential is present (`ANTHROPIC_API_KEY`,
-    `OPENAI_API_KEY`, or a Hugging Face token). `HFAO_JUDGE_MODEL` is used
-    only for the configured provider; other rungs use their defaults
-    (`claude-haiku-4-5`, `gpt-4o-mini`). The Hugging Face rung is used only
-    when it is the configured provider and `HFAO_JUDGE_MODEL` is set (SPEC
-    §16 Q-29, pending). When no rung is usable, the configured provider's
-    judge is returned anyway and fails on first use. With no SDK installed
-    and no credentials set:
+    HFAO tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
+    Anthropic, OpenAI and Hugging Face, and takes a provider only when its SDK
+    is importable and its credential is present (`ANTHROPIC_API_KEY`,
+    `OPENAI_API_KEY`, or a Hugging Face token). `HFAO_JUDGE_MODEL` goes to the
+    configured provider; an Anthropic or OpenAI fallback uses its own default
+    (`claude-haiku-4-5`, `gpt-4o-mini`). Hugging Face has no default model: it
+    is used only when `HFAO_JUDGE_MODEL` is set to something other than
+    `claude-haiku-4-5`, and then receives that model id, even one meant for
+    another provider.
+
+    With no usable provider, Stage 3 is skipped: the static edges are still
+    stored, the result has `skipped_judge=True`, and "no judge provider is
+    available" is logged. The same flag is set when a judge call fails.
+
+    `select_judge`, for callers that want a judge object in any case, returns
+    the configured provider's judge when none is usable. That one fails on
+    first use. With no SDK installed and no credentials set:
 
     ```python
     from hfao.compute.causal import select_judge
@@ -181,9 +191,6 @@ dependency of `hfao`; install the one you use.
     AnthropicJudge claude-haiku-4-5
     ModuleNotFoundError No module named 'anthropic'
     ```
-
-    Inside `attribute_failure` any judge exception is swallowed: Stage 1 edges
-    are still written and the result has `skipped_judge=True`. Check that flag.
 
 ## Stage 2 — counterfactual replay
 
@@ -207,9 +214,19 @@ to resume (for LangGraph, a factory that returns your compiled graph). With no
 driver registered — the default — Stage 2 evaluates nothing, as in the example
 above (`replay_flipped=0`).
 
-Nothing in HFAO writes `metadata["framework"]` or the resume keys the drivers
-need, so Stage 2 does not run on ordinary ingested traces unless your own code
-sets them (SPEC §16 Q-42, pending).
+Ingest sets `metadata["framework"]` from the instrumentation scope of the span,
+unless the span names a framework itself. The key a driver resumes from must be
+sent by your application:
+
+| Framework | Resume key in `metadata` | Sent by |
+| :-- | :-- | :-- |
+| LangGraph | `langgraph.thread_id` | `langgraph_extra.install()` and `using_thread(...)`. LangChain spans count as `langgraph` only when they carry it. |
+| OpenAI Agents SDK | `openai_agents.run_state` | `openai_agents_extra.using_run_state(...)`; opt-in, because the state can hold user content |
+| Claude Agent SDK | `claude_agent_sdk.session_id` | `claude_agent_extra.build_hooks()`, on the span that is current when a hook fires |
+
+[Redaction](../ingest.md#redaction) applies to these values. A thread or
+session id that redaction would change, such as a phone number, is dropped, and
+that trace cannot be replayed; use opaque ids.
 
 No real driver was executed for these docs; the acceptance tests exercise
 Stage 2 with `DeterministicReplayDriver`, an in-process stub.
@@ -235,17 +252,14 @@ attempted.
   weigh by confidence)".
 - In code: `backend.get_causal_edges(project_id, trace_id)`.
 
-Stored edges are keyed by `(project_id, trace_id, source_observation_id,
-target_observation_id, method)` (SPEC §4.2), which has two consequences on
-DuckDB, both checked against the example above:
+Edges are stored under `(project_id, trace_id, source_observation_id,
+target_observation_id, method)` (SPEC §4.2). What `attribute_failure` returns is
+what is stored.
 
-- running the pipeline again on the same trace replaces the earlier edges
-  rather than duplicating them;
-- two edges of the same method between the same pair of observations cannot
-  both be stored. The example returns six edges, but only five are read back:
-  the 0.80 `DATAFLOW` edge `o1->o2` is overwritten by the 0.70
-  `PROMPT_CONDITIONING` edge `o1->o2`, because both are `STATIC`. The
-  `AttributionResult` returned to the caller still contains all six.
+Running it again on a trace replaces the stored edges of the stages that ran. A
+skipped judge keeps the earlier `LLM_JUDGE` edges, and a Stage 2 that completed
+no replay keeps the earlier `COUNTERFACTUAL_REPLAY` edges. On ClickHouse the
+replacement is a delete followed by an insert, so a reader can briefly see none.
 
 ## Using your own judge model
 
