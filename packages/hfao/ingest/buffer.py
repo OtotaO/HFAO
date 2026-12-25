@@ -30,6 +30,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -63,6 +64,11 @@ _MESSAGES_PER_TAKE = 10_000
 _MESSAGES_MAX_BYTES = 256 * 1024 * 1024
 _MESSAGE_OVERHEAD_BYTES = 500
 
+# Workers sharing Redis merge messages into stored rows one group at a time.
+# The lock outlives a dead worker by its lifetime, far above a group's duration.
+_MERGE_LOCK = "hfao:messages:lock"
+_MERGE_LOCK_LIFETIME_S = 60.0
+_MERGE_LOCK_WAIT_S = 30.0
 
 
 def _no_messages() -> list[MessageEvent]:
@@ -126,6 +132,14 @@ class IngestBuffer(Protocol):
         """The same for the messages waiting for their parent."""
         ...
 
+    def merge_lock(self) -> AbstractContextManager[None]:
+        """Held while rows with merged messages are read and rewritten.
+
+        Shared by every process that uses this buffer. Raises an ``OSError``
+        when it cannot be had.
+        """
+        ...
+
     def put(self, observations: list[Observation], scores: list[Score]) -> None: ...
 
     def drain(self, timeout: float) -> tuple[list[Observation], list[Score]]: ...
@@ -175,6 +189,7 @@ class MemoryBuffer:
         self._messages: list[MessageEvent] = []
         self._messages_held = 0  # taken, not acknowledged
         self._messages_bytes = 0  # waiting or held
+        self._merge_lock = threading.Lock()
         self._cond = threading.Condition()
         self._dlq_lock = threading.Lock()
         self._dlq_dir = dlq_dir
@@ -194,6 +209,9 @@ class MemoryBuffer:
             size = self._messages_bytes
         fill = max(count / max(self._capacity, 1), size / _MESSAGES_MAX_BYTES)
         return fill >= _BACKPRESSURE_PCT
+
+    def merge_lock(self) -> AbstractContextManager[None]:
+        return _held(self._merge_lock)
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
         if not observations and not scores:
@@ -296,6 +314,12 @@ def _message_size(m: MessageEvent) -> int:
     return len(m.message) + _MESSAGE_OVERHEAD_BYTES
 
 
+@contextmanager
+def _held(lock: threading.Lock) -> Iterator[None]:
+    with lock:
+        yield
+
+
 def _write_dlq_file(dlq_dir: Path, payload: bytes) -> None:
     """Atomically write one dead-letter batch (same msgpack payload as Redis)."""
     dlq_dir.mkdir(parents=True, exist_ok=True)
@@ -363,6 +387,9 @@ class RedisBuffer:
 
     def messages_near_full(self) -> bool:
         return self._over_limit(self._message_stream)
+
+    def merge_lock(self) -> AbstractContextManager[None]:
+        return _redis_merge_lock(self._client)
 
     def _over_limit(self, stream: str) -> bool:
         length: Any = self._client.xlen(stream)
@@ -583,6 +610,46 @@ class RedisBuffer:
             return 0
 
 
+@contextmanager
+def _redis_merge_lock(client: Any) -> Iterator[None]:
+    import redis  # noqa: PLC0415
+
+    errors: Any = redis.RedisError
+    lock: Any = client.lock(
+        _MERGE_LOCK,
+        timeout=_MERGE_LOCK_LIFETIME_S,
+        blocking_timeout=_MERGE_LOCK_WAIT_S,
+        sleep=0.01,
+    )
+    try:
+        acquired = lock.acquire()
+    except errors as e:
+        raise ConnectionError(f"cannot take the message merge lock: {e}") from e
+    if not acquired:
+        raise TimeoutError("the message merge lock is taken")
+    try:
+        yield
+    finally:
+        try:
+            lock.release()
+        except errors as e:
+            log.warning("message merge lock lost before its release: %s", e)
+
+
+@contextmanager
+def redis_merge_lock(redis_url: str) -> Iterator[None]:
+    """:meth:`IngestBuffer.merge_lock` of the workers behind ``redis_url``."""
+    import redis  # noqa: PLC0415
+
+    redis_any: Any = redis
+    client: Any = redis_any.Redis.from_url(redis_url)
+    try:
+        with _redis_merge_lock(client):
+            yield
+    finally:
+        client.close()
+
+
 # ---- dead-letter replay (§16 Q-44) ----
 
 
@@ -704,5 +771,6 @@ __all__ = [
     "file_dead_letters",
     "make_buffer",
     "redis_dead_letters",
+    "redis_merge_lock",
     "replay_dead_letter",
 ]

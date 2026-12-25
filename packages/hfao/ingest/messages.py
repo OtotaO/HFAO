@@ -4,10 +4,10 @@ SPEC §5.1, §16 Q-23. ``gen_ai.user.message`` / ``gen_ai.tool.message`` records
 become the parent's ``input``, ``gen_ai.assistant.message`` / ``gen_ai.choice``
 its ``output``. Records and spans arrive in separate requests, in any order and
 possibly in different processes, so :class:`MessageMerger` works on stored rows:
-it reads the parent, adds the messages the row lacks and writes it back. A
-message is finished only when a later read finds it in the stored row; until
-then the merge is repeated, which also repairs a lost race against another
-worker or a newer copy of the span.
+it reads the parent, adds the messages the row lacks and writes it back, under a
+lock that all workers share. A message is finished only when a later read finds
+it in the stored row; until then the merge is repeated, which also repairs a lost
+race against a newer copy of the span.
 
 The merged body is a JSON list of messages. Each one names the log event it came
 from (``event_name``, ``timestamp``), which tells a body built here, which may be
@@ -18,15 +18,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
 from hfao.ingest.body_offload import BodyOffloader
-from hfao.ingest.flush import is_connection_error, store_rows
+from hfao.ingest.flush import store_rows
 from hfao.ingest.normalize import rewrite_version
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
@@ -42,6 +45,12 @@ log = logging.getLogger(__name__)
 _RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
 _POLL_S = 0.5
 
+# Messages merged by one read and one write. A group also bounds how long the
+# merge lock is held and how much of a backlog a shutdown can interrupt.
+MERGE_GROUP = 2_000
+_SPLIT_TIME_S = 5.0
+_MESSAGES_PER_DEAD_LETTER = 10_000
+
 _INPUT_EVENTS = {"gen_ai.user.message": "user", "gen_ai.tool.message": "tool"}
 _OUTPUT_EVENTS = {"gen_ai.assistant.message": "assistant", "gen_ai.choice": "assistant"}
 MESSAGE_EVENTS = frozenset((*_INPUT_EVENTS, *_OUTPUT_EVENTS))
@@ -49,6 +58,9 @@ MESSAGE_EVENTS = frozenset((*_INPUT_EVENTS, *_OUTPUT_EVENTS))
 # "stored": the row already holds the message. "written": the row was just
 # rewritten with it. "failed": no parent yet, or storage refused.
 MergeResult = Literal["stored", "written", "failed"]
+
+
+MergeLock = Callable[[], AbstractContextManager[None]]
 
 
 class MessageEvent(msgspec.Struct, frozen=True, kw_only=True):
@@ -119,47 +131,66 @@ def merge_events(
 
 
 def store_messages(
-    backend: StorageBackend, offloader: BodyOffloader, events: list[MessageEvent]
+    backend: StorageBackend,
+    offloader: BodyOffloader,
+    events: list[MessageEvent],
+    merge_lock: MergeLock = nullcontext,
 ) -> list[MergeResult]:
-    """One merge attempt; the result for each event, in order. Never raises."""
-    results: list[MergeResult] = ["failed"] * len(events)
-    traces: dict[tuple[str, str], dict[str, list[int]]] = {}
-    for i, e in enumerate(events):
-        by_parent = traces.setdefault((e.project_id, e.trace_id), {})
-        by_parent.setdefault(e.observation_id, []).append(i)
+    """One merge attempt; the result for each event, in order. Never raises.
 
+    Pass no more than about :data:`MERGE_GROUP` events at a time.
+    """
+    results: list[MergeResult] = ["failed"] * len(events)
+    by_parent: dict[tuple[str, str, str], list[int]] = {}
+    for i, e in enumerate(events):
+        by_parent.setdefault(_parent_key(e), []).append(i)
+    try:
+        with merge_lock():
+            _merge_group(backend, offloader, events, by_parent, results)
+    except Exception as e:  # noqa: BLE001 — drivers raise anything
+        log.warning("cannot merge %d message(s) now: %s", len(events), e)
+    return results
+
+
+def _merge_group(
+    backend: StorageBackend,
+    offloader: BodyOffloader,
+    events: list[MessageEvent],
+    by_parent: dict[tuple[str, str, str], list[int]],
+    results: list[MergeResult],
+) -> None:
     rewritten: list[Observation] = []
     members: list[list[int]] = []
-    for (project_id, trace_id), by_parent in traces.items():
+    for parent in backend.get_observations(by_parent.keys()):
+        idxs = by_parent[_key(parent)]
         try:
-            stored = {o.observation_id: o for o in backend.get_trace(project_id, trace_id)}
-        except Exception as e:  # noqa: BLE001 — drivers raise anything
-            log.warning("cannot read trace %s to merge its messages: %s", trace_id, e)
-            if is_connection_error(e):
-                break
+            merged = merge_events(parent, [events[i] for i in idxs], offloader)
+        except Exception:  # noqa: BLE001 — one bad body must not stop the rest
+            log.exception("cannot merge messages into observation %s", parent.observation_id)
             continue
-        for observation_id, idxs in by_parent.items():
-            parent = stored.get(observation_id)
-            if parent is None:
-                continue
-            try:
-                merged = merge_events(parent, [events[i] for i in idxs], offloader)
-            except Exception:  # noqa: BLE001 — one bad body must not stop the rest
-                log.exception("cannot merge messages into observation %s", observation_id)
-                continue
-            if merged is None:
-                for i in idxs:
-                    results[i] = "stored"
-            else:
-                rewritten.append(merged)
-                members.append(idxs)
+        if merged is None:
+            for i in idxs:
+                results[i] = "stored"
+        else:
+            rewritten.append(merged)
+            members.append(idxs)
 
-    refused = {id(o) for o in store_rows(backend.write_events, rewritten)}
+    deadline = time.monotonic() + _SPLIT_TIME_S
+    refused = {
+        id(o) for o in store_rows(backend.write_events, rewritten, deadline=lambda: deadline)
+    }
     for obs, idxs in zip(rewritten, members, strict=True):
         if id(obs) not in refused:
             for i in idxs:
                 results[i] = "written"
-    return results
+
+
+def _key(obs: Observation) -> tuple[str, str, str]:
+    return obs.project_id, obs.trace_id, obs.observation_id
+
+
+def _parent_key(e: MessageEvent) -> tuple[str, str, str]:
+    return e.project_id, e.trace_id, e.observation_id
 
 
 class _Held:
@@ -185,6 +216,7 @@ class MessageMerger:
         self._offloader = offloader
         self._held: list[_Held] = []
         self._stop = threading.Event()
+        self._deadline = math.inf  # of the last attempt, set by stop()
         self._thread = threading.Thread(target=self._run, name="hfao-ingest-messages", daemon=True)
 
     def start(self) -> None:
@@ -193,8 +225,11 @@ class MessageMerger:
     def stop(self, timeout: float = 15.0) -> None:
         """Make a last attempt at everything held, then stop.
 
-        Call it after the span writer has stopped, so parents are stored.
+        Call it after the span writer has stopped, so parents are stored. What
+        two thirds of ``timeout`` do not suffice for is dead-lettered, unless
+        the buffer keeps it for another worker.
         """
+        self._deadline = time.monotonic() + timeout * 2 / 3
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
@@ -214,12 +249,29 @@ class MessageMerger:
         self._held.extend(_Held(token, e) for token, e in self._buffer.take_messages())
         now = time.monotonic()
         due = [h for h in self._held if final or h.due <= now]
-        if not due:
-            return
-        results = store_messages(self._backend, self._offloader, [h.event for h in due])
+        # Messages of one span together, so that they share a rewrite.
+        due.sort(key=lambda h: _parent_key(h.event))
+        done: set[int] = set()
+        try:
+            for start in range(0, len(due), MERGE_GROUP):
+                if not final and self._stop.is_set():
+                    return  # the final pass has a deadline and takes over
+                group = due[start : start + MERGE_GROUP]
+                if final and time.monotonic() >= self._deadline:
+                    self._give_up(due[start:], done)
+                    return
+                self._merge(group, done, final=final)
+        finally:
+            self._held = [h for h in self._held if id(h) not in done]
+
+    def _merge(self, group: list[_Held], done: set[int], *, final: bool) -> None:
+        results = store_messages(
+            self._backend, self._offloader, [h.event for h in group], self._buffer.merge_lock
+        )
+        now = time.monotonic()
         finished: list[_Held] = []
         dead: list[_Held] = []
-        for h, result in zip(due, results, strict=True):
+        for h, result in zip(group, results, strict=True):
             last = final or h.attempts >= len(_RETRY_DELAYS_S)
             if result == "stored" or (last and result == "written"):
                 finished.append(h)
@@ -229,11 +281,23 @@ class MessageMerger:
             elif not (final and self._buffer.durable):  # else another worker resumes
                 dead.append(h)
         if dead:
-            log.error("no parent observation for %d message(s); sending to DLQ", len(dead))
+            log.error("cannot merge %d message(s) into a stored span; sending to DLQ", len(dead))
+        self._finish(finished, dead, done)
+
+    def _give_up(self, rest: list[_Held], done: set[int]) -> None:
+        """Out of time while stopping."""
+        if self._buffer.durable:
+            log.info("leaving %d message(s) to the other workers", len(rest))
+            return
+        log.error("no time left to merge %d message(s); sending to DLQ", len(rest))
+        for start in range(0, len(rest), _MESSAGES_PER_DEAD_LETTER):
+            self._finish([], rest[start : start + _MESSAGES_PER_DEAD_LETTER], done)
+
+    def _finish(self, merged: list[_Held], dead: list[_Held], done: set[int]) -> None:
+        if dead:
             self._buffer.put_dlq([], [], [h.event for h in dead])
-        done = {id(h) for h in (*finished, *dead)}
-        self._held = [h for h in self._held if id(h) not in done]
-        self._buffer.ack_messages([h.token for h in (*finished, *dead)])
+        done.update(id(h) for h in (*merged, *dead))
+        self._buffer.ack_messages([h.token for h in (*merged, *dead)])
 
 
 # ---- internals ----
@@ -309,7 +373,9 @@ def _identity(message: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "MERGE_GROUP",
     "MESSAGE_EVENTS",
+    "MergeLock",
     "MessageEvent",
     "MessageMerger",
     "merge_events",

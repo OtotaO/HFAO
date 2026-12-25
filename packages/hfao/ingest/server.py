@@ -29,6 +29,7 @@ import threading
 import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +48,9 @@ from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import IngestBuffer, Rows, make_buffer
 from hfao.ingest.flush import bisect_rows, is_connection_error, store_rows
 from hfao.ingest.messages import (
+    MERGE_GROUP,
     MESSAGE_EVENTS,
+    MergeLock,
     MessageEvent,
     MessageMerger,
     message_body,
@@ -574,7 +577,12 @@ def _build_backend(config: HFAOConfig) -> StorageBackend:
     raise ValueError(f"Unknown backend: {config.backend}")
 
 
-def store_batch(backend: StorageBackend, offloader: BodyOffloader, rows: Rows) -> Rows:
+def store_batch(
+    backend: StorageBackend,
+    offloader: BodyOffloader,
+    rows: Rows,
+    merge_lock: MergeLock = nullcontext,
+) -> Rows:
     """Store a dead-lettered batch; returns the rows that still cannot be stored.
 
     Messages go last: their parent observation may be in the same batch.
@@ -582,8 +590,11 @@ def store_batch(backend: StorageBackend, offloader: BodyOffloader, rows: Rows) -
     observations, scores, messages = rows
     refused_obs = store_rows(backend.write_events, observations)
     refused_scores = store_rows(backend.write_scores, scores)
-    results = store_messages(backend, offloader, messages)
-    unmerged = [m for m, r in zip(messages, results, strict=True) if r == "failed"]
+    unmerged: list[MessageEvent] = []
+    for start in range(0, len(messages), MERGE_GROUP):
+        group = messages[start : start + MERGE_GROUP]
+        results = store_messages(backend, offloader, group, merge_lock)
+        unmerged += [m for m, r in zip(group, results, strict=True) if r == "failed"]
     return refused_obs, refused_scores, unmerged
 
 

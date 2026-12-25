@@ -25,8 +25,9 @@ import secrets
 import sys
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from ipaddress import ip_address
 from pathlib import Path
@@ -391,6 +392,7 @@ def ingest_replay_dlq() -> None:
         Rows,
         file_dead_letters,
         redis_dead_letters,
+        redis_merge_lock,
         replay_dead_letter,
     )
     from hfao.ingest.server import store_batch
@@ -402,12 +404,14 @@ def ingest_replay_dlq() -> None:
         LocalBodyStore(_bodies_root_for(cfg)),
         threshold_bytes=cfg.body_offload_threshold_bytes,
     )
+    # The ingest workers may be merging messages into the same spans.
+    merge_lock = partial(redis_merge_lock, cfg.redis_url) if cfg.redis_url else nullcontext
     stored = failed = unreadable = 0
     try:
         with _open_backend(cfg) as backend:
 
             def store(rows: Rows) -> Rows:
-                return store_batch(backend, offloader, rows)
+                return store_batch(backend, offloader, rows, merge_lock)
 
             letters = file_dead_letters(Path(_duckdb_path_for(cfg)).parent / "dead-letter")
             if cfg.redis_url:

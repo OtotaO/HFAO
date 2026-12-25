@@ -58,7 +58,12 @@ def is_connection_error(exc: BaseException) -> bool:
     return code in _SERVER_STATE_CODES
 
 
-def store_rows(write: Callable[[list[T]], object], rows: list[T]) -> list[T]:
+def store_rows(
+    write: Callable[[list[T]], object],
+    rows: list[T],
+    *,
+    deadline: Callable[[], float] = lambda: math.inf,
+) -> list[T]:
     """Write ``rows`` and return those that could not be stored."""
     if not rows:
         return []
@@ -66,7 +71,9 @@ def store_rows(write: Callable[[list[T]], object], rows: list[T]) -> list[T]:
         write(rows)
     except Exception as e:  # noqa: BLE001 — drivers raise anything
         log.warning("storing %d row(s) failed: %s", len(rows), e)
-        return rows if is_connection_error(e) else bisect_rows(write, rows)
+        if is_connection_error(e):
+            return rows
+        return bisect_rows(write, rows, deadline=deadline)
     return []
 
 

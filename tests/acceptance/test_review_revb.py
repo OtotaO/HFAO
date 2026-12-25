@@ -17,17 +17,19 @@ from typing import Any
 import hfao.ingest.buffer as buffer_mod
 import hfao.ingest.messages as messages_mod
 import hfao.ingest.server as server_mod
+import msgspec
 import pytest
 from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import (
     IngestBuffer,
     MemoryBuffer,
+    RedisBuffer,
     file_dead_letters,
     replay_dead_letter,
 )
 from hfao.ingest.flush import is_connection_error
-from hfao.ingest.messages import MessageEvent
+from hfao.ingest.messages import MessageEvent, MessageMerger
 from hfao.ingest.redact import Redactor
 from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
@@ -391,6 +393,108 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server_mod, "_BATCH_MAX_AGE_S", 0.1)
 
 
+def test_a_slow_merge_does_not_undo_that_of_another_worker(
+    redis_url: str,
+    tmp_path: Path,
+    project: str,
+    quick: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The write takes longer than the other worker needs to confirm its own."""
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    real = db.write_events
+
+    def slow(events: list[Observation]) -> int:
+        time.sleep(0.3)
+        return real(events)
+
+    with (
+        _Stack(db, RedisBuffer(redis_url), tmp_path) as a,
+        _Stack(db, RedisBuffer(redis_url), tmp_path) as b,
+    ):
+        real([_obs("x", project=project, trace_id=_TRACE)])
+        monkeypatch.setattr(db, "write_events", slow)
+        a.writer.start()
+        a.post("/v1/traces", _traces(project))
+        _wait(lambda: len(db.get_trace(project, _TRACE)) == 2)
+        expected = [f"m{i}" for i in range(8)]
+        a_and_b = (a, b)
+        for i, text in enumerate(expected):
+            req = logs_service_pb2.ExportLogsServiceRequest.FromString(_logs(project, text))
+            req.resource_logs[0].scope_logs[0].log_records[0].time_unix_nano = _NS + i
+            assert a_and_b[i % 2].post("/v1/logs", req.SerializeToString()) == 200
+            time.sleep(0.12)
+
+        def merged() -> list[str]:
+            [row] = db.get_observations([(project, _TRACE, _SPAN)])
+            return [m["content"] for m in json.loads(row.input or "[]")]
+
+        import redis
+
+        client: Any = redis.Redis.from_url(redis_url)
+        _wait(lambda: client.xlen("hfao:messages") == 0, timeout=30)
+        client.close()
+        assert merged() == expected
+    db.close()
+
+
+def test_redis_merge_lock_shuts_out_other_workers_and_the_cli(redis_url: str) -> None:
+    a, b = RedisBuffer(redis_url), RedisBuffer(redis_url)
+    inside = 0
+    most = 0
+
+    def work(lock: Callable[[], Any]) -> None:
+        nonlocal inside, most
+        for _ in range(20):
+            with lock():
+                inside += 1
+                most = max(most, inside)
+                time.sleep(0.001)
+                inside -= 1
+
+    locks = [a.merge_lock, b.merge_lock, lambda: buffer_mod.redis_merge_lock(redis_url)]
+    threads = [threading.Thread(target=work, args=(lock,)) for lock in locks]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (inside, most) == (0, 1)
+
+
+def test_shutdown_with_a_message_backlog_loses_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(messages_mod, "MERGE_GROUP", 5, raising=False)
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    db.write_events([_obs(1, trace_id=f"t{i}") for i in range(200)])
+    for name in ("get_observations", "get_trace"):
+        real = getattr(db, name, None)
+
+        def slow(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            time.sleep(0.05)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(db, name, slow, raising=False)
+    buf = MemoryBuffer(dlq_dir=tmp_path / "dead-letter")
+    buf.put_messages([_message("p", f"t{i}") for i in range(200)])
+    merger = MessageMerger(
+        db, buf, BodyOffloader(LocalBodyStore(tmp_path / "bodies"), threshold_bytes=65_536)
+    )
+    merger.start()
+    merger.stop(timeout=1.5)
+    monkeypatch.undo()
+    merged = {o.trace_id for i in range(200) for o in db.get_trace("p", f"t{i}") if o.input}
+    dead = {
+        m["trace_id"]
+        for p in (tmp_path / "dead-letter").glob("*.msgpack")
+        for m in msgspec.msgpack.decode(p.read_bytes())["messages"]
+    }
+    assert merged and dead
+    assert merged | dead == {f"t{i}" for i in range(200)}
+
+
 def test_messages_without_a_parent_do_not_hold_up_spans(
     tmp_path: Path, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -409,6 +513,28 @@ def test_messages_without_a_parent_do_not_hold_up_spans(
     assert big.messages_near_full() and not big.near_full()
     big.ack_messages([token for token, _ in taken])
     assert not big.messages_near_full()
+
+
+def test_messages_of_many_traces_are_merged_in_bulk(
+    backend: StorageBackend, tmp_path: Path, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    n = messages_mod.MERGE_GROUP
+    backend.write_events([_obs(1, project=project, trace_id=f"t{i}") for i in range(n)])
+    calls = 0
+    for name in ("get_observations", "get_trace", "write_events"):
+        real = getattr(backend, name)
+
+        def counted(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(backend, name, counted)
+    offloader = BodyOffloader(LocalBodyStore(tmp_path), threshold_bytes=65_536)
+    events = [_message(project, f"t{i}") for i in range(n)]
+    assert messages_mod.store_messages(backend, offloader, events) == ["written"] * n
+    assert messages_mod.store_messages(backend, offloader, events) == ["stored"] * n
+    assert calls == 3
 
 
 def test_get_observations_returns_the_latest_versions(
