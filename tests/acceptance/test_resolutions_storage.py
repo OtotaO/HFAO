@@ -486,3 +486,70 @@ def test_duckdb_replace_is_atomic() -> None:
     with pytest.raises(duckdb.Error):
         b.replace_causal_edges("p1", "t1", [bad], ["STATIC"])
     assert _stored(b, "STATIC") == {"kept"}
+
+
+# --------------------------------------------------------------------------- #
+# Q-41: the filter selects traces, the summary covers the whole trace
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def traces(backend: StorageBackend) -> StorageBackend:
+    """t0 (ok), t1 and t2 (one failing span of three), newest last."""
+    for i in range(3):
+        at = _DAY + timedelta(hours=i)
+        fail = "error" if i else "ok"
+        backend.write_events(
+            [
+                _obs(f"a{i}", f"t{i}", at=at, status="ok"),
+                _obs(f"b{i}", f"t{i}", at=at + timedelta(minutes=1), status=fail, cost=2.0),
+                _obs(f"c{i}", f"t{i}", at=at + timedelta(minutes=9), status="ok",
+                     user_id="alice" if i == 1 else None),
+            ]
+        )
+    backend.write_events([_obs("x", "t1", project="p2", status="error")])
+    return backend
+
+
+def _summary(row: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        row["trace_id"], int(row["span_count"]), int(row["total_tokens"]),
+        row["total_cost_usd"], row["has_error"],
+        (row["last_end"] - row["first_start"]).total_seconds(),
+    )
+
+
+def test_where_selects_traces_and_summary_is_complete(traces: StorageBackend) -> None:
+    unfiltered = {r["trace_id"]: r for r in traces.list_traces("p1")}
+    assert _summary(unfiltered["t1"]) == ("t1", 3, 30, 4.0, True, 541.0)
+    for where, want in (
+        ("status = 'error'", ["t2", "t1"]),
+        ("status = 'ok'", ["t2", "t1", "t0"]),
+        ("user_id = 'alice'", ["t1"]),
+        ("total_cost_usd > 1.5 AND total_tokens = 10", ["t2", "t1", "t0"]),
+        ("status = 'nope'", []),
+        ("end_time > NULL", []),
+    ):
+        rows = traces.list_traces("p1", where_sql=where)
+        assert [r["trace_id"] for r in rows] == want, where
+        assert [_summary(r) for r in rows] == [_summary(unfiltered[t]) for t in want]
+
+
+def test_where_limit_and_offset_page_over_matching_traces(traces: StorageBackend) -> None:
+    pages = [
+        [r["trace_id"] for r in traces.list_traces(
+            "p1", where_sql="status = 'error'", limit=1, offset=i)]
+        for i in range(3)
+    ]
+    assert pages == [["t2"], ["t1"], []]
+
+
+def test_where_sees_only_the_latest_version(traces: StorageBackend) -> None:
+    traces.write_events(
+        [_obs("b1", "t1", at=_DAY + timedelta(hours=1, minutes=1), status="ok",
+              cost=7.0, event_version=2)]
+    )
+    rows = traces.list_traces("p1", where_sql="status = 'error'")
+    assert [r["trace_id"] for r in rows] == ["t2"]
+    [row] = traces.list_traces("p1", where_sql="user_id = 'alice'")
+    assert _summary(row) == ("t1", 3, 30, 9.0, False, 541.0)

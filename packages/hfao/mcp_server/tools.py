@@ -112,7 +112,9 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         project: str, where: str = "1=1", limit: int = 25
     ) -> list[dict[str, Any]]:
         """List trace summaries for a project. ``where`` is a SQL WHERE
-        fragment over the project's observation columns; the backend enforces
+        fragment over the project's observation columns; it selects traces
+        with at least one matching observation, and each summary covers the
+        whole trace. The backend enforces
         project scoping and :mod:`hfao.mcp_server.where` keeps the fragment
         inside a small allow-listed grammar (no subqueries, no functions
         beyond lower/upper/coalesce, balanced parentheses)."""

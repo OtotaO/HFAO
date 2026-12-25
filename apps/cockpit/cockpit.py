@@ -1042,26 +1042,10 @@ def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
 
 
 def _ask_failures(backend: StorageBackend, project: str) -> str:
-    """List failing traces with whole-trace span counts and cost.
-
-    ``list_traces(where_sql=...)`` filters *spans* before grouping, so its
-    aggregates only cover the error spans; re-read each trace for totals.
-    """
-    error_rows = backend.list_traces(project, where_sql="status = 'error'", limit=10)
-    if not error_rows:
+    """List failing traces with whole-trace span counts and cost."""
+    rows = backend.list_traces(project, where_sql="status = 'error'", limit=10)
+    if not rows:
         return f"No error traces found in **{project}** in the recent window."
-    rows: list[dict[str, Any]] = []
-    for r in error_rows:
-        tid = str(r.get("trace_id", ""))
-        obs_dicts = [_obs_to_dict(o) for o in backend.get_trace(project, tid)]
-        rows.append(
-            {
-                "trace_id": tid,
-                "span_count": len(obs_dicts),
-                "has_error": True,
-                "total_cost_usd": _sum_cost(obs_dicts),
-            }
-        )
     return _format_trace_rows(f"Most recent failing traces in **{project}**:", rows)
 
 

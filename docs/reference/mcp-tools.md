@@ -6,7 +6,7 @@ Read back from the server that `hfao.mcp_server.build_server` constructs (`packa
 
 | Tool | Description |
 | :-- | :-- |
-| [`list_traces`](#list_traces) | List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; the backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses). |
+| [`list_traces`](#list_traces) | List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; it selects traces with at least one matching observation, and each summary covers the whole trace. The backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses). |
 | [`get_trace`](#get_trace) | Return a trace's observations + scores + causal edges. |
 | [`search_traces`](#search_traces) | Keyword search over trace input/output bodies and span names. |
 | [`get_causal_attribution`](#get_causal_attribution) | Ranked decisive-error hypotheses with evidence and a ``replay_supported`` flag per edge. NOTE: hypotheses, not verdicts. |
@@ -26,7 +26,7 @@ Read back from the server that `hfao.mcp_server.build_server` constructs (`packa
 
 ### `list_traces`
 
-List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; the backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses).
+List trace summaries for a project. ``where`` is a SQL WHERE fragment over the project's observation columns; it selects traces with at least one matching observation, and each summary covers the whole trace. The backend enforces project scoping and :mod:`hfao.mcp_server.where` keeps the fragment inside a small allow-listed grammar (no subqueries, no functions beyond lower/upper/coalesce, balanced parentheses).
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |

@@ -236,6 +236,8 @@ class DuckDBBackend:
         self._assert_where_fragment(where_sql)
         # The project filter lives in a derived table so the fragment can only
         # narrow the already-scoped rows, never be OR-ed against the scope.
+        # It marks spans rather than dropping them: it selects traces, and
+        # the summary covers every span of those (Q-41).
         sql = f"""
         SELECT trace_id,
                min(start_time) AS first_start,
@@ -246,10 +248,13 @@ class DuckDBBackend:
                bool_or(status = 'error') AS has_error,
                any_value(session_id) AS session_id,
                any_value(user_id) AS user_id
-        FROM (SELECT * FROM events_current WHERE project_id = ?) AS events_current
-        WHERE ({where_sql})
+        FROM (
+            SELECT *, CAST(({where_sql}) AS BOOLEAN) AS is_hit
+            FROM (SELECT * FROM events_current WHERE project_id = ?) AS events_current
+        )
         GROUP BY trace_id
-        ORDER BY first_start DESC
+        HAVING bool_or(is_hit)
+        ORDER BY first_start DESC, trace_id
         LIMIT ? OFFSET ?
         """
         with self._lock:

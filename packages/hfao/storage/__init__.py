@@ -54,12 +54,18 @@ class StorageBackend(Protocol):
         where_sql: str = "1=1",
         limit: int = 50,
         offset: int = 0,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Trace summaries, newest first.
+
+        ``where_sql`` is a predicate over spans (latest versions). It selects
+        the traces with at least one matching span; each summary covers the
+        whole trace (§16 Q-41).
+        """
+        ...
 
     def search_traces_text(
         self, project_id: str, query: str, limit: int = 50
     ) -> list[dict[str, Any]]: ...
-
 
     def get_causal_edges(self, project_id: str, trace_id: str) -> list[CausalEdge]: ...
 

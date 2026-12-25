@@ -245,6 +245,8 @@ class ClickHouseBackend:
         # stays literal) nor switches to server-side binding when the
         # fragment holds a '{name:Type}' literal (§9.3). The project id is an
         # escaped string literal instead.
+        # The fragment marks spans rather than dropping them: it selects
+        # traces, and the summary covers every span of those (Q-41).
         safe = _ch_str_literal(project_id)
         sql = f"""
         SELECT trace_id,
@@ -256,10 +258,13 @@ class ClickHouseBackend:
                max(status = 'error') AS has_error,
                any(session_id) AS session_id,
                any(user_id) AS user_id
-        FROM (SELECT * FROM events FINAL WHERE project_id = {safe}) AS events
-        WHERE ({where_sql})
+        FROM (
+            SELECT *, if(({where_sql}), 1, 0) AS is_hit
+            FROM (SELECT * FROM events FINAL WHERE project_id = {safe}) AS events
+        ) AS events
         GROUP BY trace_id
-        ORDER BY first_start DESC
+        HAVING max(is_hit) = 1
+        ORDER BY first_start DESC, trace_id
         LIMIT {int(limit)} OFFSET {int(offset)}
         """
         with self._lock:
