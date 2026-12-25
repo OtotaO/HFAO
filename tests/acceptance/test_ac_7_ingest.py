@@ -8,9 +8,6 @@ Covers §7.5:
 - test_batch_flush_at_age
 - test_event_version_monotonic
 
-The ``hfao_ingest_backpressure_total`` counter (§7.3) is pinned as a
-strict xfail until §16 Q-24 is resolved.
-
 The sustained 500 rps perf gate (§7.5) lives under ``tests/perf/`` and
 is exercised separately; it is not part of the CI acceptance gate.
 """
@@ -124,13 +121,6 @@ def test_429_when_buffer_full(tmp_path: Path) -> None:
     assert not buf.near_full()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SPEC §16 Q-24 (pending): §7.3 names hfao_ingest_backpressure_total"
-        "{project_id} but no library, /metrics route or label rule is decided."
-    ),
-)
 def test_backpressure_counter_incremented(tmp_path: Path) -> None:
     """§7.3: every 429 increments ``hfao_ingest_backpressure_total``."""
     backend = DuckDBBackend(":memory:")
@@ -143,7 +133,7 @@ def test_backpressure_counter_incremented(tmp_path: Path) -> None:
         assert _post(client, "0011223344556677").status_code == 429
         metrics = client.get("/metrics")
     assert metrics.status_code == 200
-    assert "hfao_ingest_backpressure_total" in metrics.text
+    assert 'hfao_ingest_backpressure_total{project_id="ingest-test"} 1\n' in metrics.text
 
 
 def test_dlq_on_persistent_storage_failure(

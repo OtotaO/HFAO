@@ -5,6 +5,7 @@ SPEC §7. ASGI app fronted by Granian in production exposing:
 - ``POST /v1/traces`` — OTLP/HTTP protobuf or JSON (§5.1)
 - ``POST /v1/logs`` — OTLP logs; ``gen_ai.*`` events merge into parent spans
 - ``GET /health`` — liveness
+- ``GET /metrics`` — Prometheus counters (§7.3)
 
 A background ``IngestWriter`` drains the configured ``IngestBuffer`` in
 batches and writes to the storage backend. Backpressure on 80% buffer
@@ -19,10 +20,11 @@ import atexit
 import contextlib
 import gc
 import logging
+import os
 import threading
 import time
 import zlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +127,28 @@ class IngestWriter:
         self._buffer.put_dlq(observations, scores)
 
 
+class _Metrics:
+    """The §7.3 backpressure counter in Prometheus text format (§16 Q-24)."""
+
+    content_type = "text/plain; version=0.0.4; charset=utf-8"
+
+    def __init__(self, project: str) -> None:
+        self._project = project
+        self._rejected = 0
+
+    def count_rejected(self) -> None:
+        self._rejected += 1
+
+    def render(self) -> str:
+        label = self._project.replace("\\", r"\\").replace('"', r"\"").replace("\n", r"\n")
+        name = "hfao_ingest_backpressure_total"
+        return (
+            f"# HELP {name} Requests refused with 429 because the ingest buffer was near full.\n"
+            f"# TYPE {name} counter\n"
+            f'{name}{{project_id="{label}"}} {self._rejected}\n'
+        )
+
+
 def create_app(
     *,
     backend: StorageBackend,
@@ -141,26 +165,37 @@ def create_app(
         threshold_bytes=config.body_offload_threshold_bytes,
     )
 
+    metrics = _Metrics(config.project)
+
     async def health(_: Request) -> Response:
         return JSONResponse({"status": "ok"})
 
+    async def metrics_text(_: Request) -> Response:
+        return Response(metrics.render(), media_type=metrics.content_type)
+
+    async def guarded(handle: Awaitable[Response]) -> Response:
+        response = await handle
+        if response.status_code == 429:
+            metrics.count_rejected()
+        return response
+
     async def v1_traces(request: Request) -> Response:
-        return await _handle_traces(
-            request,
-            buffer=buffer,
-            config=config,
-            redactor=redactor,
-            body_offloader=body_offloader,
-            prices=prices,
+        return await guarded(
+            _handle_traces(
+                request,
+                buffer=buffer,
+                config=config,
+                redactor=redactor,
+                body_offloader=body_offloader,
+                prices=prices,
+            )
         )
 
     async def v1_logs(request: Request) -> Response:
-        return await _handle_logs(
-            request,
-            backend=backend,
-            buffer=buffer,
-            config=config,
-            redactor=redactor,
+        return await guarded(
+            _handle_logs(
+                request, backend=backend, buffer=buffer, config=config, redactor=redactor
+            )
         )
 
     @contextlib.asynccontextmanager
@@ -174,6 +209,7 @@ def create_app(
         lifespan=lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
+            Route("/metrics", metrics_text, methods=["GET"]),
             Route("/v1/traces", v1_traces, methods=["POST"]),
             Route("/v1/logs", v1_logs, methods=["POST"]),
         ],
@@ -450,6 +486,14 @@ def granian_app() -> Starlette:
     )
 
 
+def _worker_count(config: HFAOConfig) -> int:
+    """§7.1 ``cpu_count()``, but one where a second process cannot share the
+    state: an in-memory buffer, or the single-owner DuckDB file (§16 Q-24)."""
+    if not config.redis_url or config.backend == "duckdb":
+        return 1
+    return os.cpu_count() or 1
+
+
 def _run_granian(config: HFAOConfig) -> None:
     import granian  # noqa: PLC0415
 
@@ -460,6 +504,7 @@ def _run_granian(config: HFAOConfig) -> None:
         port=config.ingest_port,
         interface="asgi",
         factory=True,
+        workers=_worker_count(config),
     )
     granian_server.serve()
 
