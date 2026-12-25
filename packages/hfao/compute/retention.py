@@ -148,12 +148,14 @@ def _prune_bodies(root: Path, now: datetime, days_by_dir: dict[str, int]) -> int
             continue
         cutoff = (now - timedelta(days=days)).timestamp()
         for child in project_dir.rglob("*"):
-            if child.is_file() and child.stat().st_mtime < cutoff:
-                try:
+            try:
+                if child.is_file() and child.stat().st_mtime < cutoff:
                     child.unlink()
                     pruned += 1
-                except OSError:
-                    log.warning("retention: failed to unlink %s", child)
+            except FileNotFoundError:
+                continue  # a temporary file, renamed or removed meanwhile
+            except OSError:
+                log.warning("retention: failed to unlink %s", child)
         # Sweep up empty subdirs (best-effort).
         _remove_empty_dirs(project_dir)
     return pruned

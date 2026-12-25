@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 from pathlib import Path
+
+from hfao.ingest.body_offload import LocalBodyStore
 
 _TWO_THREADS = """
 import random, string, sys, threading
@@ -44,3 +47,31 @@ def test_two_threads_can_share_one_body_store(tmp_path: Path) -> None:
         timeout=120,
     )
     assert (r.returncode, r.stdout.strip()) == (0, "wrong 0"), r.stderr[-2000:]
+
+
+def test_a_body_can_be_read_while_another_worker_rewrites_it(tmp_path: Path) -> None:
+    writer, reader = LocalBodyStore(tmp_path), LocalBodyStore(tmp_path)
+    bodies = ["a" * 200_000, "b" * 200_000]
+
+    def put(body: str) -> str:
+        return writer.put(
+            project_id="p", trace_id="t", observation_id="o", field="input", body=body
+        )
+
+    uri = put(bodies[0])
+    stop = threading.Event()
+
+    def rewrite() -> None:
+        while not stop.is_set():
+            put(bodies[1])
+            put(bodies[0])
+
+    thread = threading.Thread(target=rewrite)
+    thread.start()
+    try:
+        for _ in range(1000):
+            assert reader.get(uri) in bodies
+    finally:
+        stop.set()
+        thread.join()
+    assert [p.name for p in (tmp_path / "p" / "t").iterdir()] == ["o.input.json.zst"]

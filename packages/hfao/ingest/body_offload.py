@@ -11,6 +11,8 @@ the Docker/K8s shapes will plug in S3/R2/HF Bucket stores later.
 
 from __future__ import annotations
 
+import os
+import uuid
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -72,7 +74,14 @@ class LocalBodyStore:
         # A codec per call: zstandard objects crash the process when two threads
         # share one, and the event loop and the message merger share this store.
         data = zstandard.ZstdCompressor(level=self._level).compress(body.encode("utf-8"))
-        path.write_bytes(data)
+        # Renamed into place: a merge rewrites a body others may be reading (Q-23).
+        tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return f"file://{path.resolve().as_posix()}"
 
     def get(self, uri: str) -> str:
