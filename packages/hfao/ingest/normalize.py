@@ -36,13 +36,31 @@ from hfao.schema.scores import Score
 #
 # Seeded with microseconds since the epoch (~1.8e15, fits BIGINT/UInt64) so
 # versions also keep increasing across process restarts.
-_EVENT_VERSION = itertools.count(time.time_ns() // 1_000)
+#
+# Versions are multiples of EVENT_VERSION_STEP. The gap leaves room to rewrite a
+# stored row (§16 Q-23) with a version above its own yet below that of any newer
+# copy of the span, which may already be waiting in the ingest buffer.
+EVENT_VERSION_STEP = 16
+_EVENT_VERSION = itertools.count(
+    time.time_ns() // 1_000 // EVENT_VERSION_STEP * EVENT_VERSION_STEP,
+    EVENT_VERSION_STEP,
+)
 _EVENT_VERSION_LOCK = threading.Lock()
 
 
 def _next_event_version() -> int:
     with _EVENT_VERSION_LOCK:
         return next(_EVENT_VERSION)
+
+
+def rewrite_version(stored: int) -> int:
+    """The version for a rewrite of the row stored at version ``stored``.
+
+    Never reaches the next multiple of the step: once a row was rewritten that
+    often, further rewrites replace it in place.
+    """
+    bumped = stored + 1
+    return bumped if bumped % EVENT_VERSION_STEP else stored
 
 _ScoreSource = Literal["ANNOTATION", "LLM_JUDGE", "HEURISTIC", "EXTERNAL"]
 _SCORE_SOURCES: frozenset[str] = frozenset(
@@ -730,4 +748,4 @@ def _from_generic(span: Span, common: dict[str, Any]) -> Observation:
     )
 
 
-__all__ = ["normalize", "normalize_scores", "Span", "SpanEvent"]
+__all__ = ["normalize", "normalize_scores", "rewrite_version", "Span", "SpanEvent"]

@@ -69,11 +69,13 @@ def parse_log_spans(body: bytes, content_type: str) -> list[Span]:
                 if not name or not name.startswith("gen_ai."):
                     continue
                 ts = datetime.fromtimestamp(
-                    lr.time_unix_nano / _NS_PER_S, tz=timezone.utc
+                    (lr.time_unix_nano or lr.observed_time_unix_nano) / _NS_PER_S,
+                    tz=timezone.utc,
                 )
                 attrs = _kv_to_dict(lr.attributes)
-                if lr.body.string_value:
-                    attrs.setdefault("body", lr.body.string_value)
+                body_value = _any_value_to_python(lr.body)
+                if body_value not in (None, ""):
+                    attrs.setdefault("body", body_value)
                 out.append(
                     Span(
                         trace_id=lr.trace_id.hex(),

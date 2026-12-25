@@ -99,6 +99,10 @@ class BodyOffloader:
         self._store = store
         self._threshold = threshold_bytes
 
+    def load(self, ref: str) -> str:
+        """Read back a body that :meth:`offload` stored."""
+        return self._store.get(ref)
+
     def offload(self, obs: Observation) -> Observation:
         input_val = obs.input
         output_val = obs.output

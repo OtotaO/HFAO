@@ -1090,13 +1090,13 @@ def test_log_score_without_trace_id_rejected(
     assert scores == []
 
 
-def test_log_message_record_not_merged_is_logged(
+def test_log_record_outside_q23_is_logged(
     ingest_client: tuple[TestClient, MemoryBuffer],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     client, buffer = ingest_client
     with caplog.at_level(logging.WARNING, logger="hfao.ingest.server"):
-        r = _post_logs(client, _logs_request(event_name="gen_ai.user.message"))
+        r = _post_logs(client, _logs_request(event_name="gen_ai.system.message"))
     assert r.status_code == 200
     assert "not merged" in caplog.text
     _, scores = _drain_all(buffer)

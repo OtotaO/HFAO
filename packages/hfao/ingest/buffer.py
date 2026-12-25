@@ -11,6 +11,9 @@ the storage flush loop (readers) with a bounded buffer:
   group, with a unique consumer name per process, so multiple writers can
   drain the same stream without duplication.
 
+Message log records (§16 Q-23) wait for their parent observation in a queue of
+their own (in Redis: the ``hfao:messages`` stream), so they never hold up spans.
+
 Both buffers round-trip through msgspec msgpack for compactness. The DLQ
 is part of the buffer so a failing writer can persist its batch without
 waking a separate service.
@@ -31,6 +34,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import msgspec
 
+from hfao.ingest.messages import MessageEvent
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
@@ -49,14 +53,24 @@ _BACKPRESSURE_PCT = 0.8
 _CLAIM_MIN_IDLE_MS = 5 * 60 * 1000
 _CLAIM_INTERVAL_S = 30.0
 
+_DLQ_STREAM = "hfao:dlq"
+_MESSAGES_PER_TAKE = 10_000
+
+
+def _no_messages() -> list[MessageEvent]:
+    return []
+
 
 class _Batch(msgspec.Struct, frozen=True, kw_only=True):
     observations: list[Observation]
     scores: list[Score]
+    # Only in dead letters; payloads written before Q-23 have no such field.
+    messages: list[MessageEvent] = msgspec.field(default_factory=_no_messages)
 
 
 _ENCODER = msgspec.msgpack.Encoder()
 _DECODER = msgspec.msgpack.Decoder(_Batch)
+_MESSAGE_DECODER = msgspec.msgpack.Decoder(MessageEvent)
 
 
 def _encode_chunks(
@@ -91,6 +105,11 @@ def _encode_chunks(
 
 @runtime_checkable
 class IngestBuffer(Protocol):
+    @property
+    def durable(self) -> bool:
+        """Whether unacknowledged messages outlive this process."""
+        ...
+
     def near_full(self) -> bool: ...
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None: ...
@@ -102,8 +121,21 @@ class IngestBuffer(Protocol):
         dead-lettered. Until then a durable buffer keeps it recoverable."""
         ...
 
+    def put_messages(self, messages: list[MessageEvent]) -> None: ...
+
+    def take_messages(self) -> list[tuple[object, MessageEvent]]:
+        """Messages not handed out yet, each with its token; never blocks."""
+        ...
+
+    def ack_messages(self, tokens: list[object]) -> None:
+        """Forget messages that were merged or dead-lettered."""
+        ...
+
     def put_dlq(
-        self, observations: Iterable[Observation], scores: Iterable[Score]
+        self,
+        observations: Iterable[Observation],
+        scores: Iterable[Score],
+        messages: Iterable[MessageEvent] = (),
     ) -> None: ...
 
     @property
@@ -118,22 +150,27 @@ class MemoryBuffer:
     without it they are kept in memory (used by tests).
     """
 
+    durable = False
+
     def __init__(self, capacity: int = 100_000, *, dlq_dir: Path | None = None) -> None:
         # ``capacity`` counts queued items (observations + scores); the
         # 429 gate in ``near_full`` is what bounds memory (§7.3).
         self._capacity = capacity
         self._queue: deque[tuple[bytes, int]] = deque()
         self._queued_items = 0
+        self._messages: list[MessageEvent] = []
+        self._messages_held = 0  # taken, not acknowledged
         self._cond = threading.Condition()
         self._dlq_lock = threading.Lock()
         self._dlq_dir = dlq_dir
         self._dlq_obs: list[Observation] = []
         self._dlq_scores: list[Score] = []
+        self._dlq_messages: list[MessageEvent] = []
         self._dlq_file_rows = 0
 
     def near_full(self) -> bool:
         with self._cond:
-            queued = self._queued_items
+            queued = self._queued_items + len(self._messages) + self._messages_held
         return queued / max(self._capacity, 1) >= _BACKPRESSURE_PCT
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
@@ -183,18 +220,37 @@ class MemoryBuffer:
     def commit(self) -> None:
         """No-op: an in-process batch is lost with the process either way."""
 
+    def put_messages(self, messages: list[MessageEvent]) -> None:
+        with self._cond:
+            self._messages.extend(messages)
+
+    def take_messages(self) -> list[tuple[object, MessageEvent]]:
+        with self._cond:
+            taken, self._messages = self._messages, []
+            self._messages_held += len(taken)
+        return [(None, m) for m in taken]
+
+    def ack_messages(self, tokens: list[object]) -> None:
+        with self._cond:
+            self._messages_held -= len(tokens)
+
     def put_dlq(
-        self, observations: Iterable[Observation], scores: Iterable[Score]
+        self,
+        observations: Iterable[Observation],
+        scores: Iterable[Score],
+        messages: Iterable[MessageEvent] = (),
     ) -> None:
         obs_list = list(observations)
         scs_list = list(scores)
-        if not obs_list and not scs_list:
+        msg_list = list(messages)
+        if not obs_list and not scs_list and not msg_list:
             return
         with self._dlq_lock:
             if self._dlq_dir is not None:
                 try:
-                    _write_dlq_file(self._dlq_dir, obs_list, scs_list)
-                    self._dlq_file_rows += len(obs_list) + len(scs_list)
+                    batch = _Batch(observations=obs_list, scores=scs_list, messages=msg_list)
+                    _write_dlq_file(self._dlq_dir, _ENCODER.encode(batch))
+                    self._dlq_file_rows += len(obs_list) + len(scs_list) + len(msg_list)
                     return
                 except OSError:
                     log.exception(
@@ -203,17 +259,18 @@ class MemoryBuffer:
                     )
             self._dlq_obs.extend(obs_list)
             self._dlq_scores.extend(scs_list)
+            self._dlq_messages.extend(msg_list)
 
     @property
     def dlq_size(self) -> int:
         with self._dlq_lock:
-            return len(self._dlq_obs) + len(self._dlq_scores) + self._dlq_file_rows
+            in_memory = len(self._dlq_obs) + len(self._dlq_scores) + len(self._dlq_messages)
+            return in_memory + self._dlq_file_rows
 
 
-def _write_dlq_file(dlq_dir: Path, obs: list[Observation], scs: list[Score]) -> None:
+def _write_dlq_file(dlq_dir: Path, payload: bytes) -> None:
     """Atomically write one dead-letter batch (same msgpack payload as Redis)."""
     dlq_dir.mkdir(parents=True, exist_ok=True)
-    payload = _ENCODER.encode(_Batch(observations=obs, scores=scs))
     name = f"{time.time_ns()}-{uuid.uuid4().hex}.msgpack"
     tmp = dlq_dir / f".{name}.tmp"
     tmp.write_bytes(payload)
@@ -237,12 +294,15 @@ class RedisBuffer:
     ``XAUTOCLAIM`` once idle for ``_CLAIM_MIN_IDLE_MS``.
     """
 
+    durable = True
+
     def __init__(
         self,
         redis_url: str,
         *,
         stream: str = "hfao:ingest",
-        dlq_stream: str = "hfao:dlq",
+        dlq_stream: str = _DLQ_STREAM,
+        message_stream: str = "hfao:messages",
         group: str = "hfao-writers",
         consumer: str | None = None,
         max_len: int = 1_000_000,
@@ -253,26 +313,28 @@ class RedisBuffer:
         self._client = redis_any.Redis.from_url(redis_url, decode_responses=False)
         self._stream = stream
         self._dlq_stream = dlq_stream
+        self._message_stream = message_stream
         self._group = group
         self._consumer = consumer or _unique_consumer_name()
         self._max_len = max_len
         self._next_claim = 0.0
+        self._next_message_claim = 0.0
         self._inflight: list[bytes] = []
-        self._ensure_group()
+        self._ensure_group(self._stream)
+        self._ensure_group(self._message_stream)
 
-    def _ensure_group(self) -> None:
+    def _ensure_group(self, stream: str) -> None:
         try:
-            self._client.xgroup_create(
-                self._stream, self._group, id="$", mkstream=True
-            )
+            self._client.xgroup_create(stream, self._group, id="$", mkstream=True)
         except Exception as e:  # noqa: BLE001
             if "BUSYGROUP" not in str(e):
                 raise
 
     def near_full(self) -> bool:
         pending: Any = self._client.xlen(self._stream)
+        messages: Any = self._client.xlen(self._message_stream)
         try:
-            depth = int(pending)
+            depth = int(pending) + int(messages)
         except (TypeError, ValueError):
             return False
         return depth / max(self._max_len, 1) >= _BACKPRESSURE_PCT
@@ -349,7 +411,7 @@ class RedisBuffer:
                 # Undecodable (corrupt, or schema drift across a rolling
                 # upgrade): park the raw payload in the DLQ and ack it so it
                 # cannot block every later drain (§7.2).
-                self._dead_letter_raw(entry_id, raw, e)
+                self._dead_letter_raw(self._stream, entry_id, raw, e)
                 continue
             n = len(b.observations) + len(b.scores)
             if count and (
@@ -371,7 +433,46 @@ class RedisBuffer:
             self._client.xack(self._stream, self._group, *ids)
             self._client.xdel(self._stream, *ids)
 
-    def _dead_letter_raw(self, entry_id: bytes, raw: Any, err: Exception) -> None:
+    def put_messages(self, messages: list[MessageEvent]) -> None:
+        if not messages:
+            return
+        pipe: Any = self._client.pipeline(transaction=False)
+        for m in messages:
+            pipe.xadd(self._message_stream, {"payload": _ENCODER.encode(m)})
+        pipe.execute()
+
+    def take_messages(self) -> list[tuple[object, MessageEvent]]:
+        """New messages, plus those a dead consumer left pending.
+
+        A taken message stays pending in the stream until it is acknowledged.
+        """
+        entries: list[Any] = []
+        now = time.monotonic()
+        if now >= self._next_message_claim:
+            self._next_message_claim = now + _CLAIM_INTERVAL_S
+            entries.extend(self._reclaim(self._message_stream))
+        resp: Any = self._client.xreadgroup(
+            self._group, self._consumer, {self._message_stream: ">"}, count=_MESSAGES_PER_TAKE
+        )
+        for stream_entry in list(resp or []):
+            entries.extend(stream_entry[1])
+        out: list[tuple[object, MessageEvent]] = []
+        for entry in entries:
+            entry_id: bytes = entry[0]
+            fields: Any = entry[1] or {}
+            raw: Any = fields.get(b"payload") or b""
+            try:
+                out.append((entry_id, _MESSAGE_DECODER.decode(raw)))
+            except (msgspec.DecodeError, msgspec.ValidationError) as e:
+                self._dead_letter_raw(self._message_stream, entry_id, raw, e)
+        return out
+
+    def ack_messages(self, tokens: list[object]) -> None:
+        if tokens:
+            self._client.xack(self._message_stream, self._group, *tokens)
+            self._client.xdel(self._message_stream, *tokens)
+
+    def _dead_letter_raw(self, stream: str, entry_id: bytes, raw: Any, err: Exception) -> None:
         log.error(
             "undecodable ingest entry %r moved to %s: %s",
             entry_id,
@@ -382,8 +483,8 @@ class RedisBuffer:
             self._dlq_stream,
             {"payload": raw, "error": str(err)[:1024], "source_id": entry_id},
         )
-        self._client.xack(self._stream, self._group, entry_id)
-        self._client.xdel(self._stream, entry_id)
+        self._client.xack(stream, self._group, entry_id)
+        self._client.xdel(stream, entry_id)
 
     def _maybe_reclaim(self) -> None:
         """Claim entries a dead consumer left pending.
@@ -397,11 +498,16 @@ class RedisBuffer:
         if now < self._next_claim:
             return
         self._next_claim = now + _CLAIM_INTERVAL_S
+        self._reclaim(self._stream)
+
+    def _reclaim(self, stream: str) -> list[Any]:
+        """Take over ``stream`` entries idle for too long, and return them."""
+        claimed: list[Any] = []
         start_cursor: Any = "0-0"
         cursor: Any = start_cursor
         while True:
             resp: Any = self._client.xautoclaim(
-                self._stream,
+                stream,
                 self._group,
                 self._consumer,
                 _CLAIM_MIN_IDLE_MS,
@@ -414,18 +520,24 @@ class RedisBuffer:
             if not parts:
                 break
             cursor = parts[0]
+            claimed.extend(parts[1])
             if cursor in (b"0-0", "0-0") or cursor == start_cursor:
                 break
+        return claimed
 
     def put_dlq(
-        self, observations: Iterable[Observation], scores: Iterable[Score]
+        self,
+        observations: Iterable[Observation],
+        scores: Iterable[Score],
+        messages: Iterable[MessageEvent] = (),
     ) -> None:
         obs_list = list(observations)
         scs_list = list(scores)
-        if not obs_list and not scs_list:
+        msg_list = list(messages)
+        if not obs_list and not scs_list and not msg_list:
             return
         payload = _ENCODER.encode(
-            _Batch(observations=obs_list, scores=scs_list)
+            _Batch(observations=obs_list, scores=scs_list, messages=msg_list)
         )
         self._client.xadd(self._dlq_stream, {"payload": payload})
 

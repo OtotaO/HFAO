@@ -40,6 +40,12 @@ from starlette.routing import Route
 from hfao.config import HFAOConfig
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import IngestBuffer, make_buffer
+from hfao.ingest.messages import (
+    MESSAGE_EVENTS,
+    MessageEvent,
+    MessageMerger,
+    message_body,
+)
 from hfao.ingest.normalize import normalize, normalize_scores
 from hfao.ingest.otlp_http import parse_log_spans, parse_traces
 from hfao.ingest.prices import PriceTable, load_prices
@@ -164,7 +170,6 @@ def create_app(
         LocalBodyStore(config.bodies_path),
         threshold_bytes=config.body_offload_threshold_bytes,
     )
-
     metrics = _Metrics(config.project)
 
     async def health(_: Request) -> Response:
@@ -193,16 +198,22 @@ def create_app(
 
     async def v1_logs(request: Request) -> Response:
         return await guarded(
-            _handle_logs(
-                request, backend=backend, buffer=buffer, config=config, redactor=redactor
-            )
+            _handle_logs(request, buffer=buffer, config=config, redactor=redactor)
         )
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        yield
-        if on_shutdown is not None:
-            on_shutdown()
+        merger = MessageMerger(backend, buffer, body_offloader)
+        merger.start()
+        try:
+            yield
+        finally:
+            try:
+                if on_shutdown is not None:
+                    on_shutdown()
+            finally:
+                # After the span writer: the last merge attempt needs its rows.
+                merger.stop()
 
     return Starlette(
         debug=False,
@@ -362,12 +373,10 @@ async def _handle_traces(
 async def _handle_logs(
     request: Request,
     *,
-    backend: StorageBackend,
     buffer: IngestBuffer,
     config: HFAOConfig,
     redactor: Redactor,
 ) -> Response:
-    _ = backend  # reserved: log-to-score merging will hit backend directly
     if buffer.near_full():
         return _too_busy()
     body = await _read_body(request, config.ingest_max_body_bytes)
@@ -383,42 +392,59 @@ async def _handle_logs(
     # own trace/span ids and resource attributes, so project resolution
     # matches /v1/traces (resource → record → server default).
     scores: list[Score] = []
-    rejected = 0
+    messages: list[MessageEvent] = []
+    invalid = 0
     unmerged = 0
     for synthetic in records:
-        if synthetic.name != "gen_ai.evaluation.result":
-            # §5.1 message events (gen_ai.user.message, ...) are not merged
-            # into their parent observation yet (SPEC §16 Q-23 pending).
+        is_message = synthetic.name in MESSAGE_EVENTS
+        if not is_message and synthetic.name != "gen_ai.evaluation.result":
             unmerged += 1
             continue
         if not synthetic.trace_id.strip("0") or not synthetic.span_id.strip("0"):
-            # A score with no trace id is unreachable through
-            # get_scores(project_id, trace_id); do not store it.
-            rejected += 1
+            # Nothing can find a score without a trace id, and a message
+            # without ids has no parent; do not store them.
+            invalid += 1
             continue
         try:
-            scores.extend(
-                redactor.redact_score(s)
-                for s in normalize_scores(synthetic, default_project_id=config.project)
-            )
+            if is_message:
+                [obs] = normalize(synthetic, default_project_id=config.project)
+                body_json = message_body(synthetic.name, synthetic.attributes)
+                messages.append(
+                    MessageEvent(
+                        project_id=obs.project_id,
+                        trace_id=obs.trace_id,
+                        observation_id=obs.observation_id,
+                        name=synthetic.name,
+                        timestamp=synthetic.start_time,
+                        message=redactor.redact_text(body_json),
+                    )
+                )
+            else:
+                scores.extend(
+                    redactor.redact_score(s)
+                    for s in normalize_scores(synthetic, default_project_id=config.project)
+                )
         except Exception:  # noqa: BLE001
             log.exception("dropping log record that failed ingest processing")
-            rejected += 1
+            invalid += 1
     if unmerged:
         log.warning(
-            "/v1/logs: %d gen_ai message record(s) acknowledged but not merged "
-            "into their parent observation (SPEC §16 Q-23)",
+            "/v1/logs: %d gen_ai record(s) acknowledged but not merged into their "
+            "parent observation: SPEC §16 Q-23 covers user, tool and assistant "
+            "messages and choices only",
             unmerged,
         )
+    # No await between here and the puts.
     if buffer.near_full():
         return _too_busy()
     buffer.put([], scores)
+    buffer.put_messages(messages)
     resp = logs_service_pb2.ExportLogsServiceResponse()
-    if rejected:
-        resp.partial_success.rejected_log_records = rejected
+    if invalid:
+        resp.partial_success.rejected_log_records = invalid
         resp.partial_success.error_message = (
-            f"{rejected} log record(s) rejected: gen_ai.evaluation.result "
-            "needs a trace_id and span_id (or failed processing; see server log)"
+            f"{invalid} log record(s) rejected: gen_ai records need a trace_id and "
+            "span_id (or failed processing; see server log)"
         )
     return _otlp_response(resp, content_type)
 
