@@ -146,7 +146,11 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     def search_traces(
         project: str, query: str, limit: int = 25
     ) -> list[dict[str, Any]]:
-        """Keyword search over trace input/output bodies and span names."""
+        """Keyword search over trace input/output bodies and span names.
+
+        Case-insensitive literal substring match on the whole query; ``%``
+        and ``_`` are not wildcards. There is no semantic search.
+        """
         authorize_project_permission(control, project, _READ)
         _check_limit(limit)
         return backend.search_traces_text(project, query, limit=limit)

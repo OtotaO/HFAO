@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib
 import json
+import os
 import socket
 import sqlite3
 import ssl
@@ -25,6 +26,9 @@ from hfao.compute.monitor import MonitorEngine, MonitorWorker, create_monitor, h
 from hfao.compute.routing import InsightRouter
 from hfao.config import HFAOConfig
 from hfao.mcp_server.server import build_asgi_app
+from hfao.schema.events import Observation
+from hfao.storage import StorageBackend
+from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
 
@@ -505,3 +509,55 @@ def test_mcp_tool_descriptions_state_eval_requests_and_keyword_search() -> None:
         tools = _run(describe(url))
     assert "``runtime_url`` makes the server send" in tools["run_eval"]
     assert "caller-chosen host" in tools["run_eval"]
+    assert tools["search_traces"].startswith("Keyword search")
+    assert "no semantic search" in tools["search_traces"]
+
+
+# --------------------------------------------------------------------------- #
+# Q-36: keyword search is literal on both backends
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(params=["duckdb", "clickhouse"])
+def search_backend(request: pytest.FixtureRequest) -> Iterator[StorageBackend]:
+    if request.param == "duckdb":
+        b: StorageBackend = DuckDBBackend(":memory:")
+    else:
+        dsn = os.environ.get("HFAO_TEST_CLICKHOUSE_DSN")
+        if not dsn:
+            pytest.skip("HFAO_TEST_CLICKHOUSE_DSN not set")
+        b = ClickHouseBackend(dsn)
+    b.init_schema()
+    yield b
+    b.close()
+
+
+def test_mcp_search_matches_wildcards_literally(search_backend: StorageBackend) -> None:
+    env = Env()
+    now = dt.datetime.now(dt.timezone.utc)
+    bodies = {"plain": "Hello", "percent": "50% off", "under": "a_b", "slash": "c:\\path"}
+    # The control plane mints a fresh project id, so shared live data is not hit.
+    search_backend.write_events(
+        [
+            Observation(
+                project_id=env.project_a, trace_id=trace_id, observation_id="o", name="s",
+                type="GENERATION", start_time=now, end_time=now, duration_ms=0,
+                ingested_at=now, input=body, event_version=1,
+            )
+            for trace_id, body in bodies.items()
+        ]
+    )
+    with _running(build_asgi_app(HFAOConfig(), search_backend, env.control)) as url:
+
+        async def search(query: str) -> set[str]:
+            async with _client(url, env.key_a) as client:
+                result = await client.call_tool(
+                    "search_traces", {"project": env.project_a, "query": query}
+                )
+            return {row["trace_id"] for row in (result.structured_content or {})["result"]}
+
+        assert _run(search("%")) == {"percent"}
+        assert _run(search("_")) == {"under"}
+        assert _run(search("\\")) == {"slash"}
+        assert _run(search("a%b")) == set()
+        assert _run(search("hello")) == {"plain"}

@@ -45,7 +45,7 @@ Return a trace's observations + scores + causal edges.
 
 ### `search_traces`
 
-Keyword search over trace input/output bodies and span names.
+Keyword search over trace input/output bodies and span names. Case-insensitive literal substring match on the whole query; ``%`` and ``_`` are not wildcards. There is no semantic search.
 
 | Parameter | Type | Required | Default |
 | :-- | :-- | :-- | :-- |
