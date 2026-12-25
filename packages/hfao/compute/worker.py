@@ -246,9 +246,8 @@ class ProjectRegistrar(PeriodicWorker):
                 return
             try:
                 self._control.ensure_project(project_id)
-            except Exception as e:  # noqa: BLE001 — the other projects still count
-                # Raises if the control plane itself is the problem.
-                self._control.project_ids()
+            except ValueError as e:
+                # Any other error is the control plane's: the next tick tries again.
                 self._refused.add(project_id)
                 log.warning("cannot register project %.100r: %s", project_id, e)
             else:

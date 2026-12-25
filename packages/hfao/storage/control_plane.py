@@ -584,21 +584,32 @@ class ControlPlane:
         Events store the project id as a free string, so a project can hold
         traces before the control plane knows it; monitors, insights and
         datasets need the row. Safe to call from several processes at once.
+        Raises ``ValueError`` if, and only if, the id itself cannot be stored.
         """
         with self._lock:
             if project_id in self.project_ids():
                 return
-            with self._write_transaction():
-                if project_id in self.project_ids():
-                    return
-                ws = self._default_workspace()
-                taken = {p["slug"] for p in self.list_projects(ws["id"])}
-                self.create_project_with_id(
-                    project_id=project_id,
-                    workspace_id=ws["id"],
-                    slug=project_id if project_id not in taken else _new_id("proj"),
-                    name=project_id,
-                )
+            try:
+                self._add_project(project_id)
+            except Exception as e:
+                # Postgres: class 22 is about the value, 54000 about its length.
+                state = str(getattr(e, "sqlstate", None) or "")
+                if state.startswith("22") or state == "54000":
+                    raise ValueError(f"this project id cannot be stored: {e}") from e
+                raise
+
+    def _add_project(self, project_id: str) -> None:
+        with self._write_transaction():
+            if project_id in self.project_ids():
+                return
+            ws = self._default_workspace()
+            taken = {p["slug"] for p in self.list_projects(ws["id"])}
+            self.create_project_with_id(
+                project_id=project_id,
+                workspace_id=ws["id"],
+                slug=project_id if project_id not in taken else _new_id("proj"),
+                name=project_id,
+            )
 
     def get_project(self, project_id: str) -> dict[str, Any]:
         with self._lock:
