@@ -29,7 +29,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
@@ -364,6 +364,7 @@ def ingest_replay_dlq() -> None:
         redis_merge_lock,
         replay_dead_letter,
     )
+    from hfao.ingest.messages import no_lock
     from hfao.ingest.server import store_batch
     from hfao.storage.duckdb_backend import DuckDBFileLockedError
 
@@ -374,7 +375,7 @@ def ingest_replay_dlq() -> None:
         threshold_bytes=cfg.body_offload_threshold_bytes,
     )
     # The ingest workers may be merging messages into the same spans.
-    merge_lock = partial(redis_merge_lock, cfg.redis_url) if cfg.redis_url else nullcontext
+    merge_lock = partial(redis_merge_lock, cfg.redis_url) if cfg.redis_url else no_lock
     stored = failed = unreadable = 0
     try:
         with _open_backend(cfg) as backend:

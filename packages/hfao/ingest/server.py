@@ -29,7 +29,6 @@ import threading
 import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -55,6 +54,7 @@ from hfao.ingest.messages import (
     MessageEvent,
     MessageMerger,
     message_body,
+    no_lock,
     store_messages,
     write_observations,
 )
@@ -607,7 +607,7 @@ def store_batch(
     backend: StorageBackend,
     offloader: BodyOffloader,
     rows: Rows,
-    merge_lock: MergeLock = nullcontext,
+    merge_lock: MergeLock = no_lock,
 ) -> Rows:
     """Store a dead-lettered batch; returns the rows that still cannot be stored.
 

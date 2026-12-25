@@ -30,7 +30,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -38,7 +38,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 import msgspec
 
-from hfao.ingest.messages import MessageEvent
+from hfao.ingest.messages import MessageEvent, StillHeld
 from hfao.schema.events import Observation
 from hfao.schema.scores import Score
 
@@ -67,7 +67,8 @@ _MESSAGES_MAX_BYTES = 256 * 1024 * 1024
 _MESSAGE_OVERHEAD_BYTES = 500
 
 # Workers sharing Redis merge messages into stored rows one group at a time.
-# The lock outlives a dead worker by its lifetime, far above a group's duration.
+# A worker extends the lock while it is at work, however long the storage backend
+# takes; the lock outlives a dead worker by its lifetime.
 _MESSAGE_STREAM = "hfao:messages"
 _MERGE_LOCK_LIFETIME_S = 60.0
 _MERGE_LOCK_WAIT_S = 30.0
@@ -134,11 +135,11 @@ class IngestBuffer(Protocol):
         """The same for the messages waiting for their parent."""
         ...
 
-    def merge_lock(self) -> AbstractContextManager[None]:
+    def merge_lock(self) -> AbstractContextManager[StillHeld]:
         """Held while rows with merged messages are read and rewritten.
 
         Shared by every process that uses this buffer. Raises an ``OSError``
-        when it cannot be had.
+        when it cannot be had. Yields a check to call before each write.
         """
         ...
 
@@ -217,7 +218,7 @@ class MemoryBuffer:
         fill = max(count / max(self._capacity, 1), size / _MESSAGES_MAX_BYTES)
         return fill >= _BACKPRESSURE_PCT
 
-    def merge_lock(self) -> AbstractContextManager[None]:
+    def merge_lock(self) -> AbstractContextManager[StillHeld]:
         return _held(self._merge_lock)
 
     def put(self, observations: list[Observation], scores: list[Score]) -> None:
@@ -342,9 +343,9 @@ def _message_size(m: MessageEvent) -> int:
 
 
 @contextmanager
-def _held(lock: threading.Lock) -> Iterator[None]:
+def _held(lock: threading.Lock) -> Iterator[StillHeld]:
     with lock:
-        yield
+        yield lambda: None
 
 
 def _write_dlq_file(dlq_dir: Path, payload: bytes) -> None:
@@ -433,7 +434,7 @@ class RedisBuffer:
     def messages_near_full(self) -> bool:
         return self._over_limit(self._message_stream)
 
-    def merge_lock(self) -> AbstractContextManager[None]:
+    def merge_lock(self) -> AbstractContextManager[StillHeld]:
         return _redis_merge_lock(self._client, self._message_stream)
 
     def _over_limit(self, stream: str) -> bool:
@@ -665,7 +666,7 @@ class RedisBuffer:
 
 
 @contextmanager
-def _redis_merge_lock(client: Any, stream: str) -> Iterator[None]:
+def _redis_merge_lock(client: Any, stream: str) -> Iterator[StillHeld]:
     import redis  # noqa: PLC0415
 
     errors: Any = redis.RedisError
@@ -674,6 +675,7 @@ def _redis_merge_lock(client: Any, stream: str) -> Iterator[None]:
         timeout=_MERGE_LOCK_LIFETIME_S,
         blocking_timeout=_MERGE_LOCK_WAIT_S,
         sleep=0.01,
+        thread_local=False,  # it is extended from a thread of its own
     )
     try:
         acquired = lock.acquire()
@@ -681,9 +683,25 @@ def _redis_merge_lock(client: Any, stream: str) -> Iterator[None]:
         raise ConnectionError(f"cannot take the message merge lock: {e}") from e
     if not acquired:
         raise TimeoutError("the message merge lock is taken")
+
+    def still_held() -> None:
+        try:
+            lock.reacquire()
+        except errors as e:
+            raise ConnectionError(f"message merge lock lost: {e}") from e
+
+    done = threading.Event()
+
+    def extend() -> None:
+        while not done.wait(_MERGE_LOCK_LIFETIME_S / 4):
+            with suppress(ConnectionError):  # the check before the write reports it
+                still_held()
+
+    threading.Thread(target=extend, name="hfao-merge-lock", daemon=True).start()
     try:
-        yield
+        yield still_held
     finally:
+        done.set()
         try:
             lock.release()
         except errors as e:
@@ -691,15 +709,15 @@ def _redis_merge_lock(client: Any, stream: str) -> Iterator[None]:
 
 
 @contextmanager
-def redis_merge_lock(redis_url: str, *, stream: str = _MESSAGE_STREAM) -> Iterator[None]:
+def redis_merge_lock(redis_url: str, *, stream: str = _MESSAGE_STREAM) -> Iterator[StillHeld]:
     """:meth:`IngestBuffer.merge_lock` of the workers behind ``redis_url``."""
     import redis  # noqa: PLC0415
 
     redis_any: Any = redis
     client: Any = redis_any.Redis.from_url(redis_url)
     try:
-        with _redis_merge_lock(client, stream):
-            yield
+        with _redis_merge_lock(client, stream) as still_held:
+            yield still_held
     finally:
         client.close()
 

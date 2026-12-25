@@ -22,8 +22,8 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -62,7 +62,16 @@ MESSAGE_EVENTS = frozenset((*_INPUT_EVENTS, *_OUTPUT_EVENTS))
 MergeResult = Literal["stored", "written", "failed"]
 
 
-MergeLock = Callable[[], AbstractContextManager[None]]
+# Raises a ``ConnectionError`` when the lock was lost, which can happen to a
+# process that hangs. Called before every write that the lock protects.
+StillHeld = Callable[[], None]
+MergeLock = Callable[[], AbstractContextManager[StillHeld]]
+
+
+@contextmanager
+def no_lock() -> Iterator[StillHeld]:
+    """The :data:`MergeLock` of a process that is the only one to merge."""
+    yield lambda: None
 
 
 class _NewerCopyPendingError(Exception):
@@ -158,7 +167,7 @@ def store_messages(
     backend: StorageBackend,
     offloader: BodyOffloader,
     events: list[MessageEvent],
-    merge_lock: MergeLock = nullcontext,
+    merge_lock: MergeLock = no_lock,
 ) -> list[MergeResult]:
     """One merge attempt; the result for each event, in order. Never raises.
 
@@ -169,8 +178,8 @@ def store_messages(
     for i, e in enumerate(events):
         by_parent.setdefault(_parent_key(e), []).append(i)
     try:
-        with merge_lock():
-            _merge_group(backend, offloader, events, by_parent, results)
+        with merge_lock() as still_held:
+            _merge_group(backend, offloader, events, by_parent, results, still_held)
     except Exception as e:  # noqa: BLE001 — drivers raise anything
         log.warning("cannot merge %d message(s) now: %s", len(events), e)
     return results
@@ -182,6 +191,7 @@ def _merge_group(
     events: list[MessageEvent],
     by_parent: dict[tuple[str, str, str], list[int]],
     results: list[MergeResult],
+    still_held: StillHeld,
 ) -> None:
     rewritten: list[Observation] = []
     members: list[list[int]] = []
@@ -201,10 +211,12 @@ def _merge_group(
             rewritten.append(merged)
             members.append(idxs)
 
+    def write(rows: list[Observation]) -> None:
+        still_held()
+        backend.write_events(rows)
+
     deadline = time.monotonic() + _SPLIT_TIME_S
-    refused = {
-        id(o) for o in store_rows(backend.write_events, rewritten, deadline=lambda: deadline)
-    }
+    refused = {id(o) for o in store_rows(write, rewritten, deadline=lambda: deadline)}
     for obs, idxs in zip(rewritten, members, strict=True):
         if id(obs) not in refused:
             for i in idxs:
@@ -228,11 +240,13 @@ def write_observations(
         backend.write_events(fresh)
     if not again:
         return
-    with merge_lock():
+    with merge_lock() as still_held:
         stored: dict[tuple[str, str, str], list[Observation]] = {}
         for row in _lookup(backend, again):
             stored.setdefault(_key(row), []).append(row)
-        backend.write_events([_with_messages_of(o, stored.get(_key(o), [])) for o in again])
+        rows = [_with_messages_of(o, stored.get(_key(o), [])) for o in again]
+        still_held()
+        backend.write_events(rows)
 
 
 def _lookup(backend: StorageBackend, observations: list[Observation]) -> list[Observation]:
@@ -472,8 +486,10 @@ __all__ = [
     "MergeLock",
     "MessageEvent",
     "MessageMerger",
+    "StillHeld",
     "merge_events",
     "message_body",
+    "no_lock",
     "store_messages",
     "write_observations",
 ]

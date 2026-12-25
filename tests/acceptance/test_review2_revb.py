@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
@@ -11,11 +13,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import hfao.ingest.buffer as buffer_mod
 import msgspec
 import pytest
 from hfao.ingest.body_offload import BodyOffloader, LocalBodyStore
 from hfao.ingest.buffer import RedisBuffer
-from hfao.ingest.messages import MessageEvent
+from hfao.ingest.messages import MessageEvent, store_messages
 from hfao.ingest.server import store_batch
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
@@ -52,10 +55,10 @@ def _message(project: str, text: str = "hi", *, i: int = 1, second: int = 0) -> 
     )
 
 
-def _contents(obs: Observation, store: LocalBodyStore | None = None) -> list[str]:
+def _contents(obs: Observation, offloader: BodyOffloader | None = None) -> list[str]:
     text = obs.input
-    if not text and obs.input_ref and store:
-        text = store.get(obs.input_ref)
+    if not text and obs.input_ref and offloader:
+        text = offloader.load(obs.input_ref)
     return [m["content"] for m in json.loads(text or "[]")]
 
 
@@ -170,3 +173,69 @@ def test_what_arrives_after_redis_lost_its_data_is_read(
     buf.ack_messages([token for token, _ in taken])
     assert (len(observations), len(taken)) == (1, 1)
     assert [client.xlen(s) for s in streams.values()] == [0, 0, 0]
+
+
+# --------------------------------------------------------------------------
+# Q-23 — workers that merge into the same row
+# --------------------------------------------------------------------------
+
+
+def test_a_slow_write_keeps_the_merge_lock(
+    workers: tuple[Callable[[], RedisBuffer], dict[str, str], Any],
+    offloader: BodyOffloader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(buffer_mod, "_MERGE_LOCK_LIFETIME_S", 0.4)
+    worker, _, _ = workers
+    a, b = worker(), worker()
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    db.write_events([_obs("p")])
+    real = db.write_events
+    writing = threading.Event()
+
+    def slow(events: list[Observation]) -> int:
+        if not writing.is_set():
+            writing.set()
+            time.sleep(1.2)
+        return real(events)
+
+    monkeypatch.setattr(db, "write_events", slow)
+    of_a, of_b = [_message("p", "from a")], [_message("p", "from b", second=1)]
+    thread = threading.Thread(target=store_messages, args=(db, offloader, of_a, a.merge_lock))
+    thread.start()
+    assert writing.wait(5)
+    assert store_messages(db, offloader, of_b, b.merge_lock) == ["written"]
+    thread.join()
+    [row] = db.get_observations([("p", "t1", "o1")])
+    assert _contents(row) == ["from a", "from b"]
+
+
+@pytest.mark.parametrize("size", [10])
+def test_a_worker_that_lost_the_merge_lock_writes_nothing(
+    workers: tuple[Callable[[], RedisBuffer], dict[str, str], Any],
+    offloader: BodyOffloader,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+) -> None:
+    """As after a pause of the whole process; ``size`` is inline or offloaded."""
+    worker, streams, client = workers
+    a, b = worker(), worker()
+    db = DuckDBBackend(":memory:")
+    db.init_schema()
+    db.write_events([_obs("p")])
+    real = db.get_observations
+    of_a, of_b = [_message("p", "a" * size)], [_message("p", "b" * size, second=1)]
+
+    def paused(*args: Any, **kwargs: Any) -> list[Observation]:
+        rows = real(*args, **kwargs)
+        monkeypatch.setattr(db, "get_observations", real)
+        client.delete(f"{streams['message_stream']}:lock")
+        assert store_messages(db, offloader, of_b, b.merge_lock) == ["written"]
+        return rows
+
+    monkeypatch.setattr(db, "get_observations", paused)
+    assert store_messages(db, offloader, of_a, a.merge_lock) == ["failed"]
+    [row] = db.get_observations([("p", "t1", "o1")])
+    assert _contents(row, offloader) == ["b" * size]
+    assert store_messages(db, offloader, of_a, a.merge_lock) == ["written"]
