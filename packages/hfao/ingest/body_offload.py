@@ -126,9 +126,30 @@ def _locked(directory: Path) -> Iterator[None]:
 
 def read_body(uri: str) -> str:
     """The body at a ``file://`` URI that :class:`LocalBodyStore` returned."""
+    return _read(_local_path(uri))
+
+
+def read_body_start(uri: str, max_bytes: int) -> tuple[str, bool]:
+    """The first ``max_bytes`` of a stored body, and whether that is all of it.
+
+    Decompresses no more than that, whatever the size of the body.
+    """
+    path = _local_path(uri)
+    with path.open("rb") as f, zstandard.ZstdDecompressor().stream_reader(f) as reader:
+        data = bytearray()
+        while len(data) <= max_bytes:
+            chunk = reader.read(max_bytes + 1 - len(data))
+            if not chunk:
+                return data.decode("utf-8"), True
+            data += chunk
+    # The cut can fall inside a character.
+    return data[:max_bytes].decode("utf-8", errors="ignore"), False
+
+
+def _local_path(uri: str) -> Path:
     if not uri.startswith("file://"):
         raise ValueError(f"LocalBodyStore cannot read non-file URI: {uri}")
-    return _read(Path(uri.removeprefix("file://")))
+    return Path(uri.removeprefix("file://"))
 
 
 def _read(path: Path) -> str:
@@ -223,5 +244,6 @@ __all__ = [
     "MayReplace",
     "legacy_safe_component",
     "read_body",
+    "read_body_start",
     "safe_component",
 ]

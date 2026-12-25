@@ -50,12 +50,14 @@ from typing import Any, NamedTuple, TypeVar, cast
 
 import gradio as gr
 import msgspec
+import zstandard
 from gradio.context import LocalContext
 from gradio.utils import get_space
 from hfao.auth import users
 from hfao.auth.rbac import Permission, Role, can, require_permission
 from hfao.compute.causal.pipeline import attribute_failure
 from hfao.config import HFAOConfig, with_local_paths
+from hfao.ingest.body_offload import read_body, read_body_start
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
@@ -70,6 +72,8 @@ COCKPIT_ACTOR = "cockpit"
 DEFAULT_WORKSPACE_SLUG = "default"
 # The HF Space shape signs in with gr.LoginButton instead of a password (§10.5).
 IN_SPACE = get_space() is not None
+# Offloaded bodies fetched for one view of a trace (§6.6).
+MAX_BODY_BYTES = 1024 * 1024
 
 
 # ---- backend lifecycle ---------------------------------------------------
@@ -294,6 +298,42 @@ def cockpit_traces_table(
     ]
 
 
+def _fetch_bodies(obs_dicts: list[dict[str, Any]]) -> None:
+    """Fill in offloaded bodies in place, ``MAX_BODY_BYTES`` in all (§6.6)."""
+    left = MAX_BODY_BYTES
+    for obs in sorted(obs_dicts, key=lambda o: str(o.get("start_time", ""))):
+        for field in ("input", "output"):
+            ref = obs.get(f"{field}_ref")
+            if obs.get(field) or not ref:
+                continue
+            try:
+                text, complete = read_body_start(ref, left) if left else ("", False)
+            except (OSError, ValueError, zstandard.ZstdError):
+                obs[field] = f"[This {field} is not in the database and cannot be read here]"
+                continue
+            left -= len(text.encode())
+            if not complete:
+                text += (
+                    f"\n[Cut: a trace view loads {MAX_BODY_BYTES // 1024} KiB of large bodies. "
+                    f"The whole {field} is in {ref}]"
+                )
+            obs[field] = text
+
+
+def _whole_body(obs: Observation, field: str) -> str:
+    """The complete body, for a copy that must not be shorter than the original."""
+    text, ref = getattr(obs, field), getattr(obs, f"{field}_ref")
+    if text or not ref:
+        return text or ""
+    try:
+        return read_body(ref)
+    except (OSError, ValueError, zstandard.ZstdError) as e:
+        raise ValueError(
+            f"the {field} of observation {obs.observation_id} is stored outside the "
+            "database and cannot be read here"
+        ) from e
+
+
 def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
     """Trace detail payload: span tree + chat messages + scores + edges."""
     project = _authorize(project)
@@ -304,6 +344,7 @@ def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
         scores = backend.get_scores(project, trace_id)
         edges = backend.get_causal_edges(project, trace_id)
     obs_dicts = [_obs_to_dict(o) for o in observations]
+    _fetch_bodies(obs_dicts)
     return {
         "tree_html": span_tree.render(obs_dicts),
         "chat_messages": trace_chat.build_messages(obs_dicts),
@@ -453,8 +494,8 @@ def cockpit_add_dataset_item_from_trace(
     if not observations:
         raise ValueError(f"trace not found: {trace_id}")
     chosen = _pick_observation(observations, observation_id)
-    payload_input = chosen.input or ""
-    payload_output = chosen.output or ""
+    payload_input = _whole_body(chosen, "input")
+    payload_output = _whole_body(chosen, "output")
     metadata = {
         "trace_id": trace_id,
         "observation_id": chosen.observation_id,

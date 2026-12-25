@@ -130,7 +130,8 @@ and treats any status other than 2xx, redirects included, as a failure. A
 delivery is cut off after 10 seconds in total, or after 5 seconds without
 progress; the response body is not read.
 It does not use `HTTP_PROXY` or `HTTPS_PROXY`, so it needs a direct connection to
-the receiver. A failed delivery is recorded on the alert; it is not retried.
+the receiver. A failed delivery is recorded on the alert; it is not retried. One that a restart
+cuts short shows as `delivery not finished` (§16 Q-59, open).
 
 ### Channels
 

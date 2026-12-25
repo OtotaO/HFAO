@@ -62,9 +62,10 @@ a URI root is not rejected.
 There is no S3, MinIO or HF Bucket store, and no per-project body encryption
 (SPEC §6.6, §13.5).
 
-The cockpit and the MCP tools do not read offloaded bodies back: an input or
-output over 64 KiB shows as empty, with the file's address in `input_ref` or
-`output_ref`. *(read)* Raise `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` to keep larger
+The cockpit loads at most 1 MiB of offloaded bodies for one trace view and cannot
+stream longer ones, as SPEC §6.6 asks. The MCP tools and causal attribution do
+not read them: an input or output over 64 KiB is empty there, with the file's
+address in `input_ref` or `output_ref` (§16 Q-60, open). Raise `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES` to keep larger
 bodies in the database.
 
 On Helm with ClickHouse no shared volume is mounted for them
@@ -262,7 +263,7 @@ Q-22 to Q-48 are resolved in
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-Q-49 to Q-58 are open. SPEC §16 holds a proposed answer for each; none is decided
+Q-49 to Q-61 are open. SPEC §16 holds a proposed answer for each; none is decided
 or implemented. Until then:
 
 | Question | Topic | Today | Workaround |
@@ -277,3 +278,6 @@ or implemented. Until then:
 | Q-56 | Message events | `gen_ai.system.message` is dropped with a warning. The JSON shape of merged messages, about four minutes of retries, and a limit that closes `/v1/logs` only are not specified and may change. | Send the messages as the span attribute `gen_ai.input.messages`. |
 | Q-57 | Projects that exist only in events | They get no monitors, insights, retention or automatic attribution. `HFAO_PROJECT` is covered. | Create the project, for example by a first write in the cockpit. |
 | Q-58 | Ingest when Redis does not answer | Requests hang, because the Redis client has no timeout. *(read)* | None. Watch Redis itself; `/health` does not check it. |
+| Q-59 | Webhook deliveries cut short by a restart | The alert history shows "delivery not finished". The delivery is not repeated. | Check the alert history after a restart. |
+| Q-60 | Large bodies in MCP and attribution | An input or output over 64 KiB is empty for the MCP tools, the static causal rules and the judge. | Raise `HFAO_BODY_OFFLOAD_THRESHOLD_BYTES`. |
+| Q-61 | Size limit of the Redis buffer | Waiting messages are limited to 256 MiB per deployment, waiting spans only by the number of batches (1,000,000). | Watch the memory of Redis. |

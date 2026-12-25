@@ -125,6 +125,9 @@ section covers the work on this branch since `main`.
 A subsystem audit against SPEC.md. Each fix has a regression test and cites
 its SPEC section in the commit body. By area:
 
+- **Large bodies (§6.6)** — the cockpit's trace view shows inputs and outputs
+  over 64 KiB, up to 1 MiB for one view; they were blank. "Add to dataset"
+  copies the whole body instead of an empty one.
 - **Ingest (§5, §7)** — the Granian entry point builds the ingest stack in
   each worker (it answered HTTP 500 to every request); OTLP/HTTP replies are
   `Export*ServiceResponse` in the request's encoding, with `partial_success`

@@ -146,8 +146,10 @@ At ingest, an `input` or `output` whose UTF-8 encoding is larger than
 2. replaced in the row by an empty string, with `input_ref` / `output_ref` set to the
    `file://` URI of that file.
 
-`LocalBodyStore.get(uri)` reads a body back; the cockpit and the MCP tools do not
-call it, and show such a body as empty. Only local paths are implemented:
+The cockpit's trace view reads these bodies back, up to 1 MiB for one view, and
+says where the rest is. "Add to dataset" copies the whole body. The cockpit must
+see the same directory as ingest. The MCP tools and causal attribution do not
+read bodies back (§16 Q-60, open). Only local paths are implemented:
 passing `s3://hfao-bodies` creates a local directory literally named `s3:`.
 There is no S3, MinIO or HF Bucket body store, and no per-project encryption
 of offloaded bodies (SPEC §13.5).
@@ -263,6 +265,7 @@ control plane:
 ```bash
 kubectl run hfao-user-add --rm -it --restart=Never \
     --image=<cockpit image> \
+    --overrides='{"spec": {"enableServiceLinks": false}}' \
     --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
 ```
 
@@ -280,7 +283,8 @@ kubectl run hfao-user-add --rm -it --restart=Never \
 | `mcp.readOnly` | `HFAO_MCP_READ_ONLY` |
 | `cockpit.*`, `ingest.*`, `worker.*`, `ingress.*` | replica counts, Service ports, resources, scheduling, ingress hosts |
 
-There is no value for the other variables, such as `HFAO_REDACTION_PROFILE`.
+Set other variables, such as `HFAO_REDACTION_PROFILE`, with `extraEnv`. A price
+file also needs `extraVolumes` and `extraVolumeMounts`; `values.yaml` has an example.
 
 On ClickHouse the chart mounts no volume for offloaded bodies. Each ingest pod
 then writes them to its own disk: they are lost with the pod, and the worker
