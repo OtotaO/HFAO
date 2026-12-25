@@ -10,7 +10,68 @@ discipline laid out in [SPEC §15.1](SPEC.md).
 Nothing has been tagged, released or published yet (see [1.0.0] below). This
 section covers the work on this branch since `main`.
 
+### Upgrade notes
+
+- **Webhooks to private addresses stop.** Monitors and subscriptions that point
+  at loopback, RFC 1918 or in-cluster receivers fail until
+  `HFAO_WEBHOOK_ALLOW_PRIVATE=true` is set; the alert's `delivery_errors` name
+  the setting. Link-local and cloud-metadata addresses are always refused.
+  Webhooks no longer use `HTTP_PROXY` / `HTTPS_PROXY`. Channels must be http(s)
+  URLs: e-mail addresses are refused at creation, and existing ones are recorded
+  as `unsupported channel` (§16 Q-33, Q-34).
+- **`hfao up` listens on `127.0.0.1`** instead of `0.0.0.0`, and exits for any
+  other `--host` until `hfao user add NAME --role owner` has created a user. The
+  cockpit image's entrypoint is now `hfao`: `docker run IMAGE --port N` becomes
+  `docker run IMAGE up --host 0.0.0.0 --port N` (Q-39).
+- **Ingest requires an API key once one exists.** If you have issued keys, for
+  the MCP server for example, exporters without one now get 401. Set
+  `HFAO_API_KEY` to a key of role `member` or above. The project must exist in
+  the control plane under the id you send; unknown ones get 403. If the control
+  plane cannot be reached, ingest answers 503 (Q-22).
+- **Tags are redacted** like other free text, unless
+  `HFAO_REDACTION_PROFILE=off`. The variable had no effect before; a value other
+  than `off`, `standard` or `strict` now stops the process at start-up (Q-46).
+- **`hfao.init()` patches the `mcp` package.** Tool calls send the trace context,
+  session id and project name to every MCP server called, third-party servers
+  included. `patch_mcp=False` turns it off (Q-40).
+- **ClickHouse `scores` table.** Existing tables keep working with their old key,
+  under which same-named scores on one observation within an hour still
+  collapse. To fix that, run the statements in
+  [docs/storage.md](docs/storage.md#upgrading-the-scores-table) (Q-27).
+- **Parquet paths.** A project id is percent-encoded: `org/app` is written to
+  `project_id=org%2Fapp/`. Delete the old `project_id=org/` tree before you
+  export again into the same directory, or its rows are read twice (Q-47).
+- **No judge, no Stage 3.** Without a usable model provider,
+  `attribute_failure` skips the judge stage, logs a warning and sets
+  `skipped_judge` (Q-29).
+- **OpenAI Agents** now have their name as `agent_id`, so costs grouped by
+  `agent_id` show them by name (Q-48).
+- A custom `StorageBackend` needs two new methods, `replace_causal_edges` and
+  `unpriced_calls` (Q-31, Q-43). An unsupported control-plane DSN raises
+  `ValueError` instead of `NotImplementedError`.
+
 ### Added
+
+- **Auth** — API keys on `/v1/traces` and `/v1/logs`, with workspace and role
+  checks (Q-22). Cockpit login with workspaces and roles, and `hfao user add`
+  (Q-39).
+- **Postgres control plane** — `postgresql://` DSNs with the new optional extra
+  `hfao[postgres]` (psycopg 3) (Q-26).
+- **Cost of ingested calls** — taken from OpenInference `llm.cost.*`, or computed
+  from token counts and the price file named by `HFAO_PRICES_PATH`. The Costs
+  tab says how many calls are unpriced (Q-43).
+- **Redaction profiles** — `HFAO_REDACTION_PROFILE` is `off`, `standard` or
+  `strict`; `strict` adds IPv4 addresses and an unsalted hash of `user_id`
+  (Q-46).
+- **Ingest** — `gen_ai` message log events are merged into their span (Q-23);
+  `GET /metrics` with the backpressure counter, and one worker per CPU when Redis
+  and ClickHouse are both configured (Q-24); `hfao ingest replay-dlq` (Q-44);
+  reranker spans are marked in `metadata` (Q-45).
+- **MCP trace context** — sent and received in `_meta` when
+  `openinference-instrumentation-mcp` is not installed (Q-40).
+- **Replay metadata** — ingest records the framework of a span, and the LangGraph,
+  OpenAI Agents and Claude Agent helpers send the key a replay resumes from.
+  For OpenAI Agents this is opt-in: `using_run_state(...)` (Q-42).
 
 - **Examples** — seven example apps under `examples/` (SPEC §3, §12.3). Two
   run offline with no API keys and are exercised by
@@ -77,7 +138,8 @@ its SPEC section in the commit body. By area:
   purge cutoff; Parquet export streams through Arrow.
 - **Causal (§8.1)** — Stage order 1 → 2 → 3; a `success` score below 0.5
   triggers attribution; the judge chain skips providers without an SDK or
-  credential, and `HFAO_JUDGE_MODEL` only goes to the configured provider;
+  credential, and `HFAO_JUDGE_MODEL` goes to the configured provider, or to
+  Hugging Face as the last fallback;
   linear Stage 1 matching; per-edge `replay_supported`; hardened Stage 3
   parsing.
 - **Eval and experiments (§8.2, Q-10)** — `llm_judge` sends the rubric,
@@ -91,8 +153,7 @@ its SPEC section in the commit body. By area:
   are not followed and are failures). Failed deliveries record
   `HTTP <status>` or `HTTP request failed`, never the response body or
   exception text, including when the URL is malformed or the hostname fails
-  IDNA encoding. Address filtering and email channels stay SPEC §16 Q-33 and
-  Q-34.
+  IDNA encoding.
 - **MCP (§9)** — RBAC, read-only mode and audit on every write tool
   (`score_observation`, `create_subscription`, `run_eval`); `list_traces`
   `where` is held to an allow-listed grammar; unknown and foreign projects get
@@ -116,6 +177,15 @@ its SPEC section in the commit body. By area:
   the §14.1 coverage gate and builds the images.
 - **Docs** — README, the docs site and the example READMEs were re-checked
   against this tree; statements that the fixes made false were removed.
+- **Results that disagreed with storage** — a batch with a refused row
+  dead-letters that row, not the whole batch (Q-44); Stage 1 returns one edge per
+  pair of observations, as stored (Q-30); re-running attribution replaces the
+  earlier edges of the stages that ran (Q-31); `list_traces` with a filter
+  summarises the whole trace (Q-41); handoffs of the OpenAI Agents SDK yield
+  `HANDOFF` edges (Q-48).
+- **Costs and scores (Q-27)** — ClickHouse no longer counts an event twice when it
+  is written again, and keeps scores that differ only in time. On both backends
+  daily costs outlive the events retention deletes.
 
 ### Resolved §16 questions
 
@@ -123,33 +193,13 @@ its SPEC section in the commit body. By area:
 - **Q-18** (2026-06-04) — proactive anomaly surfacing.
 - **Q-19** (2026-06-04) — insight routing intelligence.
 
-### Filed (pending a ruling)
-
-- **Q-22 … Q-40** — nineteen gaps found by the audit whose fix needs a
-  decision the spec does not make: ingest auth (Q-22), `/v1/logs` message
-  events (Q-23), backpressure metric and worker count (Q-24), Compose and
-  DuckDB ownership (Q-25), Postgres control plane (Q-26), ClickHouse keys and
-  cost view (Q-27), where workers run (Q-28), judge fallback (Q-29), causal
-  edge key and re-runs (Q-30, Q-31), MCP `run_eval` (Q-32), webhook
-  destinations and e-mail channels (Q-33, Q-34), MCP SSO (Q-35), semantic
-  search (Q-36), perf gate definitions (Q-37), example drift (Q-38), cockpit
-  auth (Q-39) and MCP `_meta` propagation (Q-40). They are listed in
-  [SPEC §16](SPEC.md) with proposed defaults and are not implemented.
-
-- **Q-41 … Q-48** — eight more from a second audit: `list_traces` totals under a
-  filter (Q-41), replay metadata (Q-42), cost of ingested spans (Q-43),
-  dead-letter replay (Q-44), the reranker flag (Q-45), redaction profile and
-  scope (Q-46), Parquet partition encoding (Q-47), agent id of OpenAI Agents
-  spans (Q-48).
+- **Q-22 … Q-48** (2026-12-25) — twenty-seven gaps found by two audits, resolved
+  as proposed. Implemented under this heading, except Q-25 and Q-28 (which
+  process owns DuckDB, where workers run) and Q-35 (MCP SSO, deferred to after
+  v1.0.0).
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).
-
-**Test gate:** 1101 passed / 8 skipped / 3 xfailed (88% coverage) on the
-§14.1 hard gate (`uv run pytest tests/acceptance --strict-markers
---cov=packages/hfao --cov-fail-under=80`). Skips include the cases that need
-`HFAO_TEST_CLICKHOUSE_DSN` and the one that defers to the `tests/perf` runner;
-the three xfails are pinned to pending §16 questions Q-24, Q-28 and Q-31.
 
 ## [1.0.0] — unreleased (packaging prepared 2026-06-06; not tagged or published)
 
