@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections.abc import Collection, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+from uuid import uuid4
 
 import msgspec
 
@@ -134,7 +136,20 @@ _EDGE_COLUMNS = [
 # ``cost_daily_mv`` project key under which :meth:`ClickHouseBackend.purge_old`
 # stores the exact daily costs of dates it is about to purge (Q-27). The NUL
 # keeps it apart from real ids, so project-scoped SQL never sees these rows.
-_PURGED_KEY = "concat(char(0), 'purged', char(0), %(p)s)"
+# Every purge saves under a run id of its own: the table sums rows of equal
+# key, so two purges saving one date must not share a key. Run ids have a
+# fixed length, which puts the project id at a fixed offset.
+_PURGED_KEY = "concat(char(0), 'purged', char(0), %(run)s, char(0), %(p)s)"
+_IS_PURGED_KEY = (
+    "(startsWith(project_id, concat(char(0), 'purged', char(0))) "
+    "AND substring(project_id, 62) = %(p)s)"
+)
+
+
+def _new_run_id() -> str:
+    """52 characters, unique, and later ids sort higher."""
+    return f"{time.time_ns():020d}{uuid4().hex}"
+
 
 _SCOPED_TABLES = ("events", "scores", "causal_edges", "cost_daily_mv")
 # Relations the scoping rewrite defines on top of the scoped tables, so SQL
@@ -388,12 +403,19 @@ class ClickHouseBackend:
         propagate so the retention worker records them per project.
 
         Every date about to lose events, wholly or in part, first has its
-        exact costs saved for :meth:`cost_rollup`, once: a later pass over
-        the rest of a half-purged date keeps the complete totals.
+        exact costs saved for :meth:`cost_rollup`. A date that already has
+        saved costs is saved again only while it still holds as many events:
+        with fewer it has been partly purged, and the earlier, complete costs
+        stand (the DuckDB rule). Each save is a whole copy, never an addition
+        to another one, so concurrent or repeated purges cannot inflate it.
         """
         if before.tzinfo is not None:
             before = before.astimezone(timezone.utc)
-        params = {"p": project_id, "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}
+        params = {
+            "p": project_id,
+            "b": before.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "run": _new_run_id(),
+        }
         counts: dict[str, int] = {}
         with self._lock:
             self._client.command(
@@ -406,11 +428,27 @@ class ClickHouseBackend:
                        count() AS call_count
                 FROM events FINAL
                 WHERE events.project_id = %(p)s
-                  AND toDate(start_time) <= toDate(
-                      toDateTime64(%(b)s, 3, 'UTC') - INTERVAL 1 MILLISECOND
-                  )
-                  AND toDate(start_time) NOT IN (
-                      SELECT date FROM cost_daily_mv WHERE project_id = {_PURGED_KEY}
+                  AND toDate(start_time) IN (
+                      SELECT hot.day
+                      FROM (
+                          SELECT toDate(start_time) AS day, count() AS n
+                          FROM events FINAL
+                          WHERE project_id = %(p)s
+                            AND toDate(start_time) <= toDate(toDateTime64(%(b)s, 3, 'UTC'))
+                          GROUP BY day
+                          HAVING min(start_time) < toDateTime64(%(b)s, 3, 'UTC')
+                      ) AS hot
+                      LEFT JOIN (
+                          SELECT day, max(run_n) AS n
+                          FROM (
+                              SELECT date AS day, sum(call_count) AS run_n
+                              FROM cost_daily_mv
+                              WHERE {_IS_PURGED_KEY}
+                              GROUP BY project_id, day
+                          )
+                          GROUP BY day
+                      ) AS saved ON saved.day = hot.day
+                      WHERE hot.n >= saved.n
                   )
                 GROUP BY date, user_id, agent_id, model, prompt_name
                 """,
@@ -459,7 +497,8 @@ class ClickHouseBackend:
         # Each date is read from exactly one source, never a sum of two:
         #   2 hot events, latest version of each (authoritative);
         #   1 exact totals saved by purge_old, once the hot date has lost
-        #     events to retention;
+        #     events to retention: of the runs that saved the date, the one
+        #     that counted the most events, and of equals the latest;
         #   0 the raw view, only for dates purged before purge_old saved
         #     totals; it counts every version of a re-versioned event.
         sql = f"""
@@ -468,11 +507,11 @@ class ClickHouseBackend:
                sum(tokens) AS total_tokens,
                sum(calls)  AS call_count
         FROM (
-            SELECT *, max((src > 0, src_calls, src)) OVER (PARTITION BY date) AS best
+            SELECT *, max((src > 0, src_calls, src, run)) OVER (PARTITION BY date) AS best
             FROM (
-                SELECT *, sum(calls) OVER (PARTITION BY date, src) AS src_calls
+                SELECT *, sum(calls) OVER (PARTITION BY date, src, run) AS src_calls
                 FROM (
-                    SELECT 2 AS src, toDate(start_time) AS date,
+                    SELECT 2 AS src, '' AS run, toDate(start_time) AS date,
                            user_id, agent_id, model, prompt_name,
                            sum(total_cost_usd) AS cost, sum(total_tokens) AS tokens,
                            count() AS calls
@@ -481,16 +520,17 @@ class ClickHouseBackend:
                       AND toDate(start_time) BETWEEN %(df)s AND %(dt)s
                     GROUP BY date, user_id, agent_id, model, prompt_name
                     UNION ALL
-                    SELECT if(project_id = %(p)s, 0, 1) AS src, date,
+                    SELECT if(project_id = %(p)s, 0, 1) AS src,
+                           if(src = 1, toString(project_id), '') AS run, date,
                            user_id, agent_id, model, prompt_name,
                            total_cost_usd, total_tokens, call_count
                     FROM cost_daily_mv
-                    WHERE project_id IN (%(p)s, {_PURGED_KEY})
+                    WHERE (project_id = %(p)s OR {_IS_PURGED_KEY})
                       AND date BETWEEN %(df)s AND %(dt)s
                 )
             )
         )
-        WHERE src = best.3
+        WHERE (src, run) = (best.3, best.4)
         GROUP BY {select_cols}
         ORDER BY 1
         """
