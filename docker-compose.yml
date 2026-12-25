@@ -41,6 +41,9 @@ services:
       HFAO_BODIES_PATH: /data/bodies
       HFAO_CONTROL_PLANE_DSN: sqlite:////data/control.db
       HFAO_REDACTION_PROFILE: ${HFAO_REDACTION_PROFILE:-standard}
+      # Path inside the container, e.g. a file on the hfao-data volume.
+      HFAO_PRICES_PATH: ${HFAO_PRICES_PATH:-}
+      HFAO_MCP_READ_ONLY: ${HFAO_MCP_READ_ONLY:-false}
       HFAO_WEBHOOK_ALLOW_PRIVATE: ${HFAO_WEBHOOK_ALLOW_PRIVATE:-false}
       HFAO_JUDGE_PROVIDER: ${HFAO_JUDGE_PROVIDER:-anthropic}
       HFAO_JUDGE_MODEL: ${HFAO_JUDGE_MODEL:-claude-haiku-4-5}

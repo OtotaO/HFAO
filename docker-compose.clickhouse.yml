@@ -117,6 +117,7 @@ services:
     environment:
       <<: *stores
       HFAO_REDACTION_PROFILE: ${HFAO_REDACTION_PROFILE:-standard}
+      HFAO_PRICES_PATH: ${HFAO_PRICES_PATH:-}
     volumes:
       - hfao-data:/data
     stop_grace_period: 40s

@@ -129,4 +129,7 @@ Reads HFAO Appendix A env vars from `.Values`.
       key: hf-token
       optional: true
 {{- end }}
+{{- with .Values.extraEnv }}
+{{ toYaml . }}
+{{- end }}
 {{- end -}}

@@ -71,7 +71,7 @@ redis:
 # an s3:// / r2:// / hf:// value is treated as a local directory name. Use
 # a path on a persistent volume shared by every ingest pod and the worker,
 # whose retention pass prunes it (this chart mounts none on ClickHouse; add it
-# yourself). With hot.backend=duckdb the default is /data/bodies on the volume.
+# with extraVolumes and extraVolumeMounts below). With hot.backend=duckdb the default is /data/bodies on the volume.
 bodies:
   path: ""            # e.g. /data/bodies
 
@@ -175,6 +175,22 @@ ingress:
 # Optionally inject ANTHROPIC_API_KEY / OPENAI_API_KEY / HF_TOKEN from a
 # pre-existing K8s Secret. Leave empty to wire your own env injection.
 apiKeysSecretRef: ""
+
+# --- Other settings ------------------------------------------------------
+# Added to the cockpit, ingest and worker pods alike. For Appendix A variables
+# without a value above; do not repeat one the chart sets already. Prices, for
+# example, need a file, here from a ConfigMap named hfao-prices:
+#
+#   extraEnv:
+#     - {name: HFAO_REDACTION_PROFILE, value: strict}
+#     - {name: HFAO_PRICES_PATH, value: /etc/hfao/prices.json}
+#   extraVolumes:
+#     - {name: prices, configMap: {name: hfao-prices}}
+#   extraVolumeMounts:
+#     - {name: prices, mountPath: /etc/hfao}
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
 
 # --- Service account -----------------------------------------------------
 

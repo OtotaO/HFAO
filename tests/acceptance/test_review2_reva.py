@@ -22,6 +22,7 @@ import hfao.storage.duckdb_backend as duckdb_mod
 import httpx
 import msgspec
 import pytest
+import yaml
 from hfao import services
 from hfao.compute.monitor import MonitorEngine, MonitorWorker
 from hfao.compute.worker import CausalAttributionWorker
@@ -439,3 +440,27 @@ def test_chart_pods_ignore_the_service_variables(name: str) -> None:
 def test_chart_notes_ignore_the_service_variables() -> None:
     notes = (_CHART / "templates" / "NOTES.txt").read_text()
     assert notes.count("kubectl run") == notes.count('"enableServiceLinks": false') == 2
+
+
+def _environment(name: str, service: str) -> dict[str, str]:
+    doc = yaml.safe_load((_CHART.parents[1] / name).read_text().replace("!override", ""))
+    return doc["services"][service]["environment"]
+
+
+def test_compose_passes_the_price_file_and_read_only_mode_through() -> None:
+    base = _environment("docker-compose.yml", "cockpit")
+    # The cockpit of the overlay takes over what the base file sets.
+    ingest = _environment("docker-compose.clickhouse.yml", "ingest")
+    assert base["HFAO_MCP_READ_ONLY"] == "${HFAO_MCP_READ_ONLY:-false}"
+    assert base["HFAO_PRICES_PATH"] == ingest["HFAO_PRICES_PATH"] == "${HFAO_PRICES_PATH:-}"
+
+
+def test_chart_accepts_settings_it_has_no_value_for() -> None:
+    values = yaml.safe_load((_CHART / "values.yaml").read_text())
+    assert values["extraEnv"] == values["extraVolumes"] == values["extraVolumeMounts"] == []
+    assert ".Values.extraEnv" in (_CHART / "templates" / "_helpers.tpl").read_text()
+    for name in ("cockpit", "ingest", "worker"):
+        text = (_CHART / "templates" / f"{name}-deployment.yaml").read_text()
+        assert 'include "hfao.envCommon"' in text
+        assert ".Values.extraVolumes }}" in text
+        assert ".Values.extraVolumeMounts }}" in text
