@@ -169,6 +169,12 @@ section covers the work on this branch since `main`.
   `llm.usage.*`, `gen_ai.prompt.*` and other names from before the renaming keep their
   type, tokens, cost, content and tool calls. They were stored with zeros and no error
   (§5.2, Q-63).
+- **Monitors about tool or LLM calls** — a monitor whose SQL a judge model wrote could
+  filter on a `type` that does not exist and never fire. The prompt now names the types
+  (§8.4). SQL is written once, so create an affected monitor again.
+- **Percentile monitors on ClickHouse** — "p95 latency" failed at every evaluation. The
+  backend now translates the aggregates that only DuckDB has; existing monitors start
+  to work (§6.2, §8.4).
 - **Costs of late events** — an event that arrives for a date retention has purged is
   added to its total. Before, late events were ignored and then replaced it. An event
   delivered again after its retention period is counted again (Q-53).
@@ -307,7 +313,7 @@ its SPEC section in the commit body. By area:
   under this heading, except Q-35 (MCP SSO, deferred to after v1.0.0).
 
 Q-63, older GenAI attribute names, was resolved on 2026-12-26. Q-62, the successor of
-the OpenAI judge model, is accepted but waits for a check with a real key.
+the OpenAI judge model, is open: two candidates passed a check with a real key.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

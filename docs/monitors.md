@@ -46,8 +46,10 @@ recognise silently becomes an observation count.
 
 The queries carry no project filter of their own. They run through
 `execute_readonly_sql`, which scopes every table to the monitor's project
-([Storage](storage.md#read-only-sql)). The templates are written in DuckDB's
-dialect and were only run on DuckDB.
+([Storage](storage.md#read-only-sql)). They run on DuckDB and on ClickHouse
+with the same result. For ClickHouse, the backend translates `quantile_cont(x, p)`,
+`percentile_cont(p) WITHIN GROUP (ORDER BY x)` and `count(*) FILTER (…)`; anything else
+that only DuckDB understands fails when the monitor is evaluated.
 
 `LLMSQLGenerator` is the model-backed generator that SPEC §8.4 describes. It
 sends the description and window to the judge's `complete(system, user)`

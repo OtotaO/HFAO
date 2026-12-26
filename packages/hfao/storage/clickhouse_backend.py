@@ -873,6 +873,11 @@ class ClickHouseBackend:
         additionally runs the statement with ``readonly=1``.
         """
         tokens = _assert_read_only(sql)
+        for _ in range(_MAX_TRANSLATIONS):
+            translated = _translate_aggregate(sql, tokens)
+            if translated is None:
+                break
+            sql, tokens = translated, _assert_read_only(translated)
         if guard.metadata_statement(tokens, _SCOPED_TABLES):
             scoped = sql
         else:
@@ -1015,6 +1020,70 @@ def _assert_read_only(sql: str) -> list[guard.Token]:
 def _ch_str_literal(value: str) -> str:
     """A ClickHouse single-quoted string literal for ``value``."""
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+# Each one reads the query again; a longer query is left as it is.
+_MAX_TRANSLATIONS = 50
+
+
+def _translate_aggregate(sql: str, tokens: list[guard.Token]) -> str | None:
+    """Rewrite the first aggregate that DuckDB has and ClickHouse has not.
+
+    Monitor SQL (§8.4) is written once for both backends and then frozen:
+    ``quantile_cont(x, p)`` by the template, ``percentile_cont(p) WITHIN GROUP
+    (ORDER BY x)`` and ``count(*) FILTER`` by a judge model. ``None`` when
+    there is nothing (left) to rewrite. Any other form is left to the server
+    to refuse. The caller checks the result again.
+    """
+    texts = [t.text if t.kind in ("word", "num", "punct") else "" for t in tokens]
+    for i, name in enumerate(texts):
+        if texts[i + 1 : i + 2] != ["("]:
+            continue
+        if name == "count" and texts[i + 2 : i + 5] == ["*", ")", "filter"]:
+            star = tokens[i + 2]
+            return sql[: star.start] + sql[star.end :]
+        if name == "quantile_cont":
+            end = _closing(texts, i + 1)
+            if texts[end - 2 : end - 1] != [","] or tokens[end - 1].kind != "num":
+                continue
+            value, share = (i + 2, end - 2), end - 1
+        elif name == "percentile_cont":
+            group = ["within", "group", "(", "order", "by"]
+            if texts[i + 3 : i + 9] != [")", *group] or tokens[i + 2].kind != "num":
+                continue
+            end = _closing(texts, i + 6)
+            last = end - 1 if texts[end - 1] == "asc" else end
+            value, share = (i + 9, last), i + 2
+        else:
+            continue
+        inner = texts[value[0] : value[1]]
+        if not inner or _splits(inner) or {"desc", "nulls"} & set(inner):
+            continue
+        expression = sql[tokens[value[0]].start : tokens[value[1] - 1].end]
+        # The same interpolation as DuckDB's; NULL, not NaN, without rows.
+        new = f"quantileExactInclusiveOrNull({tokens[share].text})({expression})"
+        return sql[: tokens[i].start] + new + sql[tokens[end].end :]
+    return None
+
+
+def _closing(texts: list[str], opening: int) -> int:
+    """Index of the ``)`` that closes the ``(`` at ``opening``."""
+    depth = 0
+    for i in range(opening, len(texts)):
+        depth += (texts[i] == "(") - (texts[i] == ")")
+        if depth == 0:
+            return i
+    raise PermissionError("unbalanced parentheses")
+
+
+def _splits(texts: list[str]) -> bool:
+    """Whether a comma outside parentheses makes this more than one argument."""
+    depth = 0
+    for text in texts:
+        depth += (text == "(") - (text == ")")
+        if text == "," and depth == 0:
+            return True
+    return False
 
 
 def _scope_project(sql: str, tokens: list[guard.Token], project_id: str) -> str:
