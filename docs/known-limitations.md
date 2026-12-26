@@ -307,9 +307,9 @@ Q-22 to Q-61 and Q-63 are resolved in
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-One question is open. Its proposed answer, `gpt-5.4-mini`, is accepted but waits for a
-check with a real key:
+One question is open. Two successors passed a check with a real key, `gpt-5.4-mini` and
+the cheaper `gpt-6-luna`, which OpenAI recommends; the choice is not made yet:
 
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
-| Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to another OpenAI model before that date. |
+| Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to `gpt-6-luna` or `gpt-5.4-mini` before that date. |
