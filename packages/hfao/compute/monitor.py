@@ -39,11 +39,12 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, get_args, runtime_checkable
 
 import httpx
 
 from hfao.compute.periodic import ProjectWorker
+from hfao.schema.events import ObservationType
 from hfao.schema.monitors import Alert, Monitor, MonitorOperator
 from hfao.storage import QueryCancelledError
 from hfao.webhooks import ChannelError, parse_channel, resolve_channel
@@ -223,7 +224,9 @@ LLM_SQL_SYSTEM_PROMPT = (
     "`start_time >= now() - INTERVAL '<n> <UNIT>'` on events_current. "
     "Do not filter on project_id; the query is scoped to the project. "
     "events_current columns: trace_id, observation_id, parent_observation_id, "
-    "session_id, user_id, environment, release, name, type, start_time, "
+    "session_id, user_id, environment, release, name, type ("
+    + "|".join(f"'{t}'" for t in get_args(ObservationType))
+    + "; tool calls are 'TOOL', LLM calls 'GENERATION'), start_time, "
     "end_time, duration_ms, status ('ok'|'error'|'unset'), status_message, "
     "model, prompt_tokens, completion_tokens, total_tokens, input_cost_usd, "
     "output_cost_usd, total_cost_usd, tool_call_names, agent_id, agent_role, "

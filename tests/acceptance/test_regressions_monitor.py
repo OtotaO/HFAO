@@ -18,7 +18,7 @@ import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from hfao.compute.causal.judge import JudgeHypothesis
@@ -30,7 +30,7 @@ from hfao.compute.monitor import (
     MonitorWorker,
     create_monitor,
 )
-from hfao.schema.events import CostBreakdown, Observation, TokenUsage
+from hfao.schema.events import CostBreakdown, Observation, ObservationType, TokenUsage
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
 
@@ -121,6 +121,13 @@ def test_llm_sql_generator_sends_description_and_uses_reply() -> None:
     assert json.loads(user) == {"description": "how many events", "window": "1h"}
     assert out.sql == sql
     assert out.backend == "llm:fake-model"
+
+
+def test_the_prompt_names_every_observation_type() -> None:
+    """Asked about "tool calls", every model tried guessed ``type = 'tool'`` or
+    ``'tool_call'``, which matches nothing: the monitor stayed silent."""
+    for value in get_args(ObservationType):
+        assert f"'{value}'" in LLM_SQL_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize(
