@@ -488,16 +488,31 @@ def _first(attrs: dict[str, Any], keys: tuple[str, ...]) -> Any:  # noqa: ANN401
 
 def _indexed_messages(attrs: dict[str, Any], prefix: str) -> str | None:
     """Rebuild messages from OpenLLMetry's ``<prefix>.<i>.role/.content`` keys."""
-    found: dict[int, dict[str, Any]] = {}
-    for key, value in attrs.items():
-        if not key.startswith(prefix + "."):
-            continue
-        index, _, name = key[len(prefix) + 1 :].partition(".")
-        if index.isdigit() and name in ("role", "content"):
-            found.setdefault(int(index), {})[name] = value
-    if not found:
-        return None
-    return json.dumps([found[i] for i in sorted(found)], default=str)
+    messages: list[dict[str, Any]] = []
+    for i in _oi_indices(attrs, prefix):
+        key = f"{prefix}.{i}"
+        message: dict[str, Any] = {
+            name: _to_str_or_none(attrs[f"{key}.{name}"])
+            for name in ("role", "content")
+            if attrs.get(f"{key}.{name}") is not None
+        }
+        calls = [
+            {
+                "id": _to_str_or_none(attrs.get(f"{key}.tool_calls.{n}.id")) or "",
+                "function": {
+                    "name": _to_str_or_none(attrs.get(f"{key}.tool_calls.{n}.name")) or "",
+                    "arguments": _to_str_or_none(attrs.get(f"{key}.tool_calls.{n}.arguments"))
+                    or "",
+                },
+            }
+            for n in _oi_indices(attrs, f"{key}.tool_calls")
+            if attrs.get(f"{key}.tool_calls.{n}.name")
+        ]
+        if calls:
+            message["tool_calls"] = calls
+        if message:
+            messages.append(message)
+    return json.dumps(messages) if messages else None
 
 
 def _legacy_content(span: Span, kind: str) -> str | None:

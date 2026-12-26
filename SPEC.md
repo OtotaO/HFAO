@@ -1304,6 +1304,18 @@ The normalizer reads the gate `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_exper
 | `gen_ai.output.messages` (JSON) | `output` |
 | Span event `gen_ai.evaluation.result` | row in `scores` |
 
+Older names are read as fallbacks, newest first; the first one present wins, so an explicit zero under the current name stays zero (Q-63):
+
+| Current name | Older names |
+| :---- | :---- |
+| `gen_ai.provider.name` | `gen_ai.system` |
+| `gen_ai.operation.name` | `llm.request.type` (`completion` and `embedding` mean `text_completion` and `embeddings`) |
+| `gen_ai.usage.input_tokens` | `gen_ai.usage.prompt_tokens`, `llm.usage.prompt_tokens` |
+| `gen_ai.usage.output_tokens` | `gen_ai.usage.completion_tokens`, `llm.usage.completion_tokens` |
+| `gen_ai.usage.total_tokens` | `llm.usage.total_tokens` |
+| `gen_ai.input.messages` | `gen_ai.prompt`, `gen_ai.prompt.{i}.*`, span event `gen_ai.content.prompt` |
+| `gen_ai.output.messages` | `gen_ai.completion`, `gen_ai.completion.{i}.*`, span event `gen_ai.content.completion` |
+
 `type` derivation:
 
 - `create_agent` → `AGENT`
@@ -2535,6 +2547,8 @@ Three milestones, each ends with a tagged release.
 - **Q-59 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* a duplicate alert is better than none.
 - **Q-60 resolved (2026-12-25)** — Greenlight as proposed; §6.6 is amended with this entry. *Rationale:* the largest calls must not be the ones without evidence.
 - **Q-61 resolved (2026-12-25)** — Greenlight as proposed. *Rationale:* backpressure must start before Redis runs out of memory.
+- **Q-62 accepted in principle; key check pending (2026-12-26)** — `gpt-5.4-mini` becomes the default OpenAI judge once its price and its answers to the judge prompt are checked with a real key. Until then the default is unchanged. *Rationale:* `gpt-4o-mini` ends on 2027-01-14, and an unchecked successor could cost more or answer in another shape.
+- **Q-63 resolved (2026-12-26)** — Greenlight as proposed; §5.2 is amended with this entry. *Rationale:* a span stored with zero tokens and no error is a silent loss.
 
 ### 16.2 Q-10a draft — Experiment schema proposal block
 

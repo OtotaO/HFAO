@@ -165,6 +165,10 @@ section covers the work on this branch since `main`.
 
 ### Fixed
 
+- **Older GenAI attribute names** — spans that use `gen_ai.usage.prompt_tokens`,
+  `llm.usage.*`, `gen_ai.prompt.*` and other names from before the renaming keep their
+  type, tokens, cost, content and tool calls. They were stored with zeros and no error
+  (§5.2, Q-63).
 - **Costs of late events** — an event that arrives for a date retention has purged is
   added to its total. Before, late events were ignored and then replaced it. An event
   delivered again after its retention period is counted again (Q-53).
@@ -302,8 +306,8 @@ its SPEC section in the commit body. By area:
 - **Q-22 … Q-61** (2026-12-25) — forty gaps, resolved as proposed. Implemented
   under this heading, except Q-35 (MCP SSO, deferred to after v1.0.0).
 
-Q-62, the successor of the OpenAI judge model, and Q-63, older GenAI attribute
-names, were filed on 2026-12-25 and are open.
+Q-63, older GenAI attribute names, was resolved on 2026-12-26. Q-62, the successor of
+the OpenAI judge model, is accepted but waits for a check with a real key.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

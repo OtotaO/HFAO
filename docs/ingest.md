@@ -221,7 +221,7 @@ default.
 | :-- | :-- |
 | `gen_ai.operation.name` | `name`, and `type` per the table below. Falls back to the span name. |
 | `gen_ai.response.model` → `gen_ai.request.model` | `model` (response wins) |
-| `gen_ai.system` | `model_parameters["system"]` |
+| `gen_ai.provider.name` → `gen_ai.system` | `model_parameters["system"]` |
 | `gen_ai.request.temperature`, `top_p`, `top_k`, `max_tokens`, `stop_sequences`, `presence_penalty`, `frequency_penalty` | `model_parameters[...]`, values stringified |
 | `gen_ai.usage.input_tokens` | `usage.prompt_tokens` |
 | `gen_ai.usage.output_tokens` | `usage.completion_tokens` |
@@ -242,6 +242,18 @@ default.
 | `embeddings` | `EMBEDDING` |
 | `execute_tool` | `TOOL` |
 | anything else | `SPAN` |
+
+Older names are read when the current one is absent. The first one present wins, so an
+explicit zero under the current name stays zero:
+
+| Current name | Older names, in this order |
+| :-- | :-- |
+| `gen_ai.operation.name` | `llm.request.type`; `completion` and `embedding` mean `text_completion` and `embeddings` |
+| `gen_ai.usage.input_tokens` | `gen_ai.usage.prompt_tokens`, `llm.usage.prompt_tokens` |
+| `gen_ai.usage.output_tokens` | `gen_ai.usage.completion_tokens`, `llm.usage.completion_tokens` |
+| `gen_ai.usage.total_tokens` | `llm.usage.total_tokens` |
+| `gen_ai.input.messages` | `gen_ai.prompt`, `gen_ai.prompt.{i}.role` / `.content` / `.tool_calls`, span event `gen_ai.content.prompt` |
+| `gen_ai.output.messages` | the same with `completion` |
 
 The `OTEL_SEMCONV_STABILITY_OPT_IN` variable that SPEC §5.2 mentions is not
 read anywhere in the code; the attribute names above are accepted regardless.

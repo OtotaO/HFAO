@@ -295,17 +295,21 @@ so the numbers move with the hardware and with other load on it: run
 `hfao` is not on PyPI; install from source
 ([Getting started](getting-started.md#install-from-source)).
 
+## Missing token counts
+
+A span without token counts is stored with zeros, like one whose counts are really zero.
+Telling them apart needs a change to the SPEC §4.1 schema (§16 Q-63).
+
 ## Open SPEC §16 questions
 
-Q-22 to Q-61 are resolved in
+Q-22 to Q-61 and Q-63 are resolved in
 [SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md) and implemented,
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-Two questions are open. SPEC §16 holds a proposed answer for each; neither is decided
-or implemented:
+One question is open. Its proposed answer, `gpt-5.4-mini`, is accepted but waits for a
+check with a real key:
 
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
 | Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to another OpenAI model before that date. |
-| Q-63 | Older GenAI attribute names | Spans that use `gen_ai.usage.prompt_tokens`, `llm.usage.*` and other names from before the renaming are stored with zero tokens, zero cost and no content. There is no error. | Update the instrumentation, or use an OpenInference one. |
