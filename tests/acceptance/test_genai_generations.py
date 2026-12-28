@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
+from hfao.config import HFAOConfig
+from hfao.ingest.buffer import MemoryBuffer
 from hfao.ingest.normalize import normalize
 from hfao.ingest.prices import ModelPrice
+from hfao.ingest.server import IngestWriter, create_app
 from hfao.schema.events import Observation
 from hfao.schema.otlp import Span, SpanEvent
+from hfao.storage.duckdb_backend import DuckDBBackend
+from starlette.testclient import TestClient
 
 NOW = datetime.now(timezone.utc)
 
@@ -145,3 +151,44 @@ def test_tool_calls_of_older_completions_are_kept() -> None:
 def test_a_malformed_index_does_not_fail_the_request(index: str) -> None:
     attrs = {f"gen_ai.prompt.{index}.content": "a", "gen_ai.prompt.1.content": "b"}
     assert json.loads(_normalize(attrs).input or "") == [{"content": "b"}]
+
+
+def test_older_names_survive_ingest_and_storage(tmp_path: Path) -> None:
+    """The same through ``POST /v1/traces``, the writer and the database."""
+    prices = tmp_path / "prices.json"
+    prices.write_text('{"m": {"input_per_mtok": 1000, "output_per_mtok": 2000}}')
+    older = {"gen_ai.usage.prompt_tokens": 17, "gen_ai.usage.completion_tokens": 9}
+    zero = {"gen_ai.usage.input_tokens": 0, "gen_ai.usage.output_tokens": 0}
+    cases: dict[str, tuple[dict[str, int], int, float]] = {
+        "older": (older, 26, 0.035),
+        "zero": (older | zero, 0, 0.0),
+        "missing": ({}, 0, 0.0),
+    }
+    spans = [
+        {
+            "traceId": f"{n:032x}", "spanId": f"{n:016x}", "name": name,
+            "startTimeUnixNano": "1798000000000000000", "endTimeUnixNano": "1798000001000000000",
+            "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "m"}},
+                *({"key": k, "value": {"intValue": str(v)}} for k, v in usage.items()),
+            ],
+        }
+        for n, (name, (usage, _, _)) in enumerate(cases.items(), 1)
+    ]
+    backend, buffer = DuckDBBackend(":memory:"), MemoryBuffer()
+    backend.init_schema()
+    config = HFAOConfig(
+        project="p", bodies_path=str(tmp_path / "bodies"), prices_path=str(prices)
+    )
+    writer = IngestWriter(backend, buffer)
+    with TestClient(create_app(backend=backend, buffer=buffer, config=config)) as client:
+        writer.start()
+        body = {"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}
+        assert client.post("/v1/traces", json=body).status_code == 200
+        writer.stop()
+    for n, (_, total, cost) in enumerate(cases.values(), 1):
+        [stored] = backend.get_trace("p", f"{n:032x}")
+        assert stored.usage.total_tokens == total
+        assert stored.cost.total_cost_usd == pytest.approx(cost)
+    backend.close()
