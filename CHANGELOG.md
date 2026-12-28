@@ -317,6 +317,7 @@ its SPEC section in the commit body. By area:
 
 Q-63, older GenAI attribute names, was resolved on 2026-12-26. Q-62, the successor of
 the OpenAI judge model, is open: two candidates passed a check with a real key.
+Q-64, what counts as a judge's answer, was filed on 2026-12-28 and is open.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

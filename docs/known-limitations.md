@@ -307,9 +307,11 @@ Q-22 to Q-61 and Q-63 are resolved in
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-One question is open. Two successors passed a check with a real key, `gpt-5.4-mini` and
-the cheaper `gpt-6-luna`, which OpenAI recommends; the choice is not made yet:
+Two questions are open. For Q-62, two successors passed a check with a real key,
+`gpt-5.4-mini` and the cheaper `gpt-6-luna`, which OpenAI recommends; the choice is not
+made yet. SPEC §16 holds a proposed answer for Q-64:
 
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
 | Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to `gpt-6-luna` or `gpt-5.4-mini` before that date. |
+| Q-64 | What counts as a judge's answer | When attribution runs again and the judge answers `{}` or names only observations that do not exist, that counts as "blames nothing" and deletes the hypotheses of the earlier run. | Run the attribution again. |
