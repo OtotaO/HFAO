@@ -172,6 +172,9 @@ section covers the work on this branch since `main`.
 - **Monitors about tool or LLM calls** — a monitor whose SQL a judge model wrote could
   filter on a `type` that does not exist and never fire. The prompt now names the types
   (§8.4). SQL is written once, so create an affected monitor again.
+- **The judge is shown what failed** — in a trace of more than a few steps, the failed
+  one was often not among the five that the judge sees, and it blamed another. Failed
+  steps now come first (§8.1, Q-65).
 - **Unusable judge answers** — an answer that was cut off, had no list of hypotheses or
   named only observations that the judge was not shown could count as "blames nothing"
   and delete the hypotheses of an earlier run. It is now a skipped judge, which keeps
@@ -318,8 +321,8 @@ its SPEC section in the commit body. By area:
   under this heading, except Q-35 (MCP SSO, deferred to after v1.0.0).
 
 Q-63, older GenAI attribute names, was resolved on 2026-12-26; Q-62, the successor of
-the OpenAI judge model, and Q-64, what counts as a judge's answer, on 2026-12-28.
-Q-65, which steps the judge sees, was filed that day and is open.
+the OpenAI judge model, Q-64, what counts as a judge's answer, and Q-65, which steps
+the judge sees, on 2026-12-28.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

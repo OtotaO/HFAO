@@ -177,8 +177,8 @@ calibrated probabilities.
 
 ## Stage 3 — LLM judge
 
-`stage3_judge` picks up to five candidate observations (targets of the
-strongest static edges, then error observations), sends the judge a compact
+`stage3_judge` picks up to five candidate observations (those that failed, the
+innermost and earliest first, then targets of the strongest static edges), sends the judge a compact
 JSON summary of the steps that lead to them — ids, parents, agents, types, names,
 statuses, models, durations, and at most 500 characters of each status message,
 input, output and tool-call argument — and turns each returned hypothesis into an edge with:
@@ -188,7 +188,7 @@ input, output and tool-call argument — and turns each returned hypothesis into
 - the judge's one-sentence reason as `evidence`, its confidence clamped to
   `[0, 1]`, and `judge_model` set.
 
-A hypothesis naming an observation id that is not in the trace is dropped.
+A hypothesis naming an observation that the judge was not shown is dropped.
 
 ### Judges
 

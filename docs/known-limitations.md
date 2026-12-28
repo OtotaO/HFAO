@@ -302,14 +302,9 @@ Telling them apart needs a change to the SPEC §4.1 schema (§16 Q-63).
 
 ## Open SPEC §16 questions
 
-Q-22 to Q-64 are resolved in
+Q-22 to Q-65 are resolved in
 [SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md) and implemented,
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-One question is open. SPEC §16 holds a proposed answer, which is neither decided nor
-implemented:
-
-| Question | Topic | Today | Workaround |
-| :-- | :-- | :-- | :-- |
-| Q-65 | Which steps the judge sees | The judge is shown five candidate steps. In a trace with more steps than that, the one that failed may not be among them, and the judge can then blame another. | Look at the failed steps of the trace as well as at the hypotheses. |
+No question is open.

@@ -403,9 +403,10 @@ def stage3_judge(
 ) -> list[CausalEdge]:
     """Run the LLM judge and return up to ``k`` ranked ``LLM_JUDGE`` edges.
 
-    Candidate selection: the targets of the highest-confidence ``hint_edges``
-    (deduped). If there are none, fall back to all observations with
-    ``status == "error"``; if still empty, the last ``k`` observations.
+    Candidate selection (§16 Q-65): observations with ``status == "error"``,
+    those without a failed descendant first; then the targets of the
+    highest-confidence ``hint_edges``. If there are neither, the last ``k``
+    observations.
 
     Every emitted edge:
       - has ``method = "LLM_JUDGE"`` and ``edge_type = "DECISIVE_ERROR"``;
@@ -487,33 +488,39 @@ def _select_candidates(
     *,
     k: int,
 ) -> list[Observation]:
-    """Pick the top-k candidate observations for the judge to weigh."""
+    """Pick the top-k candidate observations for the judge to weigh.
+
+    What failed comes first (§16 Q-65): nearly every step is the target of
+    some static edge, so ranked by those alone a failed step can be missing.
+    """
     by_id = {o.observation_id: o for o in observations}
-    # Targets of hint edges, ranked by hint confidence.
-    seen: set[str] = set()
-    ranked: list[Observation] = []
+    ranked = {o.observation_id: o for o in _failed_first(observations, by_id)}
+    # Then the targets of hint edges, ranked by hint confidence.
     for edge in sorted(hint_edges, key=lambda e: e.confidence, reverse=True):
-        oid = edge.target_observation_id
-        if oid in seen:
-            continue
-        target = by_id.get(oid)
-        if target is None:
-            continue
-        seen.add(oid)
-        ranked.append(target)
-        if len(ranked) >= k:
-            return ranked
-    # Pad with error observations not already in the list.
-    for o in observations:
-        if o.status == "error" and o.observation_id not in seen:
-            seen.add(o.observation_id)
-            ranked.append(o)
-            if len(ranked) >= k:
-                return ranked
+        target = by_id.get(edge.target_observation_id)
+        if target is not None:
+            ranked.setdefault(target.observation_id, target)
     # Final fallback: the latest few observations by start_time.
     if not ranked:
         return sorted(observations, key=lambda o: o.start_time, reverse=True)[:k]
-    return ranked
+    return list(ranked.values())[:k]
+
+
+def _failed_first(
+    observations: list[Observation], by_id: dict[str, Observation]
+) -> list[Observation]:
+    """Failed observations, the earliest first, but those that contain another
+    failed one last: a failure usually shows in every ancestor as well."""
+    failed = [o for o in observations if o.status == "error"]
+    ancestors: set[str] = set()
+    for o in failed:
+        parent = o.parent_observation_id
+        while parent is not None and parent in by_id and parent not in ancestors:
+            ancestors.add(parent)
+            parent = by_id[parent].parent_observation_id
+    return sorted(
+        failed, key=lambda o: (o.observation_id in ancestors, o.start_time, o.observation_id)
+    )
 
 
 # Prompt budget (private, not tunables): per-field excerpt length and a hard
