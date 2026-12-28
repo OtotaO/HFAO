@@ -1743,7 +1743,7 @@ async def stage3\_judge(obs: list\[Observation\],
 
     Default judge: Anthropic Haiku via the user's configured key,
 
-                   else OpenAI gpt-4o-mini, else HF Inference Provider model.
+                   else OpenAI gpt-6-luna, else HF Inference Provider model.
 
     Optional fine-tune: ship instructions in docs/causal/finetune.md for
 
@@ -2551,6 +2551,8 @@ Three milestones, each ends with a tagged release.
 - **Q-62 accepted in principle; key check pending (2026-12-26)** — `gpt-5.4-mini` becomes the default OpenAI judge once its price and its answers to the judge prompt are checked with a real key. Until then the default is unchanged. *Rationale:* `gpt-4o-mini` ends on 2027-01-14, and an unchecked successor could cost more or answer in another shape.
 - **Q-62 checked with a real key; model to be confirmed (2026-12-26)** — `gpt-5.4-mini` answers every judge prompt in the expected shape and found the cause in 13 of 13 synthetic runs (`gpt-4o-mini`: 7 of 13). It costs $0.75 / $4.50 per million input / output tokens. The check also showed that OpenAI's deprecations page names `gpt-6-luna`, not `gpt-5.4-mini`, as the replacement: it also scored 13 of 13, has no announced shutdown and costs $0.10 / $0.50. The default stays unchanged until one of the two is confirmed. *Rationale:* the accepted default was the best one known when it was proposed; it no longer is.
 - **Q-63 resolved (2026-12-26)** — Greenlight as proposed; §5.2 is amended with this entry. *Rationale:* a span stored with zero tokens and no error is a silent loss.
+- **Q-62 resolved (2026-12-28)** — `gpt-6-luna` instead of the proposed `gpt-5.4-mini`; §8.1 is amended with this entry. *Rationale:* it did as well in the key check, costs less, and is the replacement that OpenAI names.
+- **Q-64 resolved (2026-12-28)** — Greenlight as proposed. *Rationale:* an unusable answer says nothing about the trace, so it must not delete what an earlier one found.
 
 ### 16.2 Q-10a draft — Experiment schema proposal block
 
