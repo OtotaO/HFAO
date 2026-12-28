@@ -38,9 +38,9 @@ section covers the work on this branch since `main`.
   per process. The images now include the Anthropic and OpenAI SDKs, so a key that
   had no effect there does now. `HFAO_AUTO_JUDGE_DAILY_LIMIT` changes the limit, `0`
   turns it off (Q-28, Q-51, Q-52).
-- **OpenAI judge: set a model before 2027-01-14.** OpenAI's SDK lists the default,
-  `gpt-4o-mini`, as shutting down then. Set `HFAO_JUDGE_PROVIDER=openai` and
-  `HFAO_JUDGE_MODEL` (Q-62 is open).
+- **The default OpenAI judge is now `gpt-6-luna`.** OpenAI shuts the old one,
+  `gpt-4o-mini`, down on 2027-01-14. If you set `HFAO_JUDGE_MODEL=gpt-4o-mini`
+  yourself, change it before then (§8.1, Q-62).
 - **Do not go back to an older version** after this one has opened a database: the
   costs of what the older one purges can be lost. DuckDB files get a helper table,
   `cost_daily_purged`. On ClickHouse the user needs `ALTER UPDATE` on `events` as
@@ -172,9 +172,11 @@ section covers the work on this branch since `main`.
 - **Monitors about tool or LLM calls** — a monitor whose SQL a judge model wrote could
   filter on a `type` that does not exist and never fire. The prompt now names the types
   (§8.4). SQL is written once, so create an affected monitor again.
-- **Cut-off judge answers** — an answer that the provider cut off could count as "blames
-  nothing" and delete the hypotheses of an earlier run. It is now a skipped judge, which
-  keeps them (§8.1, Q-31).
+- **Unusable judge answers** — an answer that was cut off, had no list of hypotheses or
+  named only observations that the judge was not shown could count as "blames nothing"
+  and delete the hypotheses of an earlier run. It is now a skipped judge, which keeps
+  them. Unknown observations no longer push valid ones out of the top 5 (§8.1, Q-31,
+  Q-64).
 - **Percentile monitors on ClickHouse** — "p95 latency" failed at every evaluation. The
   backend now translates the aggregates that only DuckDB has; existing monitors start
   to work (§6.2, §8.4).
@@ -315,9 +317,9 @@ its SPEC section in the commit body. By area:
 - **Q-22 … Q-61** (2026-12-25) — forty gaps, resolved as proposed. Implemented
   under this heading, except Q-35 (MCP SSO, deferred to after v1.0.0).
 
-Q-63, older GenAI attribute names, was resolved on 2026-12-26. Q-62, the successor of
-the OpenAI judge model, is open: two candidates passed a check with a real key.
-Q-64, what counts as a judge's answer, was filed on 2026-12-28 and is open.
+Q-63, older GenAI attribute names, was resolved on 2026-12-26; Q-62, the successor of
+the OpenAI judge model, and Q-64, what counts as a judge's answer, on 2026-12-28.
+Q-65, which steps the judge sees, was filed that day and is open.
 
 What still does not work is listed in
 [docs/known-limitations.md](docs/known-limitations.md).

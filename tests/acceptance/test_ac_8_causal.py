@@ -351,28 +351,22 @@ def test_judge_ranks_caps_and_drops_hallucinated_ids() -> None:
     confs = [e.confidence for e in edges]
     assert confs == sorted(confs, reverse=True)
     assert all(0.0 <= c <= 1.0 for c in confs)
-    # o5 (1.7 clamped to 1.0) ranks first; the top-k window is
-    # [o5, ghost, o2, o3, o6] so ghost is dropped and o1/o4 fall outside.
-    assert ids == ["o5", "o2", "o3", "o6"]
+    # o5 (1.7 clamped to 1.0) ranks first; ghost is dropped before the cap
+    # (Q-64), so the top-k window is [o5, o2, o3, o6, o1] and o4 falls outside.
+    assert ids == ["o5", "o2", "o3", "o6", "o1"]
     assert edges[0].confidence == 1.0
     assert all(e.method == "LLM_JUDGE" and e.judge_model == "stub-judge" for e in edges)
-    assert {e.evidence for e in edges} == {"overconfident", "strong", "mid", "low"}
+    assert {e.evidence for e in edges} == {"overconfident", "strong", "mid", "low", "weak"}
 
 
 @pytest.mark.parametrize(
     ("reply", "expected"),
     [
         ('{"hypotheses": []}', []),
-        ('{"hypotheses": {"a": 1}}', []),
         (
             'Here you go:\n```json\n{"hypotheses": [{"observation_id": "o1", '
             '"confidence": 0.5, "reason": "r"}]}\n```',
             [JudgeHypothesis("o1", 0.5, "r")],
-        ),
-        (
-            '{"hypotheses": [{"observation_id": "o1", "confidence": NaN, '
-            '"reason": "nan"}]}',
-            [],
         ),
     ],
 )
@@ -380,18 +374,19 @@ def test_judge_reply_parsing(reply: str, expected: list[JudgeHypothesis]) -> Non
     assert _parse_judge_json(reply) == expected
 
 
-@pytest.mark.parametrize("reply", ['"x"', "null", "[1, 2]"])
-def test_judge_reply_without_object_is_a_clean_error(reply: str) -> None:
-    """A non-object reply is a ValueError (the pipeline then marks the judge
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '"x"', "null", "[1, 2]", '{"hypotheses": {"a": 1}}',
+        '[{"observation_id": "o1", "confidence": 0.5}]',
+        '{"hypotheses": [{"observation_id": "o1", "confidence": NaN, "reason": "nan"}]}',
+    ],
+)
+def test_judge_reply_without_hypotheses_is_a_clean_error(reply: str) -> None:
+    """A reply without a usable list (Q-64) is a ValueError (the pipeline then marks the judge
     as skipped), never an AttributeError crash."""
     with pytest.raises(ValueError):
         _parse_judge_json(reply)
-
-
-def test_judge_reply_bare_list_yields_no_hypotheses() -> None:
-    """A top-level list is not the {"hypotheses": [...]} envelope: no edge
-    is invented from it, and parsing does not crash."""
-    assert _parse_judge_json('[{"observation_id": "o1", "confidence": 0.5}]') == []
 
 
 def test_judge_replay_supported_correct_per_framework() -> None:

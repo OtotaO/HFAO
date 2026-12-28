@@ -302,16 +302,14 @@ Telling them apart needs a change to the SPEC §4.1 schema (§16 Q-63).
 
 ## Open SPEC §16 questions
 
-Q-22 to Q-61 and Q-63 are resolved in
+Q-22 to Q-64 are resolved in
 [SPEC §16](https://github.com/OtotaO/HFAO/blob/main/SPEC.md) and implemented,
 except Q-35: MCP sign-in with Hugging Face or OIDC is deferred to after v1.0.0
 ([MCP server](#mcp-server-accepts-api-keys-only), [SSO](#sso-is-not-wired)).
 
-Two questions are open. For Q-62, two successors passed a check with a real key,
-`gpt-5.4-mini` and the cheaper `gpt-6-luna`, which OpenAI recommends; the choice is not
-made yet. SPEC §16 holds a proposed answer for Q-64:
+One question is open. SPEC §16 holds a proposed answer, which is neither decided nor
+implemented:
 
 | Question | Topic | Today | Workaround |
 | :-- | :-- | :-- | :-- |
-| Q-62 | Successor of the OpenAI judge model | The default OpenAI judge is `gpt-4o-mini`. OpenAI's SDK lists it as shutting down on 2027-01-14; after that its calls fail. The default Anthropic judge is not affected. | If you use the OpenAI judge, set `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to `gpt-6-luna` or `gpt-5.4-mini` before that date. |
-| Q-64 | What counts as a judge's answer | When attribution runs again and the judge answers `{}` or names only observations that do not exist, that counts as "blames nothing" and deletes the hypotheses of the earlier run. | Run the attribution again. |
+| Q-65 | Which steps the judge sees | The judge is shown five candidate steps. In a trace with more steps than that, the one that failed may not be among them, and the judge can then blame another. | Look at the failed steps of the trace as well as at the hypotheses. |

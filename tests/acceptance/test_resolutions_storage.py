@@ -10,11 +10,13 @@ The ``backend`` fixture runs a test on DuckDB and, when
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -23,7 +25,13 @@ import pytest
 from hfao.cli import _export_duckdb_parquet  # pyright: ignore[reportPrivateUsage]
 from hfao.compute.causal import AttributionResult, attribute_failure, counterfactual
 from hfao.compute.causal.counterfactual import DeterministicReplayDriver
-from hfao.compute.causal.judge import HFJudge, JudgeHypothesis, select_usable_judge
+from hfao.compute.causal.judge import (
+    HFJudge,
+    Judge,
+    JudgeHypothesis,
+    OpenAIJudge,
+    select_usable_judge,
+)
 from hfao.config import HFAOConfig
 from hfao.schema.causal import CausalEdge, Method
 from hfao.schema.events import CostBreakdown, Observation, TokenUsage
@@ -369,7 +377,7 @@ class _Judge:
         return [JudgeHypothesis(o, 0.5, "because") for o in self._blamed]
 
 
-def _attribute(b: StorageBackend, judge: _Judge) -> AttributionResult:
+def _attribute(b: StorageBackend, judge: Judge) -> AttributionResult:
     return attribute_failure(
         b, project_id="p1", trace_id="t1", config=HFAOConfig(), judge=judge
     )
@@ -400,9 +408,62 @@ def test_rerun_replaces_hypotheses_but_a_skipped_judge_keeps_them(
     assert _stored(backend, "STATIC") == set()
     assert _stored(backend, "LLM_JUDGE") == {"o1"}
 
-    # The judge ran and blamed nothing that exists: that is a result too.
-    assert _attribute(backend, _Judge("no-such-span")).skipped_judge is False
-    assert _stored(backend, "LLM_JUDGE") == set()
+    # Nor is an answer about nothing that exists one (Q-64).
+    assert _attribute(backend, _Judge("no-such-span")).skipped_judge is True
+    assert _stored(backend, "LLM_JUDGE") == {"o1"}
+
+
+def _model(reply: Any) -> OpenAIJudge:
+    """The real judge, with a client that answers ``reply``."""
+    choice = SimpleNamespace(
+        finish_reason="stop", message=SimpleNamespace(content=json.dumps(reply))
+    )
+    create = lambda **_: SimpleNamespace(choices=[choice])  # noqa: E731
+    judge = OpenAIJudge(model="m")
+    judge._client = SimpleNamespace(  # pyright: ignore[reportPrivateUsage]
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    return judge
+
+
+def test_only_an_answer_about_what_the_judge_saw_replaces_hypotheses(
+    backend: StorageBackend,
+) -> None:
+    """Q-64, on both databases."""
+    backend.write_events(
+        [
+            _obs("root"),
+            _obs("bad", parent_observation_id="root", status="error"),
+            _obs("apart"),
+        ]
+    )
+
+    def blame(*ids: str) -> dict[str, Any]:
+        top = len(ids)
+        return {
+            "hypotheses": [
+                {"observation_id": i, "confidence": 0.9 - n / top / 10, "reason": "r"}
+                for n, i in enumerate(ids)
+            ]
+        }
+
+    ghosts = [f"ghost{i}" for i in range(6)]
+    for reply, skipped, stored in (
+        (blame("bad"), False, {"bad"}),
+        ({}, True, {"bad"}),
+        ({"hypotheses": None}, True, {"bad"}),
+        (blame(*ghosts), True, {"bad"}),
+        (blame("apart"), True, {"bad"}),  # real, but not in the prompt
+        (blame("root"), False, {"root"}),  # an ancestor in the prompt
+        (blame(*ghosts, "bad"), False, {"bad"}),  # not pushed out
+        (blame("apart", "root"), False, {"root"}),
+        ({"hypotheses": []}, False, set[str]()),
+    ):
+        result = _attribute(backend, _model(reply))
+        assert (result.skipped_judge, _stored(backend, "LLM_JUDGE")) == (skipped, stored), reply
+    # A judge that the caller wrote may look at the whole trace.
+    assert _attribute(backend, _Judge("apart")).skipped_judge is False
+    assert _stored(backend, "LLM_JUDGE") == {"apart"}
 
 
 def test_rerun_without_a_replay_keeps_verified_edges(

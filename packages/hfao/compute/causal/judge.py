@@ -301,8 +301,7 @@ class AnthropicJudge:
         observations: Sequence[Observation],
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
-        prompt = _render_trace(observations, candidates)
-        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+        return _ask(self.complete, observations, candidates)
 
     def complete(self, *, system: str, user: str) -> str:
         """Plain-text completion (§8.4 monitor NL→SQL uses this)."""
@@ -335,8 +334,7 @@ class OpenAIJudge:
         observations: Sequence[Observation],
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
-        prompt = _render_trace(observations, candidates)
-        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+        return _ask(self.complete, observations, candidates)
 
     def complete(self, *, system: str, user: str) -> str:
         """JSON-mode completion (§8.4 monitor NL→SQL uses this)."""
@@ -374,8 +372,7 @@ class HFJudge:
         observations: Sequence[Observation],
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
-        prompt = _render_trace(observations, candidates)
-        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+        return _ask(self.complete, observations, candidates)
 
     def complete(self, *, system: str, user: str) -> str:
         """Chat completion (§8.4 monitor NL→SQL uses this)."""
@@ -423,41 +420,42 @@ def stage3_judge(
     Confidence is clamped to ``[0.0, 1.0]``; a hypothesis whose confidence
     is not a finite number (NaN, ±inf) is dropped — ``min(1.0, nan)`` would
     otherwise rank it above every real edge.
+
+    Raises ``ValueError`` when the judge answered, but with nothing usable:
+    that is not the same as blaming nothing (§16 Q-64).
     """
     if not observations:
         return []
     candidates = _select_candidates(observations, hint_edges, k=k)
     if not candidates:
         return []
+    by_id = {o.observation_id: o for o in observations}
     # A judge may repeat an observation id; keep its highest-confidence
     # hypothesis so the persisted edge (keyed without confidence) is the
-    # strongest one, then apply the k cap.
+    # strongest one. An id that the judge made up never becomes an edge, nor
+    # takes the place of a real one under the k cap.
     best: dict[str, JudgeHypothesis] = {}
-    for hyp in judge.attribute(observations, candidates):
+    answer = judge.attribute(observations, candidates)
+    for hyp in answer:
         try:
             conf = float(hyp.confidence)
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(conf):
+        if not math.isfinite(conf) or hyp.observation_id not in by_id:
             continue
         prev = best.get(hyp.observation_id)
         if prev is None or conf > float(prev.confidence):
             best[hyp.observation_id] = hyp
+    if answer and not best:
+        raise ValueError("the judge's answer contained no usable hypothesis")
     hypotheses = sorted(best.values(), key=lambda h: float(h.confidence), reverse=True)
-    by_id = {o.observation_id: o for o in observations}
     project_id = observations[0].project_id
     trace_id = observations[0].trace_id
     now = datetime.now(timezone.utc)
     out: list[CausalEdge] = []
     for hyp in hypotheses[:k]:
-        target = by_id.get(hyp.observation_id)
-        if target is None:
-            # Judge hallucinated an observation id; skip silently — never
-            # invent an edge.
-            continue
+        target = by_id[hyp.observation_id]
         conf = float(hyp.confidence)
-        if not math.isfinite(conf):
-            continue
         # Per-observation replay support only — a trace-wide answer would
         # claim replay for e.g. a CrewAI span in a LangGraph-rooted trace.
         per_obs_replay = is_replay_supported(framework_of(target))
@@ -583,6 +581,29 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
     }
 
 
+def _ask(
+    complete: Callable[..., str],
+    observations: Sequence[Observation],
+    candidates: Sequence[Observation],
+) -> list[JudgeHypothesis]:
+    """The model's hypotheses about the observations that it was shown.
+
+    One about anything else is a guess and is dropped. ``ValueError`` when
+    nothing is left of an answer that did blame something (§16 Q-64).
+    """
+    prompt = _render_trace(observations, candidates)
+    shown = {
+        step["observation_id"]
+        for shown_candidate in json.loads(prompt)["trajectories"]
+        for step in shown_candidate["trajectory"]
+    }
+    hypotheses = _parse_judge_json(complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+    known = [h for h in hypotheses if h.observation_id in shown]
+    if hypotheses and not known:
+        raise ValueError("the judge named only observations that it was not shown")
+    return known
+
+
 def _render_trace(
     observations: Sequence[Observation], candidates: Sequence[Observation]
 ) -> str:
@@ -662,9 +683,7 @@ def _first_json_object(text: str) -> dict[str, object]:
     Tolerates code fences, a ``json`` marker, a prose preamble and trailing
     prose by scanning for each ``{`` and attempting a decode there. An object
     carrying a ``hypotheses`` key is preferred over an earlier object.
-    Raises ``ValueError`` when the reply contains no JSON object at all, or
-    only parts of a ``hypotheses`` envelope that was cut off, so a parse
-    failure is distinguishable from a judge that blamed nothing.
+    Raises ``ValueError`` when the reply contains no JSON object at all.
     """
     decoder = json.JSONDecoder()
     first: dict[str, object] | None = None
@@ -687,24 +706,22 @@ def _first_json_object(text: str) -> dict[str, object]:
         pos = max(end, idx + 1)
     if first is None:
         raise ValueError("judge reply contained no JSON object")
-    if '"hypotheses"' in text:
-        raise ValueError("judge reply contained only a part of its JSON object")
     return first
 
 
 def _parse_judge_json(raw: str) -> list[JudgeHypothesis]:
     """Parse the judge JSON envelope; tolerate code fences and stray prose.
 
-    Raises ``ValueError`` when no whole JSON object can be found (the pipeline then
-    reports ``skipped_judge=True``). Returns ``[]`` for a valid object with
-    no usable hypotheses — the genuine "judge blamed nothing" case. Entries
-    with a missing id, or a confidence that is a bool or not a finite number,
-    are dropped — never invent an edge.
+    Returns ``[]`` for an empty ``hypotheses`` list, the genuine "judge blamed
+    nothing" case. Entries with a missing id, or a confidence that is a bool or
+    not a finite number, are dropped — never invent an edge. Raises
+    ``ValueError`` without a ``hypotheses`` list or when every entry was
+    dropped; the pipeline then reports ``skipped_judge=True`` (§16 Q-64).
     """
     payload = _first_json_object(raw)
     raw_hypotheses = payload.get("hypotheses")
     if not isinstance(raw_hypotheses, list):
-        return []
+        raise ValueError("judge reply contained no list of hypotheses")
     out: list[JudgeHypothesis] = []
     for entry in cast("list[object]", raw_hypotheses):
         if not isinstance(entry, dict):
@@ -730,6 +747,8 @@ def _parse_judge_json(raw: str) -> list[JudgeHypothesis]:
                 reason=str(reason),
             )
         )
+    if raw_hypotheses and not out:
+        raise ValueError("judge reply contained no usable hypothesis")
     return out
 
 

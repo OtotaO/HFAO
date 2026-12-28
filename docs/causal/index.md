@@ -203,19 +203,13 @@ A hypothesis naming an observation id that is not in the trace is dropped.
 the extra `hfao[judge]` (`uv sync --extra judge`). The container images include
 them, the base install does not.
 
-!!! warning "Using the OpenAI judge? Set a model before 2027-01-14"
-    `gpt-4o-mini`, the default OpenAI judge, is listed by OpenAI's SDK as shutting
-    down on that date. Its successor is an [open question](../known-limitations.md#open-spec-16-questions).
-    Set both `HFAO_JUDGE_PROVIDER=openai` and `HFAO_JUDGE_MODEL` to another
-    model; without the provider, the model does not reach the OpenAI judge.
-
 !!! warning "Check `skipped_judge`"
     HFAO tries the configured provider (`HFAO_JUDGE_PROVIDER`), then
     Anthropic, OpenAI and Hugging Face, and takes a provider only when its SDK
     is importable and its credential is present (`ANTHROPIC_API_KEY`,
     `OPENAI_API_KEY`, or a Hugging Face token). `HFAO_JUDGE_MODEL` goes to the
     configured provider; an Anthropic or OpenAI fallback uses its own default
-    (`claude-haiku-4-5`, `gpt-4o-mini`). Hugging Face has no default model: it
+    (`claude-haiku-4-5`, `gpt-6-luna`). Hugging Face has no default model: it
     is used only when `HFAO_JUDGE_MODEL` is set to something other than
     `claude-haiku-4-5`, and then receives that model id, even one meant for
     another provider.
@@ -223,8 +217,10 @@ them, the base install does not.
     With no usable provider, Stage 3 is skipped: the static edges are still
     stored, the result has `skipped_judge=True`, and "no judge provider is
     available" is logged with what each one lacks. The same flag is set when a
-    judge call fails, or the model refuses or is cut off before its answer is complete.
-    Hypotheses from an earlier run are then kept.
+    judge call fails, the model refuses or is cut off, or its answer has no usable
+    hypothesis: no `hypotheses` list, or only observations it was not shown. The
+    hypotheses of an earlier run are then kept. An empty list means that the judge
+    blames nothing, and clears them.
 
     `select_judge`, for callers that want a judge object in any case, returns
     the configured provider's judge when none is usable. That one fails on

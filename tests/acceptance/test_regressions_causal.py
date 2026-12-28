@@ -496,10 +496,17 @@ def test_parse_judge_json_raises_when_the_envelope_is_cut(end: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "reply", ['{"hypotheses": []}', "{}", '{"hypotheses": {"a": 1}}']
+    "reply",
+    [
+        "{}", '{"hypotheses": {"a": 1}}', '{"hypotheses": null}', '{"hypotheses": [1]}',
+        '{"hypotheses": [{"confidence": 0.5}]}',
+    ],
 )
-def test_parse_judge_json_empty_object_means_no_hypotheses(reply: str) -> None:
-    assert _parse_judge_json(reply) == []
+def test_parse_judge_json_raises_without_a_usable_list(reply: str) -> None:
+    """Q-64: only an empty list blames nothing."""
+    assert _parse_judge_json('{"hypotheses": []}') == []
+    with pytest.raises(ValueError):
+        _parse_judge_json(reply)
 
 
 @pytest.mark.parametrize("bad", ["NaN", '"nan"', "Infinity", "-Infinity", "true"])
