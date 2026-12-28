@@ -487,6 +487,14 @@ def test_parse_judge_json_raises_when_no_object(reply: str) -> None:
         _parse_judge_json(reply)
 
 
+@pytest.mark.parametrize("end", ["", ",", ", {", ', {"observation_id": "b"', "]"])
+def test_parse_judge_json_raises_when_the_envelope_is_cut(end: str) -> None:
+    """A complete entry inside a cut-off envelope is not the whole answer."""
+    for fence in ("", "```json\n"):
+        with pytest.raises(ValueError):
+            _parse_judge_json(fence + _HYP.removesuffix("]}") + end)
+
+
 @pytest.mark.parametrize(
     "reply", ['{"hypotheses": []}', "{}", '{"hypotheses": {"a": 1}}']
 )

@@ -172,6 +172,9 @@ section covers the work on this branch since `main`.
 - **Monitors about tool or LLM calls** — a monitor whose SQL a judge model wrote could
   filter on a `type` that does not exist and never fire. The prompt now names the types
   (§8.4). SQL is written once, so create an affected monitor again.
+- **Cut-off judge answers** — an answer that the provider cut off could count as "blames
+  nothing" and delete the hypotheses of an earlier run. It is now a skipped judge, which
+  keeps them (§8.1, Q-31).
 - **Percentile monitors on ClickHouse** — "p95 latency" failed at every evaluation. The
   backend now translates the aggregates that only DuckDB has; existing monitors start
   to work (§6.2, §8.4).

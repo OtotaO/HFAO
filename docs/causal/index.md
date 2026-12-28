@@ -223,7 +223,8 @@ them, the base install does not.
     With no usable provider, Stage 3 is skipped: the static edges are still
     stored, the result has `skipped_judge=True`, and "no judge provider is
     available" is logged with what each one lacks. The same flag is set when a
-    judge call fails or the model answers without text, as in a refusal.
+    judge call fails, or the model refuses or is cut off before its answer is complete.
+    Hypotheses from an earlier run are then kept.
 
     `select_judge`, for callers that want a judge object in any case, returns
     the configured provider's judge when none is usable. That one fails on

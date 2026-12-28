@@ -552,6 +552,7 @@ class _FakeLLM:
 
     def __init__(self, text: str | None) -> None:
         self.text = text  # None: the model refused
+        self.stop: str | None = None  # why the answer ended, if not normally
         self.path = ""
         self.headers: Any = None
         self.body: dict[str, Any] = {}
@@ -562,13 +563,14 @@ class _FakeLLM:
             return {
                 "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
                 "content": [{"type": "text", "text": self.text}] if self.text else [],
-                "stop_reason": "end_turn" if self.text else "refusal", "stop_sequence": None,
+                "stop_reason": self.stop or ("end_turn" if self.text else "refusal"),
+                "stop_sequence": None,
                 "usage": {"input_tokens": 1, "output_tokens": 1},
             }
         message = {"role": "assistant", "content": self.text}
         return {
             "id": "c", "object": "chat.completion", "created": 1, "model": "m",
-            "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+            "choices": [{"index": 0, "finish_reason": self.stop or "stop", "message": message}],
         }
 
     def check(self, provider: str, system: str, user: str) -> None:
@@ -684,6 +686,37 @@ def test_a_refusal_is_not_a_verdict(
 ) -> None:
     with _provider(judge_env, provider, None):
         assert _attribute(failed_trace).skipped_judge is True
+
+
+@pytest.mark.parametrize(
+    ("provider", "stop"),
+    [("anthropic", "max_tokens"), ("openai", "length"), ("openai", "content_filter")],
+)
+def test_a_cut_off_answer_is_not_a_verdict(
+    provider: str, stop: str, judge_env: pytest.MonkeyPatch, failed_trace: DuckDBBackend
+) -> None:
+    """The model was still writing: what it blamed earlier stays (Q-31)."""
+    blamed = '{"hypotheses": [{"observation_id": "o1", "confidence": 0.7, "reason": "r"}'
+
+    def stored() -> list[str]:
+        edges = failed_trace.get_causal_edges("p1", "t1")
+        return [e.target_observation_id for e in edges if e.method == "LLM_JUDGE"]
+
+    with _provider(judge_env, provider, blamed + "]}") as llm:
+        assert _attribute(failed_trace).skipped_judge is False
+        assert stored() == ["o1"]
+        for text in (blamed, blamed + "]}", '{"hypotheses": []}'):
+            llm.text, llm.stop = text, stop
+            assert _attribute(failed_trace).skipped_judge is True
+            assert stored() == ["o1"]
+        # Cut off, but the provider does not say so.
+        llm.text, llm.stop = blamed, None
+        assert _attribute(failed_trace).skipped_judge is True
+        assert stored() == ["o1"]
+        # A complete answer that blames nothing does count.
+        llm.text = '{"hypotheses": []}'
+        assert _attribute(failed_trace).skipped_judge is False
+        assert stored() == []
 
 
 def test_missing_sdk_is_logged_with_the_extra(

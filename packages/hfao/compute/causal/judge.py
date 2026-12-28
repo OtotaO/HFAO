@@ -313,6 +313,7 @@ class AnthropicJudge:
             system=system,
             messages=[{"role": "user", "content": user}],
         )
+        _assert_finished(resp, "stop_reason")
         return _extract_anthropic_text(resp)
 
 
@@ -348,6 +349,7 @@ class OpenAIJudge:
             ],
             response_format={"type": "json_object"},
         )
+        _assert_finished(resp.choices[0], "finish_reason")
         return resp.choices[0].message.content or ""
 
 
@@ -388,6 +390,7 @@ class HFJudge:
             ],
             max_tokens=1024,
         )
+        _assert_finished(resp.choices[0], "finish_reason")
         return resp.choices[0].message.content or ""
 
 
@@ -622,6 +625,24 @@ def _render_trace(
             return text
 
 
+# Why a provider ended an answer before the model was done with it. Endpoints
+# that only imitate a provider may give no reason, or another one.
+_UNFINISHED = frozenset(
+    {"length", "content_filter", "max_tokens", "model_context_window_exceeded", "refusal"}
+)
+
+
+def _assert_finished(answer: Any, field_name: str) -> None:
+    """Raise ``ValueError`` for an answer that was cut off or refused.
+
+    It says nothing about the trace, so it must not replace the hypotheses of
+    an earlier run (§16 Q-31), however well its text happens to parse.
+    """
+    reason = getattr(answer, field_name, None)
+    if isinstance(reason, str) and reason in _UNFINISHED:
+        raise ValueError(f"the judge did not finish its answer: {reason}")
+
+
 def _extract_anthropic_text(response: Any) -> str:
     """Concatenate text blocks from an Anthropic ``Messages.create`` response.
 
@@ -641,8 +662,9 @@ def _first_json_object(text: str) -> dict[str, object]:
     Tolerates code fences, a ``json`` marker, a prose preamble and trailing
     prose by scanning for each ``{`` and attempting a decode there. An object
     carrying a ``hypotheses`` key is preferred over an earlier object.
-    Raises ``ValueError`` when the reply contains no JSON object at all, so a
-    parse failure is distinguishable from a judge that blamed nothing.
+    Raises ``ValueError`` when the reply contains no JSON object at all, or
+    only parts of a ``hypotheses`` envelope that was cut off, so a parse
+    failure is distinguishable from a judge that blamed nothing.
     """
     decoder = json.JSONDecoder()
     first: dict[str, object] | None = None
@@ -665,13 +687,15 @@ def _first_json_object(text: str) -> dict[str, object]:
         pos = max(end, idx + 1)
     if first is None:
         raise ValueError("judge reply contained no JSON object")
+    if '"hypotheses"' in text:
+        raise ValueError("judge reply contained only a part of its JSON object")
     return first
 
 
 def _parse_judge_json(raw: str) -> list[JudgeHypothesis]:
     """Parse the judge JSON envelope; tolerate code fences and stray prose.
 
-    Raises ``ValueError`` when no JSON object can be found (the pipeline then
+    Raises ``ValueError`` when no whole JSON object can be found (the pipeline then
     reports ``skipped_judge=True``). Returns ``[]`` for a valid object with
     no usable hypotheses — the genuine "judge blamed nothing" case. Entries
     with a missing id, or a confidence that is a bool or not a finite number,
