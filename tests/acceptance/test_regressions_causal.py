@@ -938,7 +938,7 @@ def test_select_judge_falls_back_to_openai_with_its_model(
     no_judge_env.setenv("OPENAI_API_KEY", "sk-test")
     judge = select_judge(HFAOConfig())
     assert isinstance(judge, OpenAIJudge)
-    assert judge.model == "gpt-4o-mini"
+    assert judge.model == "gpt-6-luna"
 
 
 def test_select_judge_prefers_anthropic_when_usable(
@@ -957,7 +957,7 @@ def test_select_judge_openai_provider_model(no_judge_env: pytest.MonkeyPatch) ->
     no_judge_env.setenv("OPENAI_API_KEY", "o")
     default = select_judge(HFAOConfig(judge_provider="openai"))
     assert isinstance(default, OpenAIJudge)
-    assert default.model == "gpt-4o-mini"
+    assert default.model == "gpt-6-luna"
     custom = select_judge(HFAOConfig(judge_provider="openai", judge_model="gpt-4o"))
     assert isinstance(custom, OpenAIJudge)
     assert custom.model == "gpt-4o"

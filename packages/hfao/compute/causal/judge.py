@@ -125,7 +125,7 @@ class DeterministicJudge:
 # Appendix A default names the Anthropic model; it is only passed to another
 # provider when the user overrode it.
 _DEFAULT_JUDGE_MODEL = "claude-haiku-4-5"
-_PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-4o-mini"}
+_PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-6-luna"}
 
 
 def select_judge(config: HFAOConfig) -> Judge:

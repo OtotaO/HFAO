@@ -589,7 +589,7 @@ class _FakeLLM:
         else:
             assert self.path == "/v1/chat/completions"
             assert self.headers["authorization"] == "Bearer key"
-            assert self.body["model"] == "gpt-4o-mini"
+            assert self.body["model"] == "gpt-6-luna"
             assert self.body["response_format"] == {"type": "json_object"}
             first, message = self.body["messages"]
             assert first["role"] == "system" and system in first["content"]

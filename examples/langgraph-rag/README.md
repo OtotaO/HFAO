@@ -12,7 +12,7 @@ python examples/langgraph-rag/app.py "How long does HFAO keep raw events?"
 The retriever is a keyword scorer over four passages hard-coded in `app.py`,
 so only the generate node needs a key. It is a toy: it ranks by shared words
 and returns the top two. Set `OPENAI_MODEL` to change the chat model (default
-`gpt-4o-mini`).
+`gpt-6-luna`).
 
 Per SPEC §12.2 the wiring is `hfao.init()` (which auto-detects
 `openinference-instrumentation-langchain`) plus `langgraph_extra.install()`
