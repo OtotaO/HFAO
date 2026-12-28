@@ -2554,6 +2554,7 @@ Three milestones, each ends with a tagged release.
 - **Q-63 resolved (2026-12-26)** — Greenlight as proposed; §5.2 is amended with this entry. *Rationale:* a span stored with zero tokens and no error is a silent loss.
 - **Q-62 resolved (2026-12-28)** — `gpt-6-luna` instead of the proposed `gpt-5.4-mini`; §8.1 is amended with this entry. *Rationale:* it did as well in the key check, costs less, and is the replacement that OpenAI names.
 - **Q-64 resolved (2026-12-28)** — Greenlight as proposed. *Rationale:* an unusable answer says nothing about the trace, so it must not delete what an earlier one found.
+- **Q-65 resolved (2026-12-28)** — Greenlight as proposed. *Rationale:* a judge cannot name a step that it was not shown.
 
 ### 16.2 Q-10a draft — Experiment schema proposal block
 
