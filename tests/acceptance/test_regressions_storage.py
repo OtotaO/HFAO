@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import msgspec
@@ -582,11 +583,18 @@ class _StubClient:
         self.fail = fail
         self.calls: list[tuple[str, dict[str, object]]] = []
 
+    def close(self) -> None: ...
+
     def query(self, sql: str, parameters: dict[str, object]) -> _StubResult:
         self.calls.append((sql, parameters))
-        return _StubResult(3)
+        res = _StubResult(3)
+        if "SELECT count()" not in sql:
+            res.result_rows = []  # no saved costs, no unfinished purge
+        return res
 
-    def command(self, sql: str, parameters: dict[str, object]) -> None:
+    def command(
+        self, sql: str, parameters: dict[str, object], settings: object = None
+    ) -> None:
         self.calls.append((sql, parameters))
         if self.fail:
             raise RuntimeError("mutation rejected")
@@ -597,6 +605,7 @@ def _stub_ch(client: _StubClient) -> chb.ClickHouseBackend:
 
     b = object.__new__(chb.ClickHouseBackend)
     b._client = client  # noqa: SLF001
+    b._connect = lambda **_: client  # type: ignore[method-assign]  # noqa: SLF001 — no server
     b._lock = threading.RLock()  # noqa: SLF001
     return b
 
@@ -607,12 +616,13 @@ def test_clickhouse_purge_binds_params_and_returns_counts() -> None:
     before = datetime(2026, 4, 1, 21, 0, 0, tzinfo=timezone(timedelta(hours=9)))
     counts = _stub_ch(client).purge_old(payload, before=before)
     assert counts == {"events": 3, "scores": 3, "causal_edges": 3}
-    alters = [c for c in client.calls if c[0].startswith("ALTER TABLE")]
-    assert len(alters) == 3
+    deletes = [c for c in client.calls if c[0].startswith("ALTER TABLE") and "DELETE" in c[0]]
+    assert len(deletes) == 3
     for sql, params in client.calls:
         assert payload not in sql
         assert params["p"] == payload
-        assert params["b"] == "2026-04-01 12:00:00.000"  # UTC instant
+        if "%(b)s" in sql:
+            assert params["b"] == "2026-04-01 12:00:00.000"  # UTC instant
 
 
 def test_clickhouse_purge_cutoff_is_parsed_as_utc() -> None:
@@ -622,10 +632,10 @@ def test_clickhouse_purge_cutoff_is_parsed_as_utc() -> None:
     to match the DateTime64(3, 'UTC') columns (§4.3, §6.4)."""
     client = _StubClient()
     _stub_ch(client).purge_old("p1", before=datetime(2026, 4, 1, tzinfo=timezone.utc))
-    assert len(client.calls) == 6
-    for sql, _params in client.calls:
-        assert "toDateTime64(%(b)s, 3, 'UTC')" in sql
-        assert "toDateTime64(%(b)s, 3)" not in sql
+    dated = [sql for sql, _params in client.calls if "%(b)s" in sql]
+    assert len(dated) == 6  # count + mark for events, count + delete for the others
+    for sql in dated:
+        assert sql.count("%(b)s") == sql.count("toDateTime64(%(b)s, 3, 'UTC')")
 
 
 def test_clickhouse_purge_propagates_errors_to_retention(tmp_path: Path) -> None:
@@ -680,3 +690,77 @@ def test_bulk_write_mixed_maps_and_duplicate_keys() -> None:
     assert trace0["o0"].name == "replaced"
     assert trace0["o50"].metadata == {}
     assert {o.observation_id: o for o in b.get_trace("p1", "t1")}["o1"].metadata == {"k": "1"}
+
+
+def test_search_returns_one_whole_trace_row_per_trace() -> None:
+    """§9.2 ``search_traces -> list[TraceSummary]``: a chatty trace used to
+    fill the limit with one row per matching span."""
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+
+    def _span(trace: str, i: int, name: str, status: Any = "ok") -> Observation:
+        return Observation(
+            project_id="p",
+            trace_id=trace,
+            observation_id=f"{trace}-{i}",
+            name=name,
+            type="SPAN",
+            status=status,
+            start_time=now + timedelta(seconds=i),
+            ingested_at=now,
+        )
+
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    try:
+        backend.write_events(
+            [
+                *(_span("chatty", i, "needle") for i in range(10, 20)),
+                _span("chatty", 20, "other", "error"),
+                _span("quiet", 1, "needle"),
+                _span("miss", 2, "other"),
+            ]
+        )
+        rows = backend.search_traces_text("p", "NEEDLE", limit=2)
+        listed = {r["trace_id"]: r for r in backend.list_traces("p")}
+    finally:
+        backend.close()
+    assert [r["trace_id"] for r in rows] == ["chatty", "quiet"]
+    assert rows[0]["span_count"] == 11
+    assert rows[0]["has_error"] is True
+    assert rows == [listed["chatty"], listed["quiet"]]
+
+
+@pytest.mark.parametrize(
+    "call", ["stats(input)", "input.stats()", '"STATS"(input)', "system.main.stats(input)"]
+)
+def test_column_statistics_do_not_cross_projects(call: str) -> None:
+    """§13.5: DuckDB's stats() prints the min/max of the unfiltered table."""
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    backend = DuckDBBackend(":memory:")
+    backend.init_schema()
+    try:
+        backend.write_events(
+            Observation(
+                project_id=p,
+                trace_id=p,
+                observation_id=p,
+                name="n",
+                type="SPAN",
+                start_time=now,
+                ingested_at=now,
+                input=f"secret of {p}",
+            )
+            for p in ("mine", "victim")
+        )
+        for sql in (
+            f"SELECT {call} FROM events",
+            f"SELECT 1 FROM events ORDER BY {call}",
+            f"WITH x AS (SELECT {call} AS s FROM scores s2, events) SELECT * FROM x",
+        ):
+            with pytest.raises(PermissionError):
+                backend.execute_readonly_sql("mine", sql)
+        with pytest.raises(PermissionError):
+            backend.list_traces("mine", where_sql=f"error({call}) IS NULL")
+        assert backend.project_ids() == {"mine", "victim"}
+    finally:
+        backend.close()

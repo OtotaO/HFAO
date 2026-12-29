@@ -195,10 +195,13 @@ _WHERE_FORBIDDEN_WORDS = frozenset(
 )
 
 
-# Functions that read host state (env, files, network) or whole relations.
+# Functions that read host state (env, files, network), whole relations, or
+# column statistics: DuckDB's ``stats(col)`` prints the min and max of the
+# unfiltered table, other projects included (§13.5).
 # Union of both dialects: a name harmless in one engine is still refused.
-_WHERE_FORBIDDEN_FUNCTIONS = frozenset(
+FORBIDDEN_FUNCTIONS = frozenset(
     {
+        "stats", "write_log", "sleep_ms", "pg_sleep",
         "getenv", "current_setting", "getvariable", "query", "query_table",
         "read_text", "read_blob", "read_csv", "read_csv_auto", "read_json",
         "read_json_auto", "read_json_objects", "read_ndjson", "read_parquet",
@@ -247,7 +250,7 @@ def assert_where_fragment(
             raise PermissionError("Qualified names are not allowed in where_sql")
         if (
             name is not None
-            and name in _WHERE_FORBIDDEN_FUNCTIONS
+            and name in FORBIDDEN_FUNCTIONS
             and nxt is not None
             and nxt.kind == "punct"
             and nxt.text == "("

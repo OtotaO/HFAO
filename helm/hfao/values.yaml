@@ -1,22 +1,29 @@
 # Default values for the HFAO Helm chart (SPEC §6.1 Kubernetes shape).
 #
-# The chart ships two Deployments:
+# With hot.backend=clickhouse (the default) the chart ships three Deployments:
 #
-#   * cockpit  — Gradio cockpit (§10) on :7860. Port 4319 is reserved for
-#                MCP Streamable HTTP (§9), which the cockpit image does not
-#                start yet (docs/mcp.md, "Starting it").
+#   * cockpit  — Gradio cockpit (§10) on :7860 and the MCP server (§9) on
+#                :4319/mcp.
 #   * ingest   — Granian OTLP/HTTP (§5.1, §7.1) on :4318.
+#   * worker   — background workers (§16 Q-28): cost rollup, monitors,
+#                anomaly detection, retention, causal attribution. Always one
+#                pod: a second would send every alert twice.
 #
-# Both wear the same external hot-tier + control-plane configuration
+# All wear the same external hot-tier + control-plane configuration
 # (ClickHouse + managed Postgres + optional Redis Streams buffer). To
 # point at ClickHouse Cloud, override the ``hot.clickhouseDsn`` value.
+#
+# With hot.backend=duckdb one process owns the database file (§16 Q-25), so
+# there is one Deployment: the cockpit, with a single pod that serves all of
+# the above from a persistent volume. For small installs; see ``persistence``.
 
 # Identity overrides — defaults derive resource names from .Release.Name
 # + .Chart.Name. Set to override either piece.
 #
-# No HFAO images are published yet: build docker/cockpit.Dockerfile and
-# docker/ingest.Dockerfile, push them to your registry, and set
-# image.repository/tag and imageIngest.repository/tag.
+# No HFAO images are published yet: build docker/cockpit.Dockerfile,
+# docker/ingest.Dockerfile and docker/worker.Dockerfile, push them to your
+# registry, and set repository and tag of image, imageIngest and imageWorker.
+# The DuckDB shape needs the cockpit image only.
 nameOverride: ""
 fullnameOverride: ""
 
@@ -26,6 +33,10 @@ image:
   pullPolicy: IfNotPresent
 imageIngest:
   repository: ghcr.io/f8n-ai/hfao-ingest
+  tag: ""
+  pullPolicy: ""    # defaults to image.pullPolicy
+imageWorker:
+  repository: ghcr.io/f8n-ai/hfao-worker
   tag: ""
   pullPolicy: ""    # defaults to image.pullPolicy
 
@@ -38,17 +49,18 @@ environment: production
 judge:
   provider: anthropic
   model: claude-haiku-4-5
+  autoDailyLimit: 200  # calls per day by the worker, 0 is off
 
 # Hot tier — clickhouse for the K8s shape per §6.1. Override the DSN to
 # point at ClickHouse Cloud / Operator-managed ClickHouse.
 hot:
-  backend: clickhouse
+  backend: clickhouse   # or duckdb: one pod, see above
   # HTTP interface (clickhouse-connect): port 8123, or clickhouses://...:8443
   # for TLS / ClickHouse Cloud. Not the native-protocol port 9000.
   clickhouseDsn: ""   # e.g. clickhouse://user:pass@clickhouse:8123/hfao
 
-# Control plane DSN — managed Postgres per §6.1. Not implemented yet:
-# ControlPlane accepts SQLite only (SPEC §16 Q-26, pending).
+# Control plane DSN — managed Postgres per §6.1. With hot.backend=duckdb an
+# empty value means a SQLite file on the persistent volume.
 control:
   dsn: ""             # e.g. postgresql://hfao:hfao@postgres:5432/hfao_control
 
@@ -58,15 +70,28 @@ redis:
 
 # Body offload (§6.6). Only a local filesystem body store exists (§16 Q-6);
 # an s3:// / r2:// / hf:// value is treated as a local directory name. Use
-# a path on a persistent volume shared by every cockpit and ingest pod
-# (this chart does not mount one; add it yourself).
+# a path on a persistent volume shared by the cockpit, every ingest pod and the worker,
+# whose retention pass prunes it (this chart mounts none on ClickHouse; add it
+# with extraVolumes and extraVolumeMounts below). With hot.backend=duckdb the default is /data/bodies on the volume.
 bodies:
   path: ""            # e.g. /data/bodies
+
+# The volume of the DuckDB shape, mounted at /data. Unused on ClickHouse.
+persistence:
+  size: 10Gi
+  storageClass: ""    # empty: the cluster's default
 
 # Warm tier (§6.3). Rendered as HFAO_HF_BUCKET, which nothing reads in v1:
 # the warm-tier sync is deferred (§16 Q-13); export manually with
 # `hfao parquet export --hf-bucket`.
 hfBucket: ""          # e.g. f8n-ai/hfao-warm
+
+# The first cockpit login (§16 Q-49), created at start while the control plane
+# has no user; ignored afterwards. Set both, or create the user by hand as the
+# install notes say.
+admin:
+  user: ""            # e.g. admin
+  passwordSecretRef: "" # K8s Secret name. Key: admin-password.
 
 # Optional generic OIDC (§13.3).
 oidc:
@@ -80,7 +105,7 @@ mcp:
 # --- Cockpit -------------------------------------------------------------
 
 cockpit:
-  replicaCount: 1
+  replicaCount: 1     # ignored with hot.backend=duckdb: always 1
   service:
     type: ClusterIP
     httpPort: 7860
@@ -116,6 +141,21 @@ ingest:
   tolerations: []
   affinity: {}
 
+# --- Worker --------------------------------------------------------------
+
+worker:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1
+      memory: 1Gi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 # --- Ingress (optional) --------------------------------------------------
 
 ingress:
@@ -128,11 +168,9 @@ ingress:
         - path: /            # cockpit
           service: cockpit
           port: 7860
-        # MCP Streamable HTTP (§9.1). Enable once something serves :4319;
-        # the cockpit image does not start the MCP server yet.
-        # - path: /mcp
-        #   service: cockpit
-        #   port: 4319
+        - path: /mcp         # MCP Streamable HTTP (§9.1)
+          service: cockpit
+          port: 4319
         - path: /v1/traces   # OTLP/HTTP traces (§5.1)
           service: ingest
           port: 4318
@@ -145,6 +183,22 @@ ingress:
 # Optionally inject ANTHROPIC_API_KEY / OPENAI_API_KEY / HF_TOKEN from a
 # pre-existing K8s Secret. Leave empty to wire your own env injection.
 apiKeysSecretRef: ""
+
+# --- Other settings ------------------------------------------------------
+# Added to the cockpit, ingest and worker pods alike. For Appendix A variables
+# without a value above; do not repeat one the chart sets already. Prices, for
+# example, need a file, here from a ConfigMap named hfao-prices:
+#
+#   extraEnv:
+#     - {name: HFAO_REDACTION_PROFILE, value: strict}
+#     - {name: HFAO_PRICES_PATH, value: /etc/hfao/prices.json}
+#   extraVolumes:
+#     - {name: prices, configMap: {name: hfao-prices}}
+#   extraVolumeMounts:
+#     - {name: prices, mountPath: /etc/hfao}
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
 
 # --- Service account -----------------------------------------------------
 

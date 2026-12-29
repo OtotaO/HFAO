@@ -12,12 +12,11 @@ Triggers per §8.1:
   * any observation with ``status == "error"``;
   * a manual ``attribute_failure(...)`` call.
 
-Re-runs **upsert** by the ``(project_id, trace_id, source, target,
-method)`` key (``INSERT OR REPLACE`` / ``ReplacingMergeTree``): an edge
-whose key is regenerated is updated, not duplicated. Edges from an earlier
-run whose key is *not* regenerated (e.g. a different judge verdict) are
-**not** removed; readers can only tell runs apart by ``computed_at``.
-Replace-vs-accumulate semantics are SPEC §16 Q-31 (pending).
+Re-runs **replace** (§16 Q-31): the new edges take the place of the trace's
+stored edges, per method and only for stages that ran. A skipped judge keeps
+the earlier ``LLM_JUDGE`` rows. Stage 2 runs once per candidate, so a
+candidate whose replay did not complete this time keeps its earlier
+``COUNTERFACTUAL_REPLAY`` row.
 """
 
 from __future__ import annotations
@@ -31,12 +30,18 @@ from hfao.compute.causal.counterfactual import (
     Stage2Result,
     stage2_counterfactual,
 )
-from hfao.compute.causal.judge import Judge, select_judge, stage3_judge
+from hfao.compute.causal.judge import (
+    Judge,
+    select_usable_judge,
+    stage3_judge,
+    why_no_judge,
+)
 from hfao.compute.causal.static import stage1_static
+from hfao.ingest.body_offload import read_back
 
 if TYPE_CHECKING:
     from hfao.config import HFAOConfig
-    from hfao.schema.causal import CausalEdge
+    from hfao.schema.causal import CausalEdge, Method
     from hfao.schema.events import Observation
     from hfao.schema.scores import Score
     from hfao.storage import StorageBackend
@@ -86,6 +91,7 @@ def attribute_failure(
     judge: Judge | None = None,
     persist: bool = True,
     force: bool = False,
+    skip_judge: bool = False,
 ) -> AttributionResult:
     """Run the pipeline against an existing trace.
 
@@ -93,7 +99,7 @@ def attribute_failure(
     ----------
     backend
         Storage backend implementing the ``StorageBackend`` protocol; used
-        for read (``get_trace``) and write (``write_causal_edges``).
+        for read (``get_trace``) and write (``replace_causal_edges``).
     project_id, trace_id
         Identify the trace to attribute.
     config
@@ -102,12 +108,14 @@ def attribute_failure(
         Optional explicit judge. Useful for tests (``DeterministicJudge``) and
         for callers that want to share a configured client across many calls.
     persist
-        When ``True`` (default), write the resulting edges back via the
-        backend. Tests pass ``False`` to inspect the result without DB
+        When ``True`` (default), replace the stored edges of the stages that
+        ran. Tests pass ``False`` to inspect the result without DB
         side effects.
     force
         When ``True``, run the pipeline even if :func:`should_attribute`
         returns ``False``. Manual triggers from the cockpit and MCP use this.
+    skip_judge
+        When ``True``, leave out Stage 3 (the worker's daily limit, §16 Q-52).
     """
     observations = backend.get_trace(project_id, trace_id)
     if not observations:
@@ -128,6 +136,9 @@ def attribute_failure(
             judge_edge_count=0,
             skipped_judge=True,
         )
+
+    # Large bodies are evidence too (§6.6, §16 Q-60).
+    observations = read_back(observations)
 
     # §8.1 order: Stage 1 → (PHASE >= 2) Stage 2 on the static edges →
     # Stage 3 with static + replay-verified edges as hints.
@@ -150,27 +161,48 @@ def attribute_failure(
             )
             stage2 = Stage2Result()
 
-    judge_obj = judge if judge is not None else select_judge(config)
+    judge_obj = None if skip_judge else judge or select_usable_judge(config)
     judge_edges: list[CausalEdge] = []
-    skipped_judge = False
-    try:
-        judge_edges = stage3_judge(
-            observations,
-            list(static_edges) + list(stage2.edges),
-            judge=judge_obj,
-        )
-    except Exception:  # noqa: BLE001 — judge failures must not break the pipeline
-        # Skip Stage 3 on any judge error (network, API, context overflow,
-        # JSON parse) but log it. Stage 1 edges still land. The caller can
-        # detect this via ``skipped_judge`` and (re-)run with another judge.
-        log.warning(
-            "stage3 judge failed for trace %s; skipping", trace_id, exc_info=True
-        )
-        skipped_judge = True
+    skipped_judge = judge_obj is None
+    if judge_obj is None:
+        if not skip_judge:
+            log.warning(
+                "stage3 skipped for trace %s: no judge provider is available (%s)",
+                trace_id,
+                why_no_judge(config),
+            )
+    else:
+        try:
+            judge_edges = stage3_judge(
+                observations,
+                list(static_edges) + list(stage2.edges),
+                judge=judge_obj,
+            )
+        except Exception:  # noqa: BLE001 — judge failures must not break the pipeline
+            # Skip Stage 3 on any judge error (network, API, context overflow,
+            # JSON parse) but log it. Stage 1 edges still land. The caller can
+            # detect this via ``skipped_judge`` and (re-)run with another judge.
+            log.warning(
+                "stage3 judge failed for trace %s; skipping", trace_id, exc_info=True
+            )
+            skipped_judge = True
 
     edges = list(static_edges) + list(judge_edges) + list(stage2.edges)
-    if persist and edges:
-        backend.write_causal_edges(edges)
+    if persist:
+        ran: list[Method] = ["STATIC"]
+        kept: list[CausalEdge] = []
+        if stage2.replayed:
+            ran.append("COUNTERFACTUAL_REPLAY")
+            candidates = {e.target_observation_id for e in static_edges}
+            kept = [
+                e
+                for e in backend.get_causal_edges(project_id, trace_id)
+                if e.method == "COUNTERFACTUAL_REPLAY"
+                and e.target_observation_id in candidates - stage2.replayed
+            ]
+        if not skipped_judge:
+            ran.append("LLM_JUDGE")
+        backend.replace_causal_edges(project_id, trace_id, edges + kept, ran)
     return AttributionResult(
         trace_id=trace_id,
         edges=edges,

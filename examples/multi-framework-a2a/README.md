@@ -85,9 +85,8 @@ Stand-ins — say so before you show this to anyone:
   latest error-status candidate. An LLM judge was not run.
 - The OTLP request goes through Starlette's in-process `TestClient`, not a
   socket.
-- The CrewAI-shaped spans show `replay_supported=True` on some edges because
-  Stage 1 sets that flag per trace (true when any span comes from a
-  replay-capable framework). No CrewAI span is ever replayed.
+- `replay_supported` is set per edge from the framework of the edge's target, so
+  edges into CrewAI-shaped spans show `False`. No CrewAI span is ever replayed.
 
 ## Verified
 

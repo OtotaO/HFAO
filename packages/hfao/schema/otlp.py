@@ -38,7 +38,8 @@ class Span(Struct, kw_only=True):
     ``attributes`` are the per-span key/values. ``resource_attributes`` is the
     parent ``Resource`` merged onto each span by the HTTP layer so the
     normalizer can look up ``hfao.project_id`` etc. without re-traversing
-    the hierarchy.
+    the hierarchy. ``scope_name`` is the instrumentation scope that emitted
+    the span, which names the framework (§16 Q-42).
     """
 
     trace_id: str
@@ -52,6 +53,7 @@ class Span(Struct, kw_only=True):
     attributes: dict[str, Any] = field(default_factory=_empty_attrs)
     resource_attributes: dict[str, Any] = field(default_factory=_empty_attrs)
     events: list[SpanEvent] = field(default_factory=_empty_events)
+    scope_name: str | None = None
 
 
 __all__ = ["Span", "SpanEvent", "SpanStatus"]

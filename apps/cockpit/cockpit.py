@@ -15,7 +15,8 @@ Imports from ``hfao.*`` only — no SQL leaks outside ``packages/hfao/storage``
 Launch:
 
     python -m hfao.cli up
-    # → apps.cockpit.cockpit:demo.launch(mcp_server=True, server_port=7860)
+    # → apps.cockpit.cockpit:demo.launch(mcp_server=True, server_port=7860,
+    #                                     auth=launch_auth(), app_kwargs=app_kwargs())
 
 Every read-side handler is registered once with ``api_name="cockpit.read.*"``
 so it auto-exports as a Gradio MCP tool (named ``cockpit_read_*``) when
@@ -24,8 +25,8 @@ Every other listener is ``api_visibility="private"`` and is not exported.
 
 Deferrals (§16 Q-17) are surfaced honestly in the UI:
 
-- **Evals** tab launches offline eval runs (echo runtime; a cockpit
-  runtime URL waits on §16 Q-32) and lists past runs from the ``scores``
+- **Evals** tab launches offline eval runs (echo runtime only; the
+  cockpit takes no runtime URL) and lists past runs from the ``scores``
   table (grouped by ``eval_run_id``); a failed gate is highlighted.
 - **Monitors** tab lists monitors and creates them through the §8.4
   ``hfao.compute.monitor`` engine; the NL→SQL preview uses the deterministic
@@ -36,23 +37,43 @@ Neither tab silently fakes engine output.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import html
 import json
 import math
+import os
 import re
-from collections.abc import Callable, Iterable, Iterator
+import secrets
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple, TypeVar, cast
+from urllib.parse import urlencode
 
 import gradio as gr
 import msgspec
-from hfao.config import HFAOConfig
+from gradio.context import LocalContext
+from gradio.utils import get_space
+from hfao.auth import hf_oauth, users
+from hfao.auth.rbac import Permission, Role, can, require_permission
+from hfao.compute.causal.pipeline import attribute_failure
+from hfao.config import HFAOConfig, with_local_paths
+from hfao.ingest.body_offload import (
+    BODY_CUT,
+    BODY_READ_ERRORS,
+    read_back,
+    read_body,
+    stream_body,
+)
 from hfao.schema.events import Observation
 from hfao.storage import StorageBackend
 from hfao.storage.clickhouse_backend import ClickHouseBackend
 from hfao.storage.control_plane import ControlPlane
 from hfao.storage.duckdb_backend import DuckDBBackend
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response, StreamingResponse
+from starlette.routing import Route
 
 from apps.cockpit.components import live_tail, span_tree, trace_chat
 
@@ -60,19 +81,44 @@ CONFIG = HFAOConfig.from_env()
 DEFAULT_PROJECT = CONFIG.project
 COCKPIT_ACTOR = "cockpit"
 DEFAULT_WORKSPACE_SLUG = "default"
+# The HF Space shape signs in with gr.LoginButton instead of a password (§10.5).
+IN_SPACE = get_space() is not None
+# Where the cockpit serves offloaded bodies whole (§6.6, §16 Q-60). Under
+# Gradio's API prefix, which its SSR proxy passes on to Python.
+BODY_ROUTE = "/gradio_api/hfao/body"
+if IN_SPACE:
+    hf_oauth.require_sign_in()  # before Gradio builds the login routes below
+# The account that owns the Space, set by Hugging Face (§16 Q-50).
+SPACE_AUTHOR = os.environ.get("SPACE_AUTHOR_NAME")
 
 
 # ---- backend lifecycle ---------------------------------------------------
 
 
+_shared_backend: StorageBackend | None = None
+
+
+def share_backend(backend: StorageBackend | None) -> None:
+    """Make every handler use ``backend`` instead of opening its own.
+
+    ``hfao up`` passes the DuckDB backend that ingest, MCP and the workers of
+    this process use too (§16 Q-25). ``None`` undoes it.
+    """
+    global _shared_backend
+    _shared_backend = backend
+
+
 @contextlib.contextmanager
 def _open_backend() -> Iterator[StorageBackend]:
-    """Open the configured backend for a single handler invocation.
+    """The shared backend, or the configured one opened for this call.
 
     Per Appendix A: ``HFAO_BACKEND=duckdb`` (default) → DuckDB at
     ``HFAO_DUCKDB_PATH``; ``HFAO_BACKEND=clickhouse`` → ClickHouse via
     ``HFAO_CLICKHOUSE_DSN``.
     """
+    if _shared_backend is not None:
+        yield _shared_backend
+        return
     if CONFIG.backend == "clickhouse":
         if not CONFIG.clickhouse_dsn:
             raise RuntimeError("HFAO_BACKEND=clickhouse requires HFAO_CLICKHOUSE_DSN")
@@ -92,19 +138,8 @@ def _open_backend() -> Iterator[StorageBackend]:
 
 
 def _resolved_duckdb_path() -> str:
-    """The DuckDB file the cockpit actually opens.
-
-    The Appendix A default ``/data/hfao.duckdb`` needs root, so (like
-    ``hfao.cli``) an unset ``HFAO_DUCKDB_PATH`` falls back to
-    ``./hfao.duckdb`` in the working directory. The env default itself is
-    unchanged; Settings reports this resolved path.
-    """
-    from pathlib import Path
-
-    path = CONFIG.duckdb_path
-    if path == "/data/hfao.duckdb":
-        return str(Path.cwd() / "hfao.duckdb")
-    return path
+    """The DuckDB file the cockpit actually opens, as Settings reports it."""
+    return with_local_paths(CONFIG).duckdb_path
 
 
 def _redact_dsn(dsn: str | None) -> str:
@@ -123,19 +158,145 @@ def _redact_dsn(dsn: str | None) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+# ---- login (§10.5, §16 Q-39) ----------------------------------------------
+
+
+class CockpitAuthError(gr.Error):
+    """The caller is not signed in, or may not do this.
+
+    ``gr.Error`` is a ``ValueError``, so write handlers show it next to the
+    form like any other refused input; elsewhere it becomes a toast.
+    """
+
+    def __init__(self, message: str) -> None:
+        # Toasts render HTML, and the message may quote a project id.
+        super().__init__(
+            html.escape(message, quote=False), title="Not allowed", print_exception=False
+        )
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def _check_login(username: str, password: str) -> bool:
+    with _open_control_plane() as cp:
+        return users.authenticate(cp, username, password)
+
+
+async def _login(username: str, password: str) -> bool:
+    # Gradio awaits this on its event loop; scrypt would block every request.
+    return await asyncio.to_thread(_check_login, username, password)
+
+
+def launch_auth() -> Callable[..., Any] | None:
+    """``auth=`` for ``demo.launch()``: login is on once one user exists."""
+    if IN_SPACE:
+        return None
+    with _open_control_plane() as cp:
+        return _login if cp.has_users() else None
+
+
+def _request_username() -> str | None:
+    """Who sent the Gradio request being handled, UI and API alike."""
+    request = LocalContext.request.get(None)
+    if not IN_SPACE:
+        return getattr(request, "username", None)
+    scope = getattr(getattr(request, "request", None), "scope", None) or {}
+    info = scope.get("session", {}).get("oauth_info")
+    if not info or info.get("expires_at", 0) < time.time():
+        return None
+    return gr.OAuthProfile(info["userinfo"]).username
+
+
+def _current_user(cp: ControlPlane) -> dict[str, Any] | None:
+    """The signed-in user's row, or ``None`` while login is off.
+
+    Read on every call, so a changed role applies at once. Users added while
+    the cockpit runs without a login lock it until it is restarted.
+    """
+    if not IN_SPACE and not cp.has_users():
+        return None
+    username = _request_username()
+    if username is None:
+        raise CockpitAuthError(
+            "Sign in with Hugging Face first."
+            if IN_SPACE
+            else "Sign in first. If the login page does not appear, restart `hfao up`."
+        )
+    user = cp.get_user(username)
+    if user is None and IN_SPACE and username and username == SPACE_AUTHOR:
+        user = _create_space_owner(cp, username)
+    if user is None:
+        raise CockpitAuthError(f"{username} is not a user of this HFAO instance.")
+    return user
+
+
+def _create_space_owner(cp: ControlPlane, username: str) -> dict[str, Any] | None:
+    """The Space's author signed in for the first time (§16 Q-50).
+
+    ``username`` must come from the verified OAuth profile. The row's password
+    is random and unknown: a Space does not use it.
+    """
+    # Several requests of the first page load may get here at once.
+    with contextlib.suppress(ValueError):
+        users.create(
+            cp,
+            username=username,
+            password=secrets.token_urlsafe(32),
+            workspace_id=cp.ensure_default_workspace()["id"],
+            role="owner",
+            actor=username,
+        )
+    return cp.get_user(username)
+
+
+def _actor(cp: ControlPlane) -> str:
+    """Audit-log actor: the signed-in user, else ``cockpit``."""
+    user = _current_user(cp)
+    return user["username"] if user else COCKPIT_ACTOR
+
+
+def _authorize(project: str, permission: Permission = Permission.TRACE_READ) -> str:
+    """Resolve the project and check the signed-in user may use it (§13.1, §13.2).
+
+    Every handler starts here. A project id without a ``projects`` row belongs
+    to the default workspace, which is where ``_ensure_project`` registers it;
+    writing to one therefore also needs ``project:create``.
+    """
+    project = project or DEFAULT_PROJECT
+    with _open_control_plane() as cp:
+        user = _current_user(cp)
+        if user is None:
+            return project
+        needed = [permission]
+        try:
+            workspace_id = cp.get_project(project)["workspace_id"]
+        except KeyError:
+            default = cp.get_workspace_by_slug(DEFAULT_WORKSPACE_SLUG)
+            workspace_id = default["id"] if default else None
+            if permission is not Permission.TRACE_READ:
+                needed.append(Permission.PROJECT_CREATE)
+    if workspace_id != user["workspace_id"]:
+        raise CockpitAuthError(f"Project {project} is not in your workspace.")
+    for p in needed:
+        if not can(cast(Role, user["role"]), p):
+            raise CockpitAuthError(f"Role {user['role']} lacks permission {p.value}.")
+    return project
+
+
 # ---- read handlers (api_name="cockpit.read.*") ---------------------------
 
 
 def cockpit_recent_traces(project: str, limit: int = 20) -> list[dict[str, Any]]:
     """Most-recent N traces for the project, list_traces shape."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_backend() as backend:
         return backend.list_traces(project, limit=limit)
 
 
 def cockpit_quick_stats(project: str) -> dict[str, Any]:
     """Home tab quick-stats card payload."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_backend() as backend:
         recent = backend.list_traces(project, limit=200)
     span_count = sum(int(r.get("span_count") or 0) for r in recent)
@@ -155,7 +316,7 @@ def cockpit_traces_table(
     limit: int = 200,
 ) -> list[list[Any]]:
     """Traces tab dataframe rows (capped at 5K per §10.2)."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     capped = min(limit, 5000)
     with _open_backend() as backend:
         rows = backend.list_traces(project, where_sql=where_sql or "1=1", limit=capped)
@@ -174,16 +335,124 @@ def cockpit_traces_table(
     ]
 
 
+def _trace_dicts(observations: list[Observation]) -> list[dict[str, Any]]:
+    """The observations as shown, with offloaded bodies up to the §6.6 cap."""
+    shown: list[dict[str, Any]] = []
+    for obs in read_back(observations):
+        d = _obs_to_dict(obs)
+        for field in ("input", "output"):
+            note = d.pop(f"{field}_note", None)
+            if note == BODY_CUT:
+                note += f" Download the whole {field} from the list above the span tree."
+            if note:
+                d[field] = f"{d[field] or ''}\n[{note}]"
+        shown.append(d)
+    return shown
+
+
+def _whole_body(obs: Observation, field: str) -> str:
+    """The complete body, for a copy that must not be shorter than the original."""
+    text, ref = getattr(obs, field), getattr(obs, f"{field}_ref")
+    if text or not ref:
+        return text or ""
+    try:
+        return read_body(ref)
+    except BODY_READ_ERRORS as e:
+        raise ValueError(
+            f"the {field} of observation {obs.observation_id} is stored outside the "
+            "database and cannot be read here"
+        ) from e
+
+
+def _body_links_html(project: str, observations: list[Observation]) -> str:
+    """A download link for each offloaded body of a trace (§16 Q-60)."""
+    links: list[str] = []
+    for obs in observations:
+        for field in ("input", "output"):
+            if getattr(obs, field) or not getattr(obs, f"{field}_ref"):
+                continue
+            query = urlencode(
+                {
+                    "project": project,
+                    "trace_id": obs.trace_id,
+                    "observation_id": obs.observation_id,
+                    "field": field,
+                }
+            )
+            # Relative, so that it also works behind a proxy that adds a path.
+            href = html.escape(f"{BODY_ROUTE.lstrip('/')}?{query}")
+            links.append(
+                f'<li><a href="{href}" download>Download {field}</a> of '
+                f"{html.escape(obs.name)} <code>{html.escape(obs.observation_id)}</code></li>"
+            )
+    if not links:
+        return ""
+    return (
+        "<strong>Large bodies</strong>"
+        f'<ul style="max-height:240px;overflow-y:auto">{"".join(links)}</ul>'
+    )
+
+
+def _body_response(params: Mapping[str, str]) -> Response:
+    """One offloaded body, whole. The caller names the observation, never a file."""
+
+    def refuse(status: int, message: str) -> Response:
+        return PlainTextResponse(message, status, headers=headers)
+
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    field = params.get("field", "")
+    observation_id = params.get("observation_id", "")
+    if field not in ("input", "output"):
+        return refuse(400, "field must be input or output")
+    try:
+        project = _authorize(params.get("project", ""))
+    except CockpitAuthError as exc:
+        return refuse(403 if _request_username() else 401, str(exc))
+    with _open_backend() as backend:
+        observations = backend.get_trace(project, params.get("trace_id", ""))
+    obs = next((o for o in observations if o.observation_id == observation_id), None)
+    ref = None if obs is None or getattr(obs, field) else getattr(obs, f"{field}_ref")
+    if not ref:
+        return refuse(404, "no such large body")
+    try:
+        size, chunks = stream_body(ref)
+    except BODY_READ_ERRORS:
+        return refuse(404, f"this {field} is not in the database and cannot be read here")
+    if size is not None:  # makes the browser notice a download that breaks off
+        headers["Content-Length"] = str(size)
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", observation_id)[:64]
+    headers["Content-Disposition"] = f'attachment; filename="{name}.{field}.txt"'
+    return StreamingResponse(chunks, media_type="text/plain", headers=headers)
+
+
+async def _download_body(request: Request) -> Response:
+    """Serve :data:`BODY_ROUTE` to whoever is signed in to Gradio."""
+    app = request.app
+    username = None
+    for cookie in ("access-token", "access-token-unsecure"):
+        username = username or app.tokens.get(request.cookies.get(f"{cookie}-{app.cookie_id}"))
+    # _authorize reads the user from here, as in every Gradio handler. The
+    # context, and so this value, is this HTTP request's own.
+    LocalContext.request.set(gr.Request(request=request, username=username))
+    # Storage and files would block the event loop.
+    return await asyncio.to_thread(_body_response, request.query_params)
+
+
+def app_kwargs() -> dict[str, Any]:
+    """``app_kwargs=`` for ``demo.launch()``: the routes beside Gradio's own."""
+    return {"routes": [Route(BODY_ROUTE, _download_body, methods=["GET"])]}
+
+
 def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
     """Trace detail payload: span tree + chat messages + scores + edges."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     if not trace_id:
         return _empty_trace_payload()
     with _open_backend() as backend:
         observations = backend.get_trace(project, trace_id)
         scores = backend.get_scores(project, trace_id)
         edges = backend.get_causal_edges(project, trace_id)
-    obs_dicts = [_obs_to_dict(o) for o in observations]
+    obs_dicts = _trace_dicts(observations)
     return {
         "tree_html": span_tree.render(obs_dicts),
         "chat_messages": trace_chat.build_messages(obs_dicts),
@@ -203,12 +472,51 @@ def cockpit_trace_detail(project: str, trace_id: str) -> dict[str, Any]:
             for e in edges
         ],
         "summary": _trace_summary(obs_dicts),
+        "bodies_html": _body_links_html(project, observations),
     }
+
+
+def cockpit_rerun_attribution(project: str, trace_id: str) -> str:
+    """"Re-run causal attribution" from Trace detail (§10.2 tab 3, §16 Q-31).
+
+    Runs the pipeline whatever the trace's status, and replaces the stored
+    edges of the stages that ran. Needs the ``member`` role, like an eval run:
+    both may call the judge model. Returns what happened, as Markdown.
+    """
+    project = _authorize(project, Permission.EVAL_RUN)
+    trace_id = (trace_id or "").strip()
+    if not trace_id:
+        raise ValueError("trace_id is required")
+    with _open_backend() as backend:
+        if not backend.get_trace(project, trace_id):
+            raise ValueError(f"trace not found: {trace_id}")
+        result = attribute_failure(
+            backend, project_id=project, trace_id=trace_id, config=CONFIG, force=True
+        )
+    with _open_control_plane() as cp:
+        pid = _ensure_project(cp, project)
+        cp.record_audit(
+            workspace_id=cp.get_project(pid)["workspace_id"],
+            actor=_actor(cp),
+            action="rerun_causal_attribution",
+            target=f"{pid}/{trace_id}",
+            details=json.dumps({"edges": len(result.edges)}),
+        )
+    judge = (
+        "The LLM judge did not run (no usable provider, or its call failed; see "
+        "the log), so earlier judge hypotheses are kept."
+        if result.skipped_judge
+        else f"{result.judge_edge_count} judge hypotheses."
+    )
+    return (
+        f"Attribution re-run: {result.static_edge_count} static edges, "
+        f"{result.stage2_flipped} replay-verified. {judge}"
+    )
 
 
 def cockpit_live_tail(project: str) -> str:
     """Live tail tab HTML — last 20 traces, status pills."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_backend() as backend:
         rows = backend.list_traces(project, limit=20)
     return live_tail.render(rows)
@@ -229,34 +537,14 @@ def _open_control_plane() -> Iterator[ControlPlane]:
 
 
 def _ensure_project(cp: ControlPlane, project: str) -> str:
-    """Resolve ``project`` to a control-plane ``projects.id``.
+    """Give ``project`` a control-plane row; returns its id.
 
     The Home/Traces tabs accept any string as a project label and pass it
     straight to the backend (events store the project_id as a free string).
     The Week-6 control-plane tabs (Datasets/Prompts/Annotations) need a real
-    ``projects`` row because the FK is enforced by the SQLite DDL. To keep the
-    single-binary UX seamless this helper:
-
-      1. Returns the ``projects.id`` if a row already exists with that id.
-      2. Otherwise creates a ``default`` workspace if missing and a project
-         whose ``id`` equals the given string (so subsequent backend rows
-         keyed on that same string stay joined). Returns the id.
-
-    Idempotent on repeat calls.
+    ``projects`` row because the DDL enforces the foreign key.
     """
-    try:
-        cp.get_project(project)
-        return project
-    except KeyError:
-        pass
-    ws_row = cp.get_workspace_by_slug(DEFAULT_WORKSPACE_SLUG)
-    if ws_row is None:
-        ws_row = cp.create_workspace(slug=DEFAULT_WORKSPACE_SLUG, name="Default")
-    # Insert with the caller's id literally so events written under that same
-    # project string remain referentially intact across cockpit lifetimes.
-    cp.create_project_with_id(
-        project_id=project, workspace_id=ws_row["id"], slug=project, name=project
-    )
+    cp.ensure_project(project)
     return project
 
 
@@ -266,7 +554,7 @@ def _ensure_project(cp: ControlPlane, project: str) -> str:
 
 def cockpit_datasets_list(project: str) -> list[list[Any]]:
     """Rows for the Datasets tab table."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -280,7 +568,7 @@ def cockpit_create_dataset(
     project: str, name: str, description: str = ""
 ) -> dict[str, Any]:
     """Create a dataset under ``project``. Idempotent project bootstrap."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.DATASET_WRITE)
     name = (name or "").strip()
     if not name:
         raise ValueError("dataset name is required")
@@ -291,7 +579,7 @@ def cockpit_create_dataset(
         )
         cp.record_audit(
             workspace_id=cp.get_project(pid)["workspace_id"],
-            actor=COCKPIT_ACTOR,
+            actor=_actor(cp),
             action="create_dataset",
             target=f"{pid}/{ds['id']}",
             details=json.dumps({"name": name}),
@@ -306,7 +594,7 @@ def cockpit_add_dataset_item_from_trace(
     observation_id: str | None = None,
 ) -> dict[str, Any]:
     """"Add to dataset" wired from Trace detail (§10.2 tab 5)."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.DATASET_WRITE)
     trace_id = (trace_id or "").strip()
     if not trace_id:
         raise ValueError("trace_id is required")
@@ -315,8 +603,8 @@ def cockpit_add_dataset_item_from_trace(
     if not observations:
         raise ValueError(f"trace not found: {trace_id}")
     chosen = _pick_observation(observations, observation_id)
-    payload_input = chosen.input or ""
-    payload_output = chosen.output or ""
+    payload_input = _whole_body(chosen, "input")
+    payload_output = _whole_body(chosen, "output")
     metadata = {
         "trace_id": trace_id,
         "observation_id": chosen.observation_id,
@@ -342,7 +630,7 @@ def cockpit_add_dataset_item_from_trace(
         )
         cp.record_audit(
             workspace_id=cp.get_project(project)["workspace_id"],
-            actor=COCKPIT_ACTOR,
+            actor=_actor(cp),
             action="add_dataset_item",
             target=f"{project}/{dataset_id}/{item['id']}",
             details=json.dumps({"trace_id": trace_id}),
@@ -369,7 +657,7 @@ def _pick_observation(
 
 def cockpit_prompts_list(project: str) -> list[list[Any]]:
     """Latest version of every prompt in the project."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -388,17 +676,18 @@ def cockpit_create_prompt(
     content: str,
     type: str = "text",  # noqa: A002 — matches §4.1 PromptVersion.type
     label: str = "",
-    created_by: str = COCKPIT_ACTOR,
+    created_by: str | None = None,
     commit_message: str = "",
 ) -> dict[str, Any]:
     """Create a new prompt version; optionally move ``label`` to it."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.PROMPT_WRITE)
     name = (name or "").strip()
     if not name:
         raise ValueError("prompt name is required")
     if type not in ("text", "chat"):
         raise ValueError("type must be 'text' or 'chat'")
     with _open_control_plane() as cp:
+        created_by = created_by or _actor(cp)
         pid = _ensure_project(cp, project)
         version = cp.create_prompt_version(
             project_id=pid,
@@ -431,10 +720,10 @@ def cockpit_create_prompt(
 
 
 def cockpit_set_prompt_label(
-    project: str, name: str, label: str, version: int, actor: str = COCKPIT_ACTOR
+    project: str, name: str, label: str, version: int, actor: str | None = None
 ) -> dict[str, Any]:
     """Move ``label`` to ``version``. Records an audit-log entry (§13.5)."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.PROMPT_WRITE)
     name = (name or "").strip()
     label = (label or "").strip()
     if not (name and label):
@@ -455,7 +744,7 @@ def cockpit_set_prompt_label(
         workspace_id = cp.get_project(project)["workspace_id"]
         cp.record_audit(
             workspace_id=workspace_id,
-            actor=actor,
+            actor=actor or _actor(cp),
             action="set_prompt_label",
             target=f"{project}/{name}/{label}",
             details=json.dumps({"version": int(version)}),
@@ -471,7 +760,7 @@ def cockpit_set_prompt_label(
 
 def cockpit_evals_list(project: str) -> list[list[Any]]:
     """Past eval runs grouped from ``scores.eval_run_id``."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_backend() as backend:
         try:
             rows = backend.execute_readonly_sql(
@@ -502,8 +791,8 @@ def cockpit_evals_list(project: str) -> list[list[Any]]:
 
 EVALS_DEFER_NOTICE = (
     "Launch an offline eval run over a dataset below (echo runtime; runs "
-    "against a live agent runtime go through `hfao eval run --runtime-url` or "
-    "the MCP `run_eval` tool, see §16 Q-32). Past runs are grouped from the "
+    "against a live agent runtime go through `hfao eval run --runtime` or "
+    "the MCP `run_eval` tool). Past runs are grouped from the "
     "`scores` table by `eval_run_id`."
 )
 
@@ -518,13 +807,13 @@ def cockpit_launch_eval(
 
     ``evaluators`` is a list or a comma-separated string; ``gate`` an
     optional §8.2 gate expression (e.g. ``exact_match>=0.9``). The run uses
-    the runner's echo runtime: an operator-supplied runtime URL from the
-    cockpit is not offered while §16 Q-32 (runtime_url restrictions) is
-    open. Raises ``ValueError`` / ``KeyError`` on bad input.
+    the runner's echo runtime. Runs against a live runtime go through
+    ``hfao eval run --runtime`` or the MCP ``run_eval`` tool (§16 Q-32).
+    Raises ``ValueError`` / ``KeyError`` on bad input.
     """
     from hfao.compute.eval.runner import run_eval
 
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.EVAL_RUN)
     dataset = (dataset or "").strip()
     if not dataset:
         raise ValueError("dataset is required")
@@ -546,7 +835,7 @@ def cockpit_launch_eval(
         )
         cp.record_audit(
             workspace_id=cp.get_project(pid)["workspace_id"],
-            actor=COCKPIT_ACTOR,
+            actor=_actor(cp),
             action="launch_eval",
             target=f"{pid}/{run['id']}",
             details=json.dumps(
@@ -582,7 +871,7 @@ def format_eval_launch(run: dict[str, Any]) -> str:
 
 
 def cockpit_annotation_queues_list(project: str) -> list[list[Any]]:
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -599,7 +888,7 @@ def cockpit_create_annotation_queue(
     score_schema: str = "",
 ) -> dict[str, Any]:
     """Create an annotation queue. ``score_schema`` is comma-separated names."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.ANNOTATION_WRITE)
     name = (name or "").strip()
     if not name:
         raise ValueError("queue name is required")
@@ -611,7 +900,7 @@ def cockpit_create_annotation_queue(
         )
         cp.record_audit(
             workspace_id=cp.get_project(pid)["workspace_id"],
-            actor=COCKPIT_ACTOR,
+            actor=_actor(cp),
             action="create_annotation_queue",
             target=f"{pid}/{queue['id']}",
             details=json.dumps({"filter_query": filter_query, "schema": schema}),
@@ -624,7 +913,7 @@ def cockpit_create_annotation_queue(
 
 def cockpit_monitors_list(project: str) -> list[list[Any]]:
     """Rows for the Monitors tab table."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -655,7 +944,7 @@ def cockpit_create_monitor(
     """Create a monitor: NL → SQL via the keyword template generator, persist."""
     from hfao.compute.monitor import create_monitor
 
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, Permission.MONITOR_WRITE)
     name = (name or "").strip()
     if not name:
         raise ValueError("monitor name is required")
@@ -677,7 +966,7 @@ def cockpit_create_monitor(
         )
         cp.record_audit(
             workspace_id=cp.get_project(pid)["workspace_id"],
-            actor=COCKPIT_ACTOR,
+            actor=_actor(cp),
             action="create_monitor",
             target=f"{pid}/{monitor['id']}",
             details=json.dumps(
@@ -732,7 +1021,7 @@ def cockpit_insights_list(
     """Rows for the Insights tab table. Honest empty-list when no project row."""
     from datetime import datetime, timedelta, timezone
 
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -776,7 +1065,7 @@ def cockpit_insights_list(
 
 def cockpit_insight_detail(project: str, insight_id: str) -> dict[str, Any]:
     """One insight, fully expanded — used by the detail panel."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             return cp.get_insight(project_id=project, insight_id=insight_id)
@@ -811,7 +1100,7 @@ def cockpit_cost_rollup(
     """Pivot table rows for the Costs tab."""
     from datetime import datetime, timezone
 
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     group_by = group_by or ["model"]
     now = datetime.now(timezone.utc)
     delta = _parse_cockpit_window(window)
@@ -832,6 +1121,20 @@ def cockpit_cost_rollup(
         )
         out.append(row)
     return out
+
+
+def cockpit_unpriced_calls(project: str, window: str = "7d") -> int:
+    """Model calls in the window stored without a cost (§16 Q-43)."""
+    from datetime import datetime, timezone
+
+    project = _authorize(project)
+    now = datetime.now(timezone.utc)
+    with _open_backend() as backend:
+        return backend.unpriced_calls(
+            project,
+            date_from=now - _parse_cockpit_window(window),
+            date_to=now,
+        )
 
 
 def _parse_cockpit_window(window: str):  # type: ignore[no-untyped-def]
@@ -855,7 +1158,7 @@ def cockpit_settings_payload() -> dict[str, Any]:
     """Snapshot of effective config + control-plane keys for the Settings tab."""
     keys: list[dict[str, Any]] = []
     with _open_control_plane() as cp:
-        for ws in cp.list_workspaces():
+        for ws in _visible_workspaces(cp):
             keys.extend(cp.list_api_keys(workspace_id=ws["id"]))
     return {
         "project": CONFIG.project,
@@ -900,11 +1203,9 @@ def cockpit_change_setting(
     enforce the gate and record the audit so the contract is exercised
     end-to-end. The Week 7 settings store will add the persistence side.
     """
-    from hfao.auth.rbac import Permission, Role, require_permission
-
     permission = _SETTING_PERMISSIONS.get(setting, Permission.SETTINGS_WRITE)
     require_permission(cast(Role, actor_role), permission)
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project, permission)
     with _open_control_plane() as cp:
         _ensure_project(cp, project)
         workspace_id = cp.get_project(project)["workspace_id"]
@@ -922,8 +1223,6 @@ _SETTING_PERMISSIONS: dict[str, Any] = {}
 
 
 def _init_setting_permissions() -> None:
-    from hfao.auth.rbac import Permission
-
     _SETTING_PERMISSIONS.update(
         {
             "redaction_profile": Permission.REDACTION_CONFIG_WRITE,
@@ -996,7 +1295,7 @@ def cockpit_ask_hfao(project: str, question: str) -> str:
     causal edges, cost rollup). A judge-model-driven orchestrator can
     replace this body later without breaking the cockpit API.
     """
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     text = (question or "").strip()
     if not text:
         return _ASK_HELP
@@ -1016,17 +1315,17 @@ def cockpit_ask_hfao(project: str, question: str) -> str:
                 return f"No traces yet in **{project}**."
             return _format_trace_rows(f"Most recent traces in **{project}**:", rows)
     except Exception as exc:  # noqa: BLE001 - return a chat-friendly error
-        return f"Sorry, that lookup failed: `{exc!s}`"
+        return f"Sorry, that lookup failed: {trace_chat.inline_code(str(exc))}"
 
 
 def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
     observations = backend.get_trace(project, trace_id)
     if not observations:
-        return f"No trace `{trace_id}` in **{project}**."
+        return f"No trace {trace_chat.inline_code(trace_id)} in **{project}**."
     edges = backend.get_causal_edges(project, trace_id)
     has_err = any(o.status == "error" for o in observations)
     lines = [
-        f"Trace `{trace_id}` in **{project}**: "
+        f"Trace {trace_chat.inline_code(trace_id)} in **{project}**: "
         f"{len(observations)} spans, "
         f"status={'error' if has_err else 'ok'}.",
     ]
@@ -1036,32 +1335,16 @@ def _ask_trace(backend: StorageBackend, project: str, trace_id: str) -> str:
             lines.append(
                 f"- {e.edge_type} (conf={e.confidence:.2f}, "
                 f"method={e.method}, replay={'yes' if e.replay_supported else 'no'}): "
-                f"{e.evidence}"
+                f"{trace_chat.literal(' '.join(e.evidence.split()))}"
             )
     return "\n".join(lines)
 
 
 def _ask_failures(backend: StorageBackend, project: str) -> str:
-    """List failing traces with whole-trace span counts and cost.
-
-    ``list_traces(where_sql=...)`` filters *spans* before grouping, so its
-    aggregates only cover the error spans; re-read each trace for totals.
-    """
-    error_rows = backend.list_traces(project, where_sql="status = 'error'", limit=10)
-    if not error_rows:
+    """List failing traces with whole-trace span counts and cost."""
+    rows = backend.list_traces(project, where_sql="status = 'error'", limit=10)
+    if not rows:
         return f"No error traces found in **{project}** in the recent window."
-    rows: list[dict[str, Any]] = []
-    for r in error_rows:
-        tid = str(r.get("trace_id", ""))
-        obs_dicts = [_obs_to_dict(o) for o in backend.get_trace(project, tid)]
-        rows.append(
-            {
-                "trace_id": tid,
-                "span_count": len(obs_dicts),
-                "has_error": True,
-                "total_cost_usd": _sum_cost(obs_dicts),
-            }
-        )
     return _format_trace_rows(f"Most recent failing traces in **{project}**:", rows)
 
 
@@ -1076,7 +1359,8 @@ def _ask_cost(project: str) -> str:
     lines = ["Cost by model (last 7d):"]
     for row in pivot:
         model, cost, tokens, calls = row[0], row[1], row[2], row[3]
-        lines.append(f"- `{model or '∅'}`: ${cost:.4f} · {tokens} tok · {calls} calls")
+        name = trace_chat.inline_code(str(model or "∅"))
+        lines.append(f"- {name}: ${cost:.4f} · {tokens} tok · {calls} calls")
     return "\n".join(lines)
 
 
@@ -1099,7 +1383,8 @@ def _format_trace_rows(header: str, rows: list[dict[str, Any]]) -> str:
         spans = int(r.get("span_count") or 0)
         cost = float(r.get("total_cost_usd") or 0.0)
         status = "error" if r.get("has_error") else "ok"
-        lines.append(f"- `{tid}` · {spans} spans · {status} · ${cost:.4f}")
+        ref = trace_chat.inline_code(str(tid))
+        lines.append(f"- {ref} · {spans} spans · {status} · ${cost:.4f}")
     return "\n".join(lines)
 
 
@@ -1119,6 +1404,7 @@ def _empty_trace_payload() -> dict[str, Any]:
         "scores_table": [],
         "edges_table": [],
         "summary": "no trace selected",
+        "bodies_html": "",
     }
 
 
@@ -1162,7 +1448,7 @@ def cockpit_quick_stats_24h(project: str) -> dict[str, Any]:
     Computed from ``list_traces`` rows (newest first, at most
     ``_STATS_SCAN_LIMIT`` traces) whose latest span falls in the window.
     """
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     since = datetime.now(timezone.utc) - timedelta(hours=_STATS_WINDOW_HOURS)
     with _open_backend() as backend:
         rows = backend.list_traces(project, limit=_STATS_SCAN_LIMIT)
@@ -1181,10 +1467,16 @@ def cockpit_quick_stats_24h(project: str) -> dict[str, Any]:
     }
 
 
+def _visible_workspaces(cp: ControlPlane) -> list[dict[str, Any]]:
+    """Every workspace while login is off, else the signed-in user's own."""
+    user = _current_user(cp)
+    return [cp.get_workspace(user["workspace_id"])] if user else cp.list_workspaces()
+
+
 def cockpit_workspaces() -> list[tuple[str, str]]:
     """(label, workspace id) pairs for the Home workspace selector."""
     with _open_control_plane() as cp:
-        return [(f"{w['name']} ({w['slug']})", w["id"]) for w in cp.list_workspaces()]
+        return [(f"{w['name']} ({w['slug']})", w["id"]) for w in _visible_workspaces(cp)]
 
 
 def cockpit_workspace_projects(workspace_id: str) -> list[str]:
@@ -1192,12 +1484,14 @@ def cockpit_workspace_projects(workspace_id: str) -> list[str]:
     if not workspace_id:
         return []
     with _open_control_plane() as cp:
+        if workspace_id not in {w["id"] for w in _visible_workspaces(cp)}:
+            return []
         return [p["id"] for p in cp.list_projects(workspace_id)]
 
 
 def cockpit_dataset_items(project: str, dataset_id: str) -> list[list[Any]]:
     """Items table for the selected dataset (§10.2 tab 5)."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     dataset_id = (dataset_id or "").strip()
     if not dataset_id:
         return []
@@ -1222,7 +1516,7 @@ def cockpit_dataset_items(project: str, dataset_id: str) -> list[list[Any]]:
 
 def cockpit_monitor_alerts(project: str, limit: int = 100) -> list[list[Any]]:
     """Alert history for the Monitors tab (§10.2 tab 9)."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -1245,7 +1539,7 @@ def cockpit_monitor_alerts(project: str, limit: int = 100) -> list[list[Any]]:
 
 def cockpit_subscriptions(project: str) -> list[list[Any]]:
     """Insight-routing subscriptions (§16 Q-19 (g)), read-only listing."""
-    project = project or DEFAULT_PROJECT
+    project = _authorize(project)
     with _open_control_plane() as cp:
         try:
             cp.get_project(project)
@@ -1289,6 +1583,19 @@ def cockpit_cost_chart_html(rows: list[list[Any]], group: str) -> str:
     return f'<div class="hfao-cost-chart"><strong>{title}</strong>{"".join(bars)}</div>'
 
 
+def cockpit_unpriced_notice_html(count: int) -> str:
+    """Says how many calls the totals below leave out, if any (§16 Q-43)."""
+    if not count:
+        return ""
+    calls = "1 model call is" if count == 1 else f"{count} model calls are"
+    return (
+        f'<div class="hfao-unpriced"><strong>{calls} unpriced</strong> in this window: '
+        "tokens were recorded but no cost, so the totals leave them out. Prices come "
+        "from the JSON file named by <code>HFAO_PRICES_PATH</code> on the ingest "
+        "server and apply to new calls only.</div>"
+    )
+
+
 def _clip(value: object, n: int = 200) -> str:
     text = "" if value is None else str(value)
     return text if len(text) <= n else text[: n - 1] + "…"
@@ -1327,6 +1634,22 @@ def _exported(fn: _F, api_name: str, doc: str) -> _F:
     setattr(fn, "__qualname__", name)  # noqa: B010
     fn.__doc__ = doc
     return fn
+
+
+def _quiet(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn`` for events nobody clicked: leave the page as it is when refused.
+
+    The page opens on the configured project, which may be another workspace's;
+    the workspace selector then moves it to one of the user's own.
+    """
+
+    def run(*args: Any) -> Any:  # noqa: ANN401 — whatever fn takes and returns
+        try:
+            return fn(*args)
+        except CockpitAuthError:
+            return gr.skip()
+
+    return run
 
 
 class _Loader(NamedTuple):
@@ -1371,6 +1694,8 @@ def build_blocks() -> gr.Blocks:
                 scale=2,
             )
             refresh_btn = gr.Button("Refresh", scale=1)
+            if IN_SPACE:
+                gr.LoginButton(scale=1)
 
         with gr.Tabs() as tabs:
             with gr.Tab("Home", id="home"):
@@ -1432,7 +1757,7 @@ def build_blocks() -> gr.Blocks:
         )
 
         for loader in loaders:
-            demo.load(loader.fn, inputs=loader.inputs, outputs=loader.outputs, **_PRIVATE)
+            demo.load(_quiet(loader.fn), inputs=loader.inputs, outputs=loader.outputs, **_PRIVATE)
 
     return demo
 
@@ -1500,6 +1825,8 @@ def _build_traces_tab(
     def _load(p: str, w: str, n: float) -> list[list[Any]]:
         try:
             return cockpit_traces_table(p, w or "1=1", limit=int(n))
+        except CockpitAuthError:
+            raise
         except PermissionError as exc:
             raise gr.Error(f"Filter rejected: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 — surface engine errors to the user
@@ -1555,6 +1882,8 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
             ],
             interactive=False,
         )
+        rerun_btn = gr.Button("Re-run causal attribution")
+        rerun_msg = gr.Markdown()
     with gr.Accordion("Add to dataset", open=False):
         with gr.Row():
             dataset_box = gr.Textbox(label="Dataset id (ds_…)", scale=2)
@@ -1568,12 +1897,18 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
     def _load(p: str, tid: str) -> tuple[str, list[trace_chat.ChatTurn], str, list[Any], list[Any]]:
         payload = cockpit_trace_detail(p, (tid or "").strip())
         return (
-            payload["tree_html"],
+            payload["bodies_html"] + payload["tree_html"],
             payload["chat_messages"],
             payload["summary"],
             payload["scores_table"],
             payload["edges_table"],
         )
+
+    def _rerun(p: str, tid: str) -> str:
+        try:
+            return cockpit_rerun_attribution(p, tid)
+        except ValueError as exc:
+            return f"⚠ {exc}"
 
     def _add(p: str, ds: str, tid: str, oid: str) -> str:
         try:
@@ -1587,8 +1922,9 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
     fn = _exported(
         _load,
         "cockpit.read.trace_detail",
-        "Trace detail: span tree HTML, trace-as-chat messages, summary, scores "
-        "and causal edges (hypotheses unless replay-verified) for one trace.",
+        "Trace detail: span tree HTML (after download links for large bodies, if "
+        "any), trace-as-chat messages, summary, scores and causal edges "
+        "(hypotheses unless replay-verified) for one trace.",
     )
     load_btn.click(
         fn,
@@ -1597,6 +1933,18 @@ def _build_trace_detail_tab(project: gr.Dropdown) -> _TraceDetail:
         api_name="cockpit.read.trace_detail",
     )
     trace_id_box.submit(fn, inputs=[project, trace_id_box], outputs=outputs, **_PRIVATE)
+    rerun_btn.click(
+        _exported(
+            _rerun,
+            "cockpit.write.rerun_attribution",
+            "Re-run causal attribution on one trace, replacing the edges of the "
+            "stages that ran. May call the configured judge model. Edges are "
+            "hypotheses unless replay-verified.",
+        ),
+        inputs=[project, trace_id_box],
+        outputs=[rerun_msg],
+        api_name="cockpit.write.rerun_attribution",
+    ).then(fn, inputs=[project, trace_id_box], outputs=outputs, **_PRIVATE)
     add_btn.click(
         _exported(
             _add,
@@ -1618,7 +1966,7 @@ def _build_live_tail_tab(project: gr.Dropdown) -> None:
         return cockpit_live_tail(p)
 
     fn = _exported(_tick, "cockpit.read.live_tail", "Live tail: latest 20 traces as HTML.")
-    timer.tick(fn, inputs=[project], outputs=[panel], **_PRIVATE)
+    timer.tick(_quiet(fn), inputs=[project], outputs=[panel], **_PRIVATE)
     project.change(fn, inputs=[project], outputs=[panel], api_name="cockpit.read.live_tail")
 
 
@@ -1991,11 +2339,14 @@ def _build_costs_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> _Loader:
     def _rollup(p: str, group: str, window: str) -> tuple[dict[str, Any], str]:
         try:
             rows = cockpit_cost_rollup(p, [group], window)
+            unpriced = cockpit_unpriced_calls(p, window)
+        except CockpitAuthError:
+            raise
         except (ValueError, KeyError) as exc:
             raise gr.Error(str(exc)) from exc
         return (
             {"headers": [group, *_COSTS_HEADERS_TAIL], "data": rows},
-            cockpit_cost_chart_html(rows, group),
+            cockpit_unpriced_notice_html(unpriced) + cockpit_cost_chart_html(rows, group),
         )
 
     fn = _exported(
@@ -2054,7 +2405,7 @@ def _build_settings_tab(project: gr.Dropdown, refresh_btn: gr.Button) -> list[_L
             for k in payload["api_keys"]
         ]
         if not rows:
-            lines.append("_No API keys issued yet. Use `hfao keys issue` (Week 6 §13)._")
+            lines.append("_No API keys issued yet. Issue one from Python: see `docs/mcp.md`._")
         return "\n".join(lines), rows
 
     def _subs(p: str) -> list[list[Any]]:
@@ -2110,4 +2461,14 @@ demo = build_blocks()
 
 if __name__ == "__main__":
     theme = gr.themes.Soft(primary_hue="indigo", secondary_hue="violet")  # pyright: ignore[reportPrivateImportUsage] — gradio re-exports themes lazily
-    demo.launch(mcp_server=True, server_port=7860, theme=theme)
+    demo.launch(
+        mcp_server=True,
+        server_name=None if IN_SPACE else "127.0.0.1",
+        server_port=7860,
+        # Else GRADIO_SHARE could open a public tunnel; `hfao up --share`
+        # does so only once a login exists (§16 Q-49).
+        share=False,
+        theme=theme,
+        auth=launch_auth(),
+        app_kwargs=app_kwargs(),
+    )

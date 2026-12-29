@@ -3,40 +3,70 @@ HFAO {{ .Chart.AppVersion }} installed.
 Cockpit service:  {{ include "hfao.fullname" . }}-cockpit
 Ingest service:   {{ include "hfao.fullname" . }}-ingest
 
+{{ if and .Values.admin.user .Values.admin.passwordSecretRef -}}
+First login: {{ .Values.admin.user }}, with the password in key admin-password of Secret
+{{ .Values.admin.passwordSecretRef }}. The cockpit creates this owner only while its control plane
+has no user; changing either value later changes nothing.
+{{ else -}}
+First login: the cockpit pod exits and is restarted until its control plane has
+a user. Set admin.user and admin.passwordSecretRef, or create one with the cockpit
+image (it asks for a password):
+{{ if and (eq .Values.hot.backend "duckdb") (not .Values.control.dsn) }}
+  kubectl scale deployment/{{ include "hfao.fullname" . }}-cockpit --replicas=0
+  kubectl run hfao-user-add --rm -it --restart=Never \
+      --image={{ .Values.image.repository }}:{{ include "hfao.imageTag" . }} --overrides='{"spec": {
+        "enableServiceLinks": false,
+        "containers": [{"name": "hfao-user-add", "stdin": true, "tty": true,
+          "image": "{{ .Values.image.repository }}:{{ include "hfao.imageTag" . }}",
+          "args": ["user", "add", "NAME", "--role", "owner"],
+          "env": [{"name": "HFAO_CONTROL_PLANE_DSN", "value": "sqlite:////data/control.db"}],
+          "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+        "volumes": [{"name": "data", "persistentVolumeClaim":
+          {"claimName": "{{ include "hfao.fullname" . }}-data"}}]}}'
+  kubectl scale deployment/{{ include "hfao.fullname" . }}-cockpit --replicas=1
+{{ else }}
+  kubectl run hfao-user-add --rm -it --restart=Never \
+      --image={{ .Values.image.repository }}:{{ include "hfao.imageTag" . }} \
+      --overrides='{"spec": {"enableServiceLinks": false}}' \
+      --env=HFAO_CONTROL_PLANE_DSN=<control.dsn> -- user add NAME --role owner
+{{ end -}}
+{{ end }}
 Local access (port-forward):
 
   kubectl port-forward svc/{{ include "hfao.fullname" . }}-cockpit \
-      {{ .Values.cockpit.service.httpPort }}:{{ .Values.cockpit.service.httpPort }}
+      {{ .Values.cockpit.service.httpPort }}:{{ .Values.cockpit.service.httpPort }} \
+      {{ .Values.cockpit.service.mcpPort }}:{{ .Values.cockpit.service.mcpPort }}
   open http://localhost:{{ .Values.cockpit.service.httpPort }}            # cockpit
-
-  The MCP port ({{ .Values.cockpit.service.mcpPort }}) is exposed, but the cockpit image does not
-  start the MCP server yet.
+  MCP clients: http://localhost:{{ .Values.cockpit.service.mcpPort }}/mcp, with an API key.
 
   kubectl port-forward svc/{{ include "hfao.fullname" . }}-ingest \
       {{ .Values.ingest.service.port }}:{{ .Values.ingest.service.port }}
 
 Then point any OTLP-emitting agent at http://localhost:{{ .Values.ingest.service.port }}/v1/traces.
 
-{{- if not .Values.hot.clickhouseDsn }}
+{{- if eq .Values.hot.backend "duckdb" }}
 
-WARNING: hot.clickhouseDsn is not configured. The cockpit + ingest pods will
-fail to start without a reachable ClickHouse. Either set hot.clickhouseDsn to
-point at ClickHouse Cloud / Operator-managed ClickHouse, or override
-hot.backend=duckdb (single-binary shape; not recommended for K8s).
+NOTE: hot.backend=duckdb runs everything in one pod: the cockpit, MCP, OTLP
+ingest and the background workers. An upgrade stops it before the new pod
+starts, so senders must retry meanwhile.
+{{- else if not .Values.hot.clickhouseDsn }}
+
+WARNING: hot.clickhouseDsn is not configured. The pods will fail to start
+without a reachable ClickHouse. Either set hot.clickhouseDsn to point at
+ClickHouse Cloud / Operator-managed ClickHouse, or set hot.backend=duckdb for a
+small single-pod install.
 {{- end }}
 
 {{- if not .Values.image.tag }}
 
 NOTE: no HFAO images are published yet. Unless you built and pushed the
-images yourself and set image.tag / imageIngest.tag, the pods will not pull.
+images yourself and set the image tags, the pods will not pull.
 {{- end }}
 
-{{- if not .Values.control.dsn }}
+{{- if and (ne .Values.hot.backend "duckdb") (not .Values.control.dsn) }}
 
-WARNING: control.dsn is not configured. The cockpit + ingest pods will fail
-to start without a reachable Postgres control plane. Set control.dsn to a
-postgresql:// URI. Note that the Postgres control plane is not implemented
-yet (SPEC §16 Q-26, pending).
+WARNING: control.dsn is not configured. The pods need a reachable Postgres
+control plane. Set control.dsn to a postgresql:// URI.
 {{- end }}
 
 See https://github.com/f8n-ai/hfao#deployment-shapes for the full deployment guide.

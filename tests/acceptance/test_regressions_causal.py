@@ -487,11 +487,26 @@ def test_parse_judge_json_raises_when_no_object(reply: str) -> None:
         _parse_judge_json(reply)
 
 
+@pytest.mark.parametrize("end", ["", ",", ", {", ', {"observation_id": "b"', "]"])
+def test_parse_judge_json_raises_when_the_envelope_is_cut(end: str) -> None:
+    """A complete entry inside a cut-off envelope is not the whole answer."""
+    for fence in ("", "```json\n"):
+        with pytest.raises(ValueError):
+            _parse_judge_json(fence + _HYP.removesuffix("]}") + end)
+
+
 @pytest.mark.parametrize(
-    "reply", ['{"hypotheses": []}', "{}", '{"hypotheses": {"a": 1}}']
+    "reply",
+    [
+        "{}", '{"hypotheses": {"a": 1}}', '{"hypotheses": null}', '{"hypotheses": [1]}',
+        '{"hypotheses": [{"confidence": 0.5}]}',
+    ],
 )
-def test_parse_judge_json_empty_object_means_no_hypotheses(reply: str) -> None:
-    assert _parse_judge_json(reply) == []
+def test_parse_judge_json_raises_without_a_usable_list(reply: str) -> None:
+    """Q-64: only an empty list blames nothing."""
+    assert _parse_judge_json('{"hypotheses": []}') == []
+    with pytest.raises(ValueError):
+        _parse_judge_json(reply)
 
 
 @pytest.mark.parametrize("bad", ["NaN", '"nan"', "Infinity", "-Infinity", "true"])
@@ -871,6 +886,71 @@ class _ScriptedJudge:
         return list(self._hyps)
 
 
+class _Shown:
+    """Records what it was shown and blames nothing."""
+
+    model = "shown"
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+
+    def attribute(
+        self, observations: Sequence[Observation], candidates: Sequence[Observation]
+    ) -> list[JudgeHypothesis]:
+        del observations
+        self.ids = [c.observation_id for c in candidates]
+        return []
+
+
+def _shown(obs: list[Observation]) -> list[str]:
+    judge = _Shown()
+    stage3_judge(obs, stage1_static(obs), judge=judge)
+    return judge.ids
+
+
+def test_the_judge_is_shown_what_failed_first() -> None:
+    """Q-65: in a long trace every step is the target of an equal static edge."""
+    root = _obs(obs_id="root", status="error")
+    steps = [
+        _obs(
+            obs_id=f"s{i:02}", parent="root", start_offset_ms=i + 1,
+            status="error" if i in (30, 45) else "ok",
+        )
+        for i in range(60)
+    ]
+    shown = _shown([root, *steps])
+    # The root failed only because a step in it did.
+    assert shown[:3] == ["s30", "s45", "root"]
+    assert len(shown) == 5
+    # Whatever order the store returns them in.
+    assert _shown([*reversed(steps), root])[:3] == ["s30", "s45", "root"]
+
+
+def test_failed_ancestors_do_not_push_out_the_step_that_failed() -> None:
+    chain = [
+        _obs(
+            obs_id=f"c{i}", parent=f"c{i - 1}" if i else None, start_offset_ms=i,
+            # The failure also crosses a step that caught it.
+            status="ok" if i == 7 else "error",
+        )
+        for i in range(10)
+    ]
+    assert _shown(chain) == ["c9", "c0", "c1", "c2", "c3"]
+
+
+def test_candidates_of_a_trace_without_a_failed_step() -> None:
+    """Static edges, or else the latest steps; a parent loop ends."""
+    root = _obs(obs_id="root")
+    child = _obs(obs_id="child", parent="root", start_offset_ms=1)
+    assert _shown([root, child]) == ["child"]
+    assert _shown([root]) == ["root"]
+    loop = [
+        _obs(obs_id="a", parent="b", status="error"),
+        _obs(obs_id="b", parent="a", status="error"),
+    ]
+    assert sorted(_shown(loop)) == ["a", "b"]
+
+
 def test_judge_dedups_repeated_observation_id() -> None:
     o = _obs(obs_id="x", status="error")
     judge = _ScriptedJudge(
@@ -881,10 +961,6 @@ def test_judge_dedups_repeated_observation_id() -> None:
     assert edges[0].evidence == "strong"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SPEC §16 Q-31 (pending): re-runs upsert and keep stale hypotheses",
-)
 def test_pipeline_rerun_with_different_judge_verdict_replaces_hypothesis(
     backend: DuckDBBackend,
 ) -> None:
@@ -934,7 +1010,7 @@ def test_select_judge_falls_back_to_openai_with_its_model(
     no_judge_env.setenv("OPENAI_API_KEY", "sk-test")
     judge = select_judge(HFAOConfig())
     assert isinstance(judge, OpenAIJudge)
-    assert judge.model == "gpt-4o-mini"
+    assert judge.model == "gpt-6-luna"
 
 
 def test_select_judge_prefers_anthropic_when_usable(
@@ -953,7 +1029,7 @@ def test_select_judge_openai_provider_model(no_judge_env: pytest.MonkeyPatch) ->
     no_judge_env.setenv("OPENAI_API_KEY", "o")
     default = select_judge(HFAOConfig(judge_provider="openai"))
     assert isinstance(default, OpenAIJudge)
-    assert default.model == "gpt-4o-mini"
+    assert default.model == "gpt-6-luna"
     custom = select_judge(HFAOConfig(judge_provider="openai", judge_model="gpt-4o"))
     assert isinstance(custom, OpenAIJudge)
     assert custom.model == "gpt-4o"
@@ -986,7 +1062,7 @@ def test_no_judge_available_skips_stage3(
         )
     assert result.skipped_judge is True
     assert result.judge_edge_count == 0
-    assert "stage3 judge failed" in caplog.text
+    assert "no judge provider is available" in caplog.text
 
 
 @pytest.mark.parametrize(

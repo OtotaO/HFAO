@@ -35,8 +35,8 @@ def backend(tmp_path: Path) -> Iterator[DuckDBBackend]:
 
 
 @pytest.fixture
-def control(tmp_path: Path) -> Iterator[ControlPlane]:
-    c = ControlPlane(f"sqlite:///{tmp_path / 'cp.db'}")
+def control(control_dsn: str) -> Iterator[ControlPlane]:
+    c = ControlPlane(control_dsn)
     c.init_schema()
     yield c
     c.close()

@@ -81,6 +81,12 @@ def test_body_offload_at_64kb(tmp_path: Path) -> None:
     # Round-trip the offloaded body.
     assert store.get(got.input_ref) == big
 
+    # A large output is offloaded the same way.
+    got = off.offload(_obs(now, input="short", output=big))
+    assert (got.input, got.input_ref, got.output) == ("short", None, "")
+    assert got.output_ref is not None
+    assert store.get(got.output_ref) == big
+
 
 def test_body_offload_path_sanitization(tmp_path: Path) -> None:
     store = LocalBodyStore(tmp_path)

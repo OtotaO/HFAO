@@ -39,7 +39,7 @@ if not os.environ.get("OPENAI_API_KEY"):
     sys.exit("error: OPENAI_API_KEY is not set. The generate node calls an OpenAI chat model.")
 
 DEFAULT_QUESTION = "How long does HFAO keep raw events?"
-MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna")
 
 CORPUS = [
     "HFAO ingests OpenTelemetry GenAI and OpenInference spans over OTLP/HTTP on port 4318.",
@@ -71,7 +71,7 @@ class State(TypedDict, total=False):
 
 def build_graph():  # noqa: ANN201 — LangGraph's compiled-graph type is internal
     retriever = KeywordRetriever()
-    llm = ChatOpenAI(model=MODEL, temperature=0)
+    llm = ChatOpenAI(model=MODEL)
 
     def retrieve(state: State) -> State:
         docs = retriever.invoke(state["question"])

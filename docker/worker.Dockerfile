@@ -1,4 +1,4 @@
-FROM python:3.10-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 
@@ -13,7 +13,5 @@ COPY README.md ./
 COPY packages/hfao packages/hfao
 RUN uv sync --frozen --no-dev --all-extras
 
-# `hfao worker` does not exist yet: where the background workers run is
-# SPEC §16 Q-28 (pending). Until then this image exits with "No such
-# command 'worker'" instead of pretending to run.
+# --no-sync: the environment is complete; do not re-resolve at start-up.
 ENTRYPOINT ["uv", "run", "--frozen", "--no-sync", "hfao", "worker"]

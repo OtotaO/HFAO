@@ -1,24 +1,20 @@
 # smolagents-quickstart
 
-The SPEC §12.3 quickstart: a smolagents `CodeAgent` on `HfApiModel`, traced
-with one `hfao.init()` call.
+The SPEC §12.3 quickstart: a smolagents `CodeAgent` on `InferenceClientModel`,
+traced with one `hfao.init()` call.
 
 ```bash
 pip install -r examples/smolagents-quickstart/requirements.txt   # plus hfao from this repo
-export HF_TOKEN=hf_...          # or: huggingface-cli login
+export HF_TOKEN=hf_...          # or: hf auth login
 python examples/smolagents-quickstart/app.py
 ```
 
-Needs a Hugging Face token: `HfApiModel` calls the HF Inference API. smolagents
-has no resume API, so HFAO treats these traces as replay-unsupported
+Needs a Hugging Face token: `InferenceClientModel` calls the HF Inference API.
+smolagents has no resume API, so HFAO treats these traces as replay-unsupported
 (SPEC §12.2).
 
-## Version pin
-
-SPEC §12.3 uses `HfApiModel`. smolagents renamed it `InferenceClientModel` in
-1.14 and removed the old name in 1.19, so `requirements.txt` pins
-`smolagents>=1.14,<1.19`. On a newer smolagents, `app.py` exits with a message
-that says this.
+`requirements.txt` asks for smolagents 1.24 or later, the oldest release that
+`openinference-instrumentation-smolagents` 0.1.57 supports.
 
 ## Where the spans go
 
@@ -27,24 +23,26 @@ that says this.
 is set. If nothing is listening the example still runs; the OpenTelemetry
 exporter logs export errors.
 
-In this checkout, `python -m hfao.ingest.server` started but answered every
-request, `/health` and `POST /v1/traces` included, with HTTP 500
-(`TypeError: granian_app() takes 0 positional arguments but 3 were given`), so
-it could not be used as the receiver for the checks below.
+To receive the spans, start HFAO in another terminal, from the repository root:
+
+```bash
+HFAO_PROJECT=smol-demo PYTHONPATH=. uv run hfao up
+```
 
 ## Verified
 
-- No smolagents installed: exits 1 with `error: smolagents is not installed.`
-- smolagents 1.26.0 installed: exits 1 with
-  `error: this smolagents release has no HfApiModel`.
-- smolagents 1.18.0 installed, no token: exits 1 with
-  `error: no Hugging Face token found.`
-- smolagents 1.18.0: `CodeAgent(model=HfApiModel(token=...), tools=[])`
-  constructs (with smolagents' own deprecation warning for `HfApiModel`).
+With smolagents 1.26.2 and `openinference-instrumentation-smolagents` 0.1.57 on
+Python 3.13:
+
+- No token: exits 1 with `error: no Hugging Face token found.`
+- With the model's HTTP call replaced by a stub, `app.py` prints `Paris`, and
+  `hfao up` stored one trace: the session span, `CodeAgent.run` (AGENT),
+  `Step 1` (SPAN), `InferenceClientModel.generate` (GENERATION, with model and
+  token counts) and `FinalAnswerTool` (TOOL), all with user `alice`.
+
+Without smolagents it exits 1 with `error: smolagents is not installed.`
 
 ## Not verified
 
-**The agent was never run.** No HF token was available and huggingface.co was
-not reachable from the build environment, so no model call was made and no
-smolagents span was ingested. The spans `openinference-instrumentation-smolagents`
-emits, and how HFAO normalizes them, are untested here.
+No real model was called: there was no HF token, and huggingface.co was not
+reachable.

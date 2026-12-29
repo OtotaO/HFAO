@@ -20,7 +20,9 @@ Session identity propagation works in two layers:
 
 The normalizer in ``hfao.ingest.normalize`` then lifts
 ``session.id`` / ``user.id`` into canonical ``session_id`` / ``user_id``
-per §5.2 (OTel GenAI) and §5.3 (OpenInference). :func:`prompt` tags
+per §5.2 (OTel GenAI) and §5.3 (OpenInference). MCP tool calls are the
+exception to "in-process": §5.4 sends the session id (never the user id) in
+``_meta``, see :func:`mcp_client_meta`. :func:`prompt` tags
 ``hfao.prompt.{name,version,label}`` on the current span (§4.1).
 """
 
@@ -28,16 +30,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace import Span as SDKSpan
 from opentelemetry.trace import Span, Tracer
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
     from types import TracebackType
 
     from opentelemetry.context import Context
@@ -62,6 +65,10 @@ _BAGGAGE_CONVERSATION_ID = "gen_ai.conversation.id"
 # these, so session identity does not leave the process.
 _CTX_SESSION_ID = otel_context.create_key("hfao.session_id")
 _CTX_USER_ID = otel_context.create_key("hfao.user_id")
+# Attributes naming the session / project of the MCP caller being served.
+_CTX_MCP_CALLER = otel_context.create_key("hfao.mcp_caller")
+_MCP_CALLER_KEYS = ("hfao.session_id", "hfao.project_id")
+_W3C = TraceContextTextMapPropagator()
 
 
 class _SessionState:
@@ -95,6 +102,9 @@ class HFAOBaggageSpanProcessor(SpanProcessor):
         user_id = otel_context.get_value(_CTX_USER_ID, parent_context)
         if user_id is not None:
             span.set_attribute(_BAGGAGE_USER_ID, str(user_id))
+        caller = otel_context.get_value(_CTX_MCP_CALLER, parent_context)
+        if caller is not None:
+            span.set_attributes(cast("dict[str, str]", caller))
 
     def on_end(self, span: ReadableSpan) -> None:
         return
@@ -104,6 +114,36 @@ class HFAOBaggageSpanProcessor(SpanProcessor):
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:  # noqa: ARG002
         return True
+
+
+def mcp_client_meta(meta: Mapping[str, Any] | None, *, project: str) -> dict[str, Any]:
+    """``_meta`` for an outgoing MCP tool call (§5.4); the caller's keys win."""
+    injected: dict[str, str] = {}
+    if not meta or "traceparent" not in meta:  # never pair it with our tracestate
+        _W3C.inject(injected)
+    session_id = otel_context.get_value(_CTX_SESSION_ID)
+    if session_id is not None:
+        injected["hfao.session_id"] = str(session_id)
+    injected["hfao.project_id"] = project
+    return {**injected, **(meta or {})}
+
+
+@contextmanager
+def mcp_server_context(meta: Mapping[str, Any]) -> Iterator[None]:
+    """Make spans of the block children of the MCP caller's span (§5.4).
+
+    The session and project the caller names are stamped as ``mcp._meta.*``
+    attributes, which the normalizer ranks below the span's own (§16 Q-40).
+    A malformed ``traceparent`` leaves the current context as it is.
+    """
+    sent = {k: v for k, v in meta.items() if isinstance(v, str) and v}
+    ctx = _W3C.extract(sent, context=otel_context.get_current())
+    caller = {f"mcp._meta.{k}": sent[k] for k in _MCP_CALLER_KEYS if k in sent}
+    token = otel_context.attach(otel_context.set_value(_CTX_MCP_CALLER, caller, ctx))
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
 
 
 class HFAOContext:
@@ -320,6 +360,8 @@ def _tag_current_span_with_prompt(
 __all__ = [
     "HFAOContext",
     "HFAOBaggageSpanProcessor",
+    "mcp_client_meta",
+    "mcp_server_context",
     "session",
     "prompt",
     "current_session",

@@ -132,8 +132,8 @@ What `run_offline` does and does not do:
 - A runtime that raises is recorded as `output=None` for that item and the run
   continues.
 - One `Score` per item per evaluator is written to the hot tier, tagged with
-  `eval_run_id`. Its `trace_id` is the item's `source_trace_id` when the item
-  was created from a trace, otherwise the dataset item id.
+  `eval_run_id`. Its `trace_id` is a synthetic id derived from the run and the
+  item, so neither a rerun nor the item's source trace is overwritten.
 - The `EvalRun` summary object is **returned, not stored**. There is no
   `eval_runs` table; to look at a past run, aggregate its scores by
   `eval_run_id` (the cockpit's Evals tab does this).

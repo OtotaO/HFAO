@@ -18,22 +18,24 @@ The judge backend is a :class:`Judge` protocol so:
     network or API keys.
 
 Constructing a real provider's client is **lazy**: imports happen only on
-first use, so installing one of the optional SDKs is not required for
-non-judge code paths.
+first use, so installing one of the optional SDKs (extra ``hfao[judge]``)
+is not required for non-judge code paths.
 """
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from hfao.compute.causal.replay_support import framework_of, is_replay_supported
+from hfao.ingest.body_offload import ReadBackObservation
 from hfao.schema.causal import CausalEdge
 
 if TYPE_CHECKING:
@@ -123,76 +125,66 @@ class DeterministicJudge:
 # Appendix A default names the Anthropic model; it is only passed to another
 # provider when the user overrode it.
 _DEFAULT_JUDGE_MODEL = "claude-haiku-4-5"
-_PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-4o-mini"}
+_PROVIDER_DEFAULT_MODEL = {"anthropic": "claude-haiku-4-5", "openai": "gpt-6-luna"}
 
 
 def select_judge(config: HFAOConfig) -> Judge:
-    """Resolve the configured judge per §16 Q-1 fallback chain.
+    """:func:`select_usable_judge`, or the configured provider's judge when
+    no rung is usable; that one fails on first use, for callers that handle
+    the failure themselves."""
+    return select_usable_judge(config) or _construct(
+        config.judge_provider, _model_for(config.judge_provider, config)
+    )
+
+
+def select_usable_judge(config: HFAOConfig) -> Judge | None:
+    """Resolve the judge per the §16 Q-1 fallback chain, or ``None``.
 
     Order: configured provider → Anthropic → OpenAI → HF Inference Provider.
     A rung is taken only when it is usable now: its SDK is importable and
     its credential is present (``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` /
     a Hugging Face token). SDK clients are still built lazily on first use.
 
-    Each rung gets its own model: ``HFAO_JUDGE_MODEL`` for the configured
-    provider only, otherwise the rung's §8.1 / Q-1 default
-    (``claude-haiku-4-5`` for Anthropic, ``gpt-4o-mini`` for OpenAI). The HF rung has no
-    specified default model (SPEC §16 Q-29), so it is used only when HF is
-    the configured provider and ``HFAO_JUDGE_MODEL`` was set; no model id
-    is invented.
-
-    When no rung is usable, the configured provider's judge is returned
-    unchanged; it fails on first use, so Stage 3 is skipped
-    (``skipped_judge=True``) rather than shipping stub ``LLM_JUDGE`` edges.
-    What should happen in that case is SPEC §16 Q-29 (pending).
+    ``HFAO_JUDGE_MODEL`` goes to the configured provider; an Anthropic or
+    OpenAI fallback uses its §8.1 / Q-1 default. No default model is
+    specified for HF, so that rung is skipped unless ``HFAO_JUDGE_MODEL``
+    was set (§16 Q-29).
     """
-    chain: list[str] = [
-        config.judge_provider,
-        "anthropic",
-        "openai",
-        "hf",
-    ]
+    return _resolve(config)[0]
+
+
+def why_no_judge(config: HFAOConfig) -> str:
+    """For the log: what each rung of the chain lacks."""
+    return "; ".join(_resolve(config)[1])
+
+
+def _resolve(config: HFAOConfig) -> tuple[Judge | None, list[str]]:
+    """The first usable rung's judge, and what the rungs before it lack."""
     seen: set[str] = set()
-    for provider in chain:
-        if provider in seen:
-            continue
-        seen.add(provider)
-        try:
-            return _build_provider(provider, config)
-        except (ImportError, RuntimeError):
-            continue
-    return _construct(config.judge_provider, _model_for(config.judge_provider, config))
-
-
-def select_usable_judge(config: HFAOConfig) -> Judge | None:
-    """Like :func:`select_judge`, but ``None`` when no rung is usable now.
-
-    Callers that have a non-LLM fallback of their own (the §8.4 monitor
-    NL→SQL keyword template) use this so they never hand work to a judge
-    that is certain to fail on first use.
-    """
-    seen: set[str] = set()
+    lacking: list[str] = []
     for provider in (config.judge_provider, "anthropic", "openai", "hf"):
         if provider in seen:
             continue
         seen.add(provider)
         try:
-            return _build_provider(provider, config)
-        except (ImportError, RuntimeError):
-            continue
-    return None
+            return _build_provider(provider, config), lacking
+        except (ImportError, RuntimeError) as exc:
+            lacking.append(str(exc))
+    return None, lacking
 
 
 def _model_overridden(config: HFAOConfig) -> bool:
+    # The shipped compose files always pass HFAO_JUDGE_MODEL, so its presence
+    # says nothing; a value other than the default is an explicit choice.
     return config.judge_model != _DEFAULT_JUDGE_MODEL
 
 
 def _model_for(provider: str, config: HFAOConfig) -> str:
     """Model id for one rung of the chain.
 
-    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so it
-    is only ever handed to that provider; a fallback rung gets its own §8.1
-    / Q-1 default (Anthropic never receives e.g. ``gpt-4o``).
+    ``HFAO_JUDGE_MODEL`` names a model of the *configured* provider, so
+    another rung gets its own §8.1 / Q-1 default (Anthropic never receives
+    e.g. ``gpt-4o``). HF has no default and always gets the configured model.
     """
     if provider == config.judge_provider and (
         provider == "anthropic" or _model_overridden(config)
@@ -203,7 +195,15 @@ def _model_for(provider: str, config: HFAOConfig) -> str:
 
 def _require_sdk(module: str) -> None:
     if importlib.util.find_spec(module) is None:
-        raise ImportError(f"judge SDK {module!r} is not installed")
+        raise ImportError(
+            f"judge SDK {module!r} is not installed; run pip install 'hfao[judge]'"
+        )
+
+
+def load_judge_sdk(module: str) -> Any:
+    """Import ``anthropic`` or ``openai``, both of the ``judge`` extra (§16 Q-51)."""
+    _require_sdk(module)
+    return importlib.import_module(module)
 
 
 def _require_env(var: str) -> None:
@@ -230,7 +230,7 @@ def _build_provider(provider: str, config: HFAOConfig) -> Judge:
         _require_sdk("openai")
         _require_env("OPENAI_API_KEY")
     elif provider == "hf":
-        if provider != config.judge_provider or not _model_overridden(config):
+        if not _model_overridden(config):
             raise RuntimeError("no HF Inference Provider judge model configured")
         from huggingface_hub import get_token
 
@@ -239,26 +239,69 @@ def _build_provider(provider: str, config: HFAOConfig) -> Judge:
     return _construct(provider, _model_for(provider, config))
 
 
-@dataclass
-class AnthropicJudge:
-    model: str
+def _counted_transport(sdk: Any, on_request: Callable[[], None] | None) -> dict[str, Any]:
+    """Client arguments that make ``sdk`` announce each HTTP request it sends.
 
-    _client: Any = field(default=None, init=False, repr=False)
+    Both SDKs retry on their own, so one judge call can be several requests.
+    An exception from ``on_request`` keeps that request from being sent.
+    """
+    if on_request is None:
+        return {}
 
-    def _ensure_client(self) -> Any:
-        if self._client is None:
-            import anthropic  # type: ignore[import-not-found]  # optional dep
+    def hook(_request: object) -> None:
+        on_request()
 
-            self._client = anthropic.Anthropic()  # pyright: ignore[reportUnknownMemberType]
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    return {"http_client": sdk.DefaultHttpxClient(event_hooks={"request": [hook]})}
+
+
+class _CountedJudge:
+    """Any other judge, taken to send one request per call."""
+
+    def __init__(self, judge: Judge, on_request: Callable[[], None]) -> None:
+        self.model = judge.model
+        self._judge = judge
+        self._on_request = on_request
 
     def attribute(
         self,
         observations: Sequence[Observation],
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
-        prompt = _render_trace(observations, candidates)
-        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+        self._on_request()
+        return self._judge.attribute(observations, candidates)
+
+
+def count_requests(judge: Judge, on_request: Callable[[], None]) -> Judge:
+    """``judge``, calling ``on_request`` before each request to its provider.
+
+    Retries count as well. What ``on_request`` raises fails the call before
+    the provider is reached (§16 Q-52). The judge must not have been used yet.
+    """
+    if isinstance(judge, (AnthropicJudge, OpenAIJudge, HFJudge)):
+        judge.on_request = on_request
+        return judge
+    return _CountedJudge(judge, on_request)
+
+
+@dataclass
+class AnthropicJudge:
+    model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
+
+    _client: Any = field(default=None, init=False, repr=False)
+
+    def _ensure_client(self) -> Any:
+        if self._client is None:
+            sdk = load_judge_sdk("anthropic")
+            self._client = sdk.Anthropic(**_counted_transport(sdk, self.on_request))
+        return self._client
+
+    def attribute(
+        self,
+        observations: Sequence[Observation],
+        candidates: Sequence[Observation],
+    ) -> list[JudgeHypothesis]:
+        return _ask(self.complete, observations, candidates)
 
     def complete(self, *, system: str, user: str) -> str:
         """Plain-text completion (§8.4 monitor NL→SQL uses this)."""
@@ -269,29 +312,29 @@ class AnthropicJudge:
             system=system,
             messages=[{"role": "user", "content": user}],
         )
+        _assert_finished(resp, "stop_reason")
         return _extract_anthropic_text(resp)
 
 
 @dataclass
 class OpenAIJudge:
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import openai  # type: ignore[import-not-found]  # optional dep
-
-            self._client = openai.OpenAI()  # pyright: ignore[reportUnknownMemberType]
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            sdk = load_judge_sdk("openai")
+            self._client = sdk.OpenAI(**_counted_transport(sdk, self.on_request))
+        return self._client
 
     def attribute(
         self,
         observations: Sequence[Observation],
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
-        prompt = _render_trace(observations, candidates)
-        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+        return _ask(self.complete, observations, candidates)
 
     def complete(self, *, system: str, user: str) -> str:
         """JSON-mode completion (§8.4 monitor NL→SQL uses this)."""
@@ -304,7 +347,8 @@ class OpenAIJudge:
             ],
             response_format={"type": "json_object"},
         )
-        return resp.choices[0].message.content or "{}"
+        _assert_finished(resp.choices[0], "finish_reason")
+        return resp.choices[0].message.content or ""
 
 
 @dataclass
@@ -312,6 +356,7 @@ class HFJudge:
     """HF Inference Provider chat completion."""
 
     model: str
+    on_request: Callable[[], None] | None = field(default=None, repr=False)
 
     _client: Any = field(default=None, init=False, repr=False)
 
@@ -327,12 +372,13 @@ class HFJudge:
         observations: Sequence[Observation],
         candidates: Sequence[Observation],
     ) -> list[JudgeHypothesis]:
-        prompt = _render_trace(observations, candidates)
-        return _parse_judge_json(self.complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+        return _ask(self.complete, observations, candidates)
 
     def complete(self, *, system: str, user: str) -> str:
         """Chat completion (§8.4 monitor NL→SQL uses this)."""
         client = self._ensure_client()
+        if self.on_request is not None:
+            self.on_request()  # this SDK does not retry
         resp = client.chat_completion(
             model=self.model,
             messages=[
@@ -341,7 +387,8 @@ class HFJudge:
             ],
             max_tokens=1024,
         )
-        return resp.choices[0].message.content or "{}"
+        _assert_finished(resp.choices[0], "finish_reason")
+        return resp.choices[0].message.content or ""
 
 
 # --------------------------------------------------------------------------- #
@@ -356,9 +403,10 @@ def stage3_judge(
 ) -> list[CausalEdge]:
     """Run the LLM judge and return up to ``k`` ranked ``LLM_JUDGE`` edges.
 
-    Candidate selection: the targets of the highest-confidence ``hint_edges``
-    (deduped). If there are none, fall back to all observations with
-    ``status == "error"``; if still empty, the last ``k`` observations.
+    Candidate selection (§16 Q-65): observations with ``status == "error"``,
+    those without a failed descendant first; then the targets of the
+    highest-confidence ``hint_edges``. If there are neither, the last ``k``
+    observations.
 
     Every emitted edge:
       - has ``method = "LLM_JUDGE"`` and ``edge_type = "DECISIVE_ERROR"``;
@@ -373,41 +421,42 @@ def stage3_judge(
     Confidence is clamped to ``[0.0, 1.0]``; a hypothesis whose confidence
     is not a finite number (NaN, ±inf) is dropped — ``min(1.0, nan)`` would
     otherwise rank it above every real edge.
+
+    Raises ``ValueError`` when the judge answered, but with nothing usable:
+    that is not the same as blaming nothing (§16 Q-64).
     """
     if not observations:
         return []
     candidates = _select_candidates(observations, hint_edges, k=k)
     if not candidates:
         return []
+    by_id = {o.observation_id: o for o in observations}
     # A judge may repeat an observation id; keep its highest-confidence
     # hypothesis so the persisted edge (keyed without confidence) is the
-    # strongest one, then apply the k cap.
+    # strongest one. An id that the judge made up never becomes an edge, nor
+    # takes the place of a real one under the k cap.
     best: dict[str, JudgeHypothesis] = {}
-    for hyp in judge.attribute(observations, candidates):
+    answer = judge.attribute(observations, candidates)
+    for hyp in answer:
         try:
             conf = float(hyp.confidence)
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(conf):
+        if not math.isfinite(conf) or hyp.observation_id not in by_id:
             continue
         prev = best.get(hyp.observation_id)
         if prev is None or conf > float(prev.confidence):
             best[hyp.observation_id] = hyp
+    if answer and not best:
+        raise ValueError("the judge's answer contained no usable hypothesis")
     hypotheses = sorted(best.values(), key=lambda h: float(h.confidence), reverse=True)
-    by_id = {o.observation_id: o for o in observations}
     project_id = observations[0].project_id
     trace_id = observations[0].trace_id
     now = datetime.now(timezone.utc)
     out: list[CausalEdge] = []
     for hyp in hypotheses[:k]:
-        target = by_id.get(hyp.observation_id)
-        if target is None:
-            # Judge hallucinated an observation id; skip silently — never
-            # invent an edge.
-            continue
+        target = by_id[hyp.observation_id]
         conf = float(hyp.confidence)
-        if not math.isfinite(conf):
-            continue
         # Per-observation replay support only — a trace-wide answer would
         # claim replay for e.g. a CrewAI span in a LangGraph-rooted trace.
         per_obs_replay = is_replay_supported(framework_of(target))
@@ -439,33 +488,39 @@ def _select_candidates(
     *,
     k: int,
 ) -> list[Observation]:
-    """Pick the top-k candidate observations for the judge to weigh."""
+    """Pick the top-k candidate observations for the judge to weigh.
+
+    What failed comes first (§16 Q-65): nearly every step is the target of
+    some static edge, so ranked by those alone a failed step can be missing.
+    """
     by_id = {o.observation_id: o for o in observations}
-    # Targets of hint edges, ranked by hint confidence.
-    seen: set[str] = set()
-    ranked: list[Observation] = []
+    ranked = {o.observation_id: o for o in _failed_first(observations, by_id)}
+    # Then the targets of hint edges, ranked by hint confidence.
     for edge in sorted(hint_edges, key=lambda e: e.confidence, reverse=True):
-        oid = edge.target_observation_id
-        if oid in seen:
-            continue
-        target = by_id.get(oid)
-        if target is None:
-            continue
-        seen.add(oid)
-        ranked.append(target)
-        if len(ranked) >= k:
-            return ranked
-    # Pad with error observations not already in the list.
-    for o in observations:
-        if o.status == "error" and o.observation_id not in seen:
-            seen.add(o.observation_id)
-            ranked.append(o)
-            if len(ranked) >= k:
-                return ranked
+        target = by_id.get(edge.target_observation_id)
+        if target is not None:
+            ranked.setdefault(target.observation_id, target)
     # Final fallback: the latest few observations by start_time.
     if not ranked:
         return sorted(observations, key=lambda o: o.start_time, reverse=True)[:k]
-    return ranked
+    return list(ranked.values())[:k]
+
+
+def _failed_first(
+    observations: list[Observation], by_id: dict[str, Observation]
+) -> list[Observation]:
+    """Failed observations, the earliest first, but those that contain another
+    failed one last: a failure usually shows in every ancestor as well."""
+    failed = [o for o in observations if o.status == "error"]
+    ancestors: set[str] = set()
+    for o in failed:
+        parent = o.parent_observation_id
+        while parent is not None and parent in by_id and parent not in ancestors:
+            ancestors.add(parent)
+            parent = by_id[parent].parent_observation_id
+    return sorted(
+        failed, key=lambda o: (o.observation_id in ancestors, o.start_time, o.observation_id)
+    )
 
 
 # Prompt budget (private, not tunables): per-field excerpt length and a hard
@@ -505,6 +560,13 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
     """One trajectory step. ``limit`` bounds input/output/argument excerpts;
     at ``limit == 0`` bodies are dropped and labels cut to a short prefix."""
     label = max(limit, _MIN_FIELD_CHARS)
+    notes: dict[str, object] = {}
+    if isinstance(o, ReadBackObservation):
+        notes = {
+            k: v
+            for k, v in (("input_note", o.input_note), ("output_note", o.output_note))
+            if v is not None
+        }
     return {
         "observation_id": o.observation_id,
         "parent": o.parent_observation_id,
@@ -517,6 +579,7 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
         "model": o.model,
         "input": _excerpt(o.input, limit) if limit else None,
         "output": _excerpt(o.output, limit) if limit else None,
+        **notes,
         "tool_calls": [
             {"name": _excerpt(t.name, label), "arguments": _excerpt(t.arguments, limit)}
             for t in o.tool_calls
@@ -525,15 +588,38 @@ def _render_observation(o: Observation, limit: int) -> dict[str, object]:
     }
 
 
+def _ask(
+    complete: Callable[..., str],
+    observations: Sequence[Observation],
+    candidates: Sequence[Observation],
+) -> list[JudgeHypothesis]:
+    """The model's hypotheses about the observations that it was shown.
+
+    One about anything else is a guess and is dropped. ``ValueError`` when
+    nothing is left of an answer that did blame something (§16 Q-64).
+    """
+    prompt = _render_trace(observations, candidates)
+    shown = {
+        step["observation_id"]
+        for shown_candidate in json.loads(prompt)["trajectories"]
+        for step in shown_candidate["trajectory"]
+    }
+    hypotheses = _parse_judge_json(complete(system=JUDGE_SYSTEM_PROMPT, user=prompt))
+    known = [h for h in hypotheses if h.observation_id in shown]
+    if hypotheses and not known:
+        raise ValueError("the judge named only observations that it was not shown")
+    return known
+
+
 def _render_trace(
     observations: Sequence[Observation], candidates: Sequence[Observation]
 ) -> str:
     """Compact JSON view of the top-k candidate trajectories (§8.1 Stage 3).
 
     One trajectory per candidate: its ancestor chain from the root down to
-    the candidate, each step with truncated ``status_message`` / inline
-    ``input`` / ``output`` / tool-call arguments (offloaded ``*_ref`` bodies
-    are not dereferenced — compute does no storage I/O). The result is kept
+    the candidate, each step with truncated ``status_message`` / ``input`` /
+    ``output`` / tool-call arguments, and a note on each offloaded body that
+    the pipeline could not read back whole (§16 Q-60). The result is kept
     under ``_MAX_PROMPT_CHARS``: ancestors farthest from each candidate are
     elided first (counted in ``elided``), then excerpts shrink. The
     candidates themselves always survive.
@@ -567,14 +653,35 @@ def _render_trace(
             return text
 
 
+# Why a provider ended an answer before the model was done with it. Endpoints
+# that only imitate a provider may give no reason, or another one.
+_UNFINISHED = frozenset(
+    {"length", "content_filter", "max_tokens", "model_context_window_exceeded", "refusal"}
+)
+
+
+def _assert_finished(answer: Any, field_name: str) -> None:
+    """Raise ``ValueError`` for an answer that was cut off or refused.
+
+    It says nothing about the trace, so it must not replace the hypotheses of
+    an earlier run (§16 Q-31), however well its text happens to parse.
+    """
+    reason = getattr(answer, field_name, None)
+    if isinstance(reason, str) and reason in _UNFINISHED:
+        raise ValueError(f"the judge did not finish its answer: {reason}")
+
+
 def _extract_anthropic_text(response: Any) -> str:
-    """Concatenate text blocks from an Anthropic ``Messages.create`` response."""
+    """Concatenate text blocks from an Anthropic ``Messages.create`` response.
+
+    Empty after a refusal, which is not the same as blaming nothing.
+    """
     pieces: list[str] = []
     for block in getattr(response, "content", []) or []:
         text = getattr(block, "text", None)
         if text:
             pieces.append(text)
-    return "".join(pieces) if pieces else "{}"
+    return "".join(pieces)
 
 
 def _first_json_object(text: str) -> dict[str, object]:
@@ -583,8 +690,7 @@ def _first_json_object(text: str) -> dict[str, object]:
     Tolerates code fences, a ``json`` marker, a prose preamble and trailing
     prose by scanning for each ``{`` and attempting a decode there. An object
     carrying a ``hypotheses`` key is preferred over an earlier object.
-    Raises ``ValueError`` when the reply contains no JSON object at all, so a
-    parse failure is distinguishable from a judge that blamed nothing.
+    Raises ``ValueError`` when the reply contains no JSON object at all.
     """
     decoder = json.JSONDecoder()
     first: dict[str, object] | None = None
@@ -613,16 +719,16 @@ def _first_json_object(text: str) -> dict[str, object]:
 def _parse_judge_json(raw: str) -> list[JudgeHypothesis]:
     """Parse the judge JSON envelope; tolerate code fences and stray prose.
 
-    Raises ``ValueError`` when no JSON object can be found (the pipeline then
-    reports ``skipped_judge=True``). Returns ``[]`` for a valid object with
-    no usable hypotheses — the genuine "judge blamed nothing" case. Entries
-    with a missing id, or a confidence that is a bool or not a finite number,
-    are dropped — never invent an edge.
+    Returns ``[]`` for an empty ``hypotheses`` list, the genuine "judge blamed
+    nothing" case. Entries with a missing id, or a confidence that is a bool or
+    not a finite number, are dropped — never invent an edge. Raises
+    ``ValueError`` without a ``hypotheses`` list or when every entry was
+    dropped; the pipeline then reports ``skipped_judge=True`` (§16 Q-64).
     """
     payload = _first_json_object(raw)
     raw_hypotheses = payload.get("hypotheses")
     if not isinstance(raw_hypotheses, list):
-        return []
+        raise ValueError("judge reply contained no list of hypotheses")
     out: list[JudgeHypothesis] = []
     for entry in cast("list[object]", raw_hypotheses):
         if not isinstance(entry, dict):
@@ -648,6 +754,8 @@ def _parse_judge_json(raw: str) -> list[JudgeHypothesis]:
                 reason=str(reason),
             )
         )
+    if raw_hypotheses and not out:
+        raise ValueError("judge reply contained no usable hypothesis")
     return out
 
 
@@ -660,7 +768,10 @@ __all__ = [
     "JudgeHypothesis",
     "OpenAIJudge",
     "TOP_K",
+    "count_requests",
+    "load_judge_sdk",
     "select_judge",
     "select_usable_judge",
     "stage3_judge",
+    "why_no_judge",
 ]

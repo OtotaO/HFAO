@@ -37,7 +37,7 @@ from hfao.compute.causal import (
     replay_supported_for_observations,
     stage3_judge,
 )
-from hfao.compute.causal.replay_support import framework_of
+from hfao.compute.causal.replay_support import framework_of, is_replay_supported
 from hfao.config import HFAOConfig
 from hfao.ingest.buffer import MemoryBuffer
 from hfao.ingest.server import create_app
@@ -232,6 +232,16 @@ def test_framework_quickstart_produces_canonical_trace(
         event_attrs = dict(event.attributes or {})
         assert event_attrs["tool.name"] == "Bash"
         assert event_attrs["tool.call_id"] == "tool_123"
+        with tracer.start_as_current_span("claude.turn"):
+            post_cb = _unwrap_hook(hooks["PostToolUse"][0])
+            asyncio.run(
+                post_cb({"tool_name": "Bash", "tool_response": "ok"}, "tool_123", None)
+            )
+            start_cb = _unwrap_hook(hooks["SessionStart"][0])
+            asyncio.run(start_cb({"source": "resume"}, None, None))
+        turn = _finished(exporter)[1]
+        assert [e.name for e in turn.events] == ["claude_agent.post_tool_use"]
+        assert _attrs(turn)["claude_agent.session.source"] == "resume"
 
     elif framework == "smolagents":
         with transformers_agents_extra.using_code_action("1 + 1", agent_name="code-agent"):
@@ -246,13 +256,19 @@ def test_framework_quickstart_produces_canonical_trace(
 def test_replay_supported_flag_correct_per_framework(
     exporter: InMemorySpanExporter,
 ) -> None:
-    """§12.2 matrix: only Claude Agent SDK + LangGraph support replay in v1.
+    """§8.1 Stage 2 / §12.2: LangGraph, OpenAI Agents SDK and Claude Agent SDK
+    support replay in v1; smolagents, CrewAI and AutoGen do not.
 
     The flag is carried on spans produced by the extras. smolagents is the
     one Tier 1 framework explicitly marked replay-unsupported; on ingested
     data its ``smolagents.`` span-name prefix resolves the framework (see
     test_smolagents_ingested_observation_is_replay_unsupported).
     """
+    for framework in ("langgraph", "openai_agents", "claude_agent_sdk"):
+        assert is_replay_supported(framework), framework
+    for framework in ("smolagents", "crewai", "autogen"):
+        assert not is_replay_supported(framework), framework
+
     with transformers_agents_extra.using_code_action("print('hi')"):
         pass
     attrs = _attrs(_finished(exporter)[0])

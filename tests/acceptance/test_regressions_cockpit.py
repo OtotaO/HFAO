@@ -500,6 +500,7 @@ def test_only_prefixed_endpoints_are_exported(cockpit_env: Path) -> None:
         "/cockpit.read.trace_detail",
         "/cockpit.read.ask_hfao",
         "/cockpit.write.add_dataset_item_from_trace",
+        "/cockpit.write.rerun_attribution",
         "/cockpit.read.subscriptions",
     ):
         assert expected in named
@@ -603,3 +604,60 @@ def test_trace_detail_and_ask_hfao_through_gradio(live_client: Any) -> None:
         "recent traces", [], "ac10", api_name="/cockpit.read.ask_hfao"
     )
     assert len(history) == 2
+
+
+def test_ask_hfao_renders_ingested_text_literally(
+    cockpit_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Model names and judge evidence come from spans; a backtick closed the
+    code span and let a remote image through to the chat's markdown."""
+    from datetime import datetime, timezone
+
+    from hfao.schema.causal import CausalEdge
+    from hfao.schema.events import Observation
+    from hfao.storage.duckdb_backend import DuckDBBackend
+
+    image = "![x](https://evil.example/p.png)"
+    now = datetime.now(timezone.utc)
+    backend = DuckDBBackend(str(cockpit_env / "hfao.duckdb"))
+    backend.init_schema()
+    backend.write_events(
+        [
+            Observation(
+                project_id="ac10",
+                trace_id="t1",
+                observation_id=o,
+                name="n",
+                type="GENERATION",
+                status="error",
+                model=f"m`{image}`",
+                start_time=now,
+                ingested_at=now,
+            )
+            for o in ("a", "b")
+        ]
+    )
+    backend.write_causal_edges(
+        [
+            CausalEdge(
+                project_id="ac10",
+                trace_id="t1",
+                source_observation_id="a",
+                target_observation_id="b",
+                edge_type="DECISIVE_ERROR",
+                confidence=0.6,
+                method="LLM_JUDGE",
+                evidence=f"boom\n{image}",
+                replay_supported=False,
+                computed_at=now,
+            )
+        ]
+    )
+    backend.refresh_cost_rollup()
+    backend.close()
+    cockpit = importlib.import_module("apps.cockpit.cockpit")
+    cost = cockpit.cockpit_ask_hfao("ac10", "cost by model")
+    assert f"`` m`{image}` ``" in cost  # one code span with a longer delimiter
+    trace = cockpit.cockpit_ask_hfao("ac10", "explain trace t1")
+    assert "boom" in trace
+    assert image not in trace

@@ -12,7 +12,7 @@ python examples/langgraph-rag/app.py "How long does HFAO keep raw events?"
 The retriever is a keyword scorer over four passages hard-coded in `app.py`,
 so only the generate node needs a key. It is a toy: it ranks by shared words
 and returns the top two. Set `OPENAI_MODEL` to change the chat model (default
-`gpt-4o-mini`).
+`gpt-6-luna`).
 
 Per SPEC §12.2 the wiring is `hfao.init()` (which auto-detects
 `openinference-instrumentation-langchain`) plus `langgraph_extra.install()`
@@ -25,10 +25,11 @@ and `langgraph_extra.using_thread(thread_id)`.
 is set. If nothing is listening the example still runs; the OpenTelemetry
 exporter logs export errors.
 
-In this checkout, `python -m hfao.ingest.server` started but answered every
-request, `/health` and `POST /v1/traces` included, with HTTP 500
-(`TypeError: granian_app() takes 0 positional arguments but 3 were given`), so
-it could not be used as the receiver for the checks below.
+To receive the spans, start HFAO in another terminal, from the repository root:
+
+```bash
+HFAO_PROJECT=langgraph-rag PYTHONPATH=. uv run hfao up
+```
 
 ## Verified
 

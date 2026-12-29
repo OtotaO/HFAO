@@ -407,10 +407,10 @@ class AnthropicRubricJudge:
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import anthropic  # type: ignore[import-not-found]  # optional dep
+            from hfao.compute.causal.judge import load_judge_sdk
 
-            self._client = anthropic.Anthropic()  # pyright: ignore[reportUnknownMemberType]
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            self._client = load_judge_sdk("anthropic").Anthropic()
+        return self._client
 
     def score(self, system_prompt: str, user_prompt: str) -> str:
         resp = self._ensure_client().messages.create(
@@ -435,10 +435,10 @@ class OpenAIRubricJudge:
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            import openai  # type: ignore[import-not-found]  # optional dep
+            from hfao.compute.causal.judge import load_judge_sdk
 
-            self._client = openai.OpenAI()  # pyright: ignore[reportUnknownMemberType]
-        return self._client  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            self._client = load_judge_sdk("openai").OpenAI()
+        return self._client
 
     def score(self, system_prompt: str, user_prompt: str) -> str:
         resp = self._ensure_client().chat.completions.create(

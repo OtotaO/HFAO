@@ -93,9 +93,9 @@ def test_smolagents_quickstart_matches_spec_12_3() -> None:
     source = (EXAMPLES_DIR / "smolagents-quickstart" / "app.py").read_text()
     spec_lines = [
         "import hfao",
-        "from smolagents import CodeAgent, HfApiModel",
+        "from smolagents import CodeAgent, InferenceClientModel",
         'hfao.init(project="smol-demo")',
-        "agent = CodeAgent(model=HfApiModel(), tools=[])",
+        "agent = CodeAgent(model=InferenceClientModel(), tools=[])",
         'with hfao.session(user_id="alice"):',
         '    result = agent.run("What is the capital of France?")',
         "    print(result)",

@@ -72,7 +72,7 @@ def using_code_action(
             "input.value": code,
             "input.mime_type": f"text/x-{language}",
             "hfao.replay_supported": False,
-            "hfao.agent.name": agent_name or "",
+            **({"agent.name": agent_name, "hfao.agent.name": agent_name} if agent_name else {}),
         },
     ) as span:
         try:

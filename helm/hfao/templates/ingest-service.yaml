@@ -14,4 +14,4 @@ spec:
       protocol: TCP
   selector:
     {{- include "hfao.selectorLabels" . | nindent 4 }}
-    app.kubernetes.io/component: ingest
+    app.kubernetes.io/component: {{ if eq .Values.hot.backend "duckdb" }}cockpit{{ else }}ingest{{ end }}

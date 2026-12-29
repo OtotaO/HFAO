@@ -838,6 +838,33 @@ def test_observe_reaches_hfao_provider_when_global_already_set() -> None:
         hfao.reset_for_testing()
 
 
+def test_code_action_agent_name_reaches_the_observation() -> None:
+    """``agent.name`` is the OpenInference key §5.3 consumers read."""
+    from hfao.ingest.normalize import normalize
+    from hfao.schema.otlp import Span as OtlpSpan
+
+    mem = InMemorySpanExporter()
+    try:
+        hfao.reset_for_testing()
+        tp = TracerProvider()
+        tp.add_span_processor(SimpleSpanProcessor(mem))
+        hfao.init(tracer_provider=tp, auto_instrument=False, patch_mcp=False)
+        with transformers_agents_extra.using_code_action("1", agent_name="coder"):
+            pass
+        with transformers_agents_extra.using_code_action("1"):
+            pass
+    finally:
+        hfao.reset_for_testing()
+    named, unnamed = (dict(s.attributes or {}) for s in mem.get_finished_spans())
+    start = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    obs = normalize(
+        OtlpSpan(trace_id="t", span_id="s", name="x", start_time=start, attributes=named)
+    )[0]
+    assert obs.agent_role == "coder"
+    assert "agent.name" not in unnamed
+    assert "hfao.agent.name" not in unnamed
+
+
 def test_observe_follows_reinit_after_reset() -> None:
     first = InMemorySpanExporter()
     second = InMemorySpanExporter()

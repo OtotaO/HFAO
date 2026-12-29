@@ -21,6 +21,7 @@ without changing the §9.2 tool signature.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from hfao.auth.rbac import Permission
+from hfao.ingest.body_offload import read_back
 from hfao.mcp_server.auth import (
     AuthError,
     authorize_project_permission,
@@ -107,12 +109,25 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
     backend = deps.backend
     control = deps.control
 
+    def _trace_payload(project: str, trace_id: str) -> dict[str, Any]:
+        authorize_project_permission(control, project, _READ)
+        observations = read_back(backend.get_trace(project, trace_id))
+        return {
+            "observations": [_builtins(o) for o in observations],
+            "scores": [_builtins(s) for s in backend.get_scores(project, trace_id)],
+            "causal_edges": [
+                _builtins(e) for e in backend.get_causal_edges(project, trace_id)
+            ],
+        }
+
     @mcp.tool
     def list_traces(
         project: str, where: str = "1=1", limit: int = 25
     ) -> list[dict[str, Any]]:
         """List trace summaries for a project. ``where`` is a SQL WHERE
-        fragment over the project's observation columns; the backend enforces
+        fragment over the project's observation columns; it selects traces
+        with at least one matching observation, and each summary covers the
+        whole trace. The backend enforces
         project scoping and :mod:`hfao.mcp_server.where` keeps the fragment
         inside a small allow-listed grammar (no subqueries, no functions
         beyond lower/upper/coalesce, balanced parentheses)."""
@@ -128,23 +143,27 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
             raise ValueError("invalid where filter") from exc
 
     @mcp.tool
-    def get_trace(project: str, trace_id: str) -> dict[str, Any]:
-        """Return a trace's observations + scores + causal edges."""
-        authorize_project_permission(control, project, _READ)
-        return {
-            "trace_id": trace_id,
-            "observations": [_builtins(o) for o in backend.get_trace(project, trace_id)],
-            "scores": [_builtins(s) for s in backend.get_scores(project, trace_id)],
-            "causal_edges": [
-                _builtins(e) for e in backend.get_causal_edges(project, trace_id)
-            ],
-        }
+    async def get_trace(project: str, trace_id: str) -> dict[str, Any]:
+        """Return a trace's observations + scores + causal edges.
+
+        Large bodies are read back up to 1 MiB per trace. An observation whose
+        body was cut or cannot be read says so in ``input_note`` or
+        ``output_note``; the notes are HFAO's, not trace content.
+        """
+        # Off the event loop: FastMCP runs resource templates, and in older versions
+        # sync tools, on it, and this reads files.
+        payload = await asyncio.to_thread(_trace_payload, project, trace_id)
+        return {"trace_id": trace_id, **payload}
 
     @mcp.tool
     def search_traces(
         project: str, query: str, limit: int = 25
     ) -> list[dict[str, Any]]:
-        """Keyword search over trace input/output bodies and span names."""
+        """Keyword search over trace input/output bodies and span names.
+
+        Case-insensitive literal substring match on the whole query; ``%``
+        and ``_`` are not wildcards. There is no semantic search.
+        """
         authorize_project_permission(control, project, _READ)
         _check_limit(limit)
         return backend.search_traces_text(project, query, limit=limit)
@@ -218,8 +237,11 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         dataset, invokes the runtime (HTTP if ``runtime_url`` is provided,
         echo runtime otherwise), runs each evaluator, and persists scores
         with the new ``eval_run_id`` so the cockpit Evals tab + MCP queries
-        can aggregate them. Gated by ``HFAO_MCP_READ_ONLY``; requires
-        ``eval:run``.
+        can aggregate them. ``runtime_url`` makes the server send each
+        item's input and metadata in HTTP requests to that caller-chosen
+        host; hosts are not restricted. Writes scores, so it is refused when
+        ``HFAO_MCP_READ_ONLY`` is set and needs the member role or above
+        (``eval:run``).
         """
         if deps.config.mcp_read_only:
             raise AuthError("server is in read-only mode (HFAO_MCP_READ_ONLY=true)")
@@ -362,7 +384,11 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         match_signal_name: str = "*",
         match_min_severity: str = "info",
     ) -> dict[str, Any]:
-        """Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``."""
+        """Upsert a routing subscription. Gated by ``HFAO_MCP_READ_ONLY``.
+
+        ``channels`` are http(s) webhook URLs. Private addresses are refused
+        unless ``HFAO_WEBHOOK_ALLOW_PRIVATE`` is set.
+        """
         if deps.config.mcp_read_only:
             raise AuthError("server is in read-only mode (HFAO_MCP_READ_ONLY=true)")
         identity = authorize_project_permission(
@@ -397,16 +423,9 @@ def register_tools(mcp: FastMCP, deps: Deps) -> None:  # noqa: C901 - one flat s
         return sub
 
     @mcp.resource("hfao://traces/{project}/{trace_id}")
-    def trace_resource(project: str, trace_id: str) -> str:
+    async def trace_resource(project: str, trace_id: str) -> str:
         """Expose a trace as a readable JSON resource."""
-        authorize_project_permission(control, project, _READ)
-        payload = {
-            "observations": [_builtins(o) for o in backend.get_trace(project, trace_id)],
-            "scores": [_builtins(s) for s in backend.get_scores(project, trace_id)],
-            "causal_edges": [
-                _builtins(e) for e in backend.get_causal_edges(project, trace_id)
-            ],
-        }
+        payload = await asyncio.to_thread(_trace_payload, project, trace_id)
         return msgspec.json.encode(payload).decode()
 
     @mcp.prompt

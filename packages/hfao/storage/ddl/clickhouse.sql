@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS scores (
 )
 ENGINE = ReplacingMergeTree(event_version)
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (project_id, toStartOfHour(timestamp), trace_id, observation_id, name);
+ORDER BY (project_id, toStartOfHour(timestamp), trace_id, observation_id, name, timestamp);
 
 CREATE TABLE IF NOT EXISTS causal_edges (
   project_id            LowCardinality(String),

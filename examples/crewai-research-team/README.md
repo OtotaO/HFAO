@@ -36,10 +36,11 @@ code and no per-framework acceptance test for it:
 is set. If nothing is listening the example still runs; the OpenTelemetry
 exporter logs export errors.
 
-In this checkout, `python -m hfao.ingest.server` started but answered every
-request, `/health` and `POST /v1/traces` included, with HTTP 500
-(`TypeError: granian_app() takes 0 positional arguments but 3 were given`), so
-it could not be used as the receiver for the checks below.
+To receive the spans, start HFAO in another terminal, from the repository root:
+
+```bash
+HFAO_PROJECT=crewai-research-team PYTHONPATH=. uv run hfao up
+```
 
 ## Verified
 

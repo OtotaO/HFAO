@@ -59,8 +59,9 @@ produce false alarms. An insight is a prompt to look, not a diagnosis.
 1. runs each `SignalProbe` — a named SQL query returning a `value` column —
    through `execute_readonly_sql`;
 2. hands the resulting series to every detector;
-3. persists each detection at or above `min_persist_severity`, at most once
-   per `(project, signal_name, kind)` per UTC day;
+3. persists each detection at or above `min_persist_severity`, once per
+   `(project, signal_name, kind)` per UTC day, and again that day only if its
+   severity rises;
 4. passes each newly persisted insight to the router, when one is configured.
 
 A probe or detector that raises is logged and skipped.
@@ -147,17 +148,17 @@ logs the "agent dispatcher is not configured" warning to stderr.
 ### Default probes
 
 `hfao.compute.anomaly.DEFAULT_PROBES` defines two hourly series over the last
-14 days: `error_rate_per_hour` and `cost_per_hour`. Both use `toStartOfHour`,
-a ClickHouse function. On DuckDB they fail with a catalog error, which the
-engine logs and skips — so **with the default probes on DuckDB the engine
-finds nothing**. They were not run on ClickHouse. On DuckDB, pass your own
-`SignalProbe`s (for example using `date_trunc('hour', start_time)`).
+14 days: `error_rate_per_hour` and `cost_per_hour`. They group by
+`date_trunc('hour', start_time)` and leave out the current hour, which is still
+filling. The cost
+series stays at zero while calls are [unpriced](cost.md#where-cost-lives).
 
 ### Scheduling
 
-`AnomalyWorker` runs the engine every 5 minutes by default (minimum 60
-seconds). No shipped entrypoint starts it. As with monitors, run it in your
-own process or call `engine.evaluate` from a scheduler.
+The [background workers](storage.md#background-workers) run the engine every 5
+minutes over all projects, with the default probes and detectors and with
+routing. To add probes of your own, call `engine.evaluate` from a process of
+yours.
 
 ## Routing
 
@@ -168,9 +169,9 @@ A **subscription** says who wants which insights:
 | `subscriber_kind` | `role`, `user` or `agent` |
 | `subscriber_id` | free-form, e.g. `role:owner`, `user:alice@example.com`, `agent:on-call-bot`, or `auto:prompt_owner:<prompt name>` |
 | `match_kind` | `*` or one insight kind |
-| `match_signal_name` | `*`, an exact name, or a prefix glob with a trailing `*` (`error_rate_*`) |
+| `match_signal_name` | `*`, an exact name, or a case-sensitive glob with `*`, `?` and `[…]` (`error_rate_*`, `*_per_hour`) |
 | `match_min_severity` | lowest severity to deliver; default `info` |
-| `channels` | webhook URLs |
+| `channels` | webhook URLs, [restricted by destination](monitors.md#channels) |
 | `enabled` | default true |
 
 `InsightRouter.route_insight(...)` loads the project's enabled subscriptions,
@@ -193,20 +194,20 @@ Things that are easy to misread:
   service; a `role:` or `user:` id is a label attached to a webhook list, and
   is not checked against the workspace's users or roles.
 - `auto:prompt_owner:<name>` resolves to the actor of the latest
-  `create_prompt_version` audit entry for that prompt, and needs the engine or
-  router call to carry a `workspace_id`. If it cannot be resolved the
-  subscription is skipped.
+  `create_prompt_version` audit entry for that prompt. The engines look up the
+  project's workspace themselves; a direct `route_insight` call must pass
+  `workspace_id`. If it cannot be resolved the subscription is skipped.
 - Failed webhook deliveries are reported, not retried.
 
-Both engines call the router only if you construct them with one
-(`AnomalyEngine(router=…)`, `MonitorEngine(router=…)`).
+The background workers give both engines a router. An engine you construct
+yourself needs one (`AnomalyEngine(router=…)`, `MonitorEngine(router=…)`).
 
 ## Reading and managing
 
 | Surface | Insights | Subscriptions |
 | :-- | :-- | :-- |
 | MCP | `list_insights`, `get_insight` | `list_subscriptions`, `create_subscription` (blocked in read-only mode) |
-| Cockpit | Insights tab (list, filter by age and severity, open one) | none — the Settings sub-section that Q-19 lists is not in `cockpit.py` |
+| Cockpit | Insights tab (list, filter by age and severity, open one) | Settings tab (read-only table) |
 | Python | `control.list_insights(...)` | `control.upsert_subscription(...)`, `control.list_subscriptions(...)` |
 
 Tool arguments are in the [MCP tool reference](reference/mcp-tools.md).

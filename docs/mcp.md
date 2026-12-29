@@ -7,77 +7,73 @@ causal hypotheses, check costs and launch evals without a UI (SPEC §9).
 It is built with FastMCP and speaks **Streamable HTTP** at `/mcp`.
 
 !!! note "What was run"
-    The server was started with the script below and exercised with the
-    FastMCP client over HTTP on `localhost:4319`: tool listing, tool calls, the
+    The server was started with `hfao up` and from Python, and exercised
+    with the FastMCP client over HTTP on `localhost:4319`: tool listing, tool calls, the
     resource template, the prompt, a bad key, an unknown project, a
-    `viewer`-role key, and read-only mode. It was not connected to any
-    third-party MCP client application.
+    `viewer`-role key, and read-only mode. Claude Code was registered against
+    `hfao up` and reported the server as connected; no other client
+    application was tried.
 
 ## Starting it
 
-!!! warning "No shipped command starts this server"
-    `hfao up` launches the cockpit only. The Compose file and the Helm chart
-    publish port 4319 on the cockpit container, but nothing listens there
-    ([details](known-limitations.md#nothing-starts-the-mcp-server)). Start the
-    server yourself with `hfao.mcp_server.serve`.
+`hfao up` serves it at `http://localhost:4319/mcp`, next to the cockpit, with
+both DuckDB and ClickHouse. It listens on the same `--host` as the cockpit;
+`--mcp-port` changes the port.
 
-`serve_mcp.py` bootstraps a workspace, a project and an API key (the server
-refuses unauthenticated tool calls, and there is no CLI for issuing keys), then
-serves:
+```console
+$ PYTHONPATH=. uv run hfao up
+  cockpit  http://127.0.0.1:7860
+  MCP      http://127.0.0.1:4319/mcp
+  OTLP     http://127.0.0.1:4318
+HFAO is ready. Stop it with Ctrl-C.
+```
+
+(Output abridged.)
+
+Each time a client disconnects, the MCP library may log a traceback, "Error in
+standalone SSE writer". It is harmless. *(read)*
+
+To host the server yourself, `hfao.mcp_server` has `serve(config, backend,
+control, host=…, port=…)`, `build_server(config, backend, control)`, which
+returns the FastMCP object, and `build_asgi_app(...)`, which returns an ASGI app
+to mount in your own server. With DuckDB the `backend` must live in the one
+process that owns the file.
+
+## Issuing a key
+
+The server refuses tool calls without an API key, and there is no command to
+issue one. Save this as `issue_key.py`; it can run while `hfao up` does:
 
 ```python
-"""Bootstrap a workspace + API key and serve the HFAO MCP server."""
-
 from hfao.auth import api_keys
 from hfao.config import HFAOConfig
-from hfao.mcp_server import serve
 from hfao.storage.control_plane import ControlPlane
-from hfao.storage.duckdb_backend import DuckDBBackend
 
-config = HFAOConfig.from_env()
-backend = DuckDBBackend(config.duckdb_path)
-backend.init_schema()
-control = ControlPlane(config.control_plane_dsn)
+control = ControlPlane(HFAOConfig.from_env().control_plane_dsn)
 control.init_schema()
-
 workspace = control.get_workspace_by_slug("default") or control.create_workspace(
     slug="default", name="Default"
 )
-try:
-    control.get_project(config.project)
-except KeyError:
-    control.create_project_with_id(
-        project_id=config.project,
-        workspace_id=workspace["id"],
-        slug=config.project,
-        name=config.project,
-    )
 key = api_keys.issue(
     control,
     actor_role="owner",
     actor_key_id=None,
     workspace_id=workspace["id"],
-    role="admin",
-    name="mcp-quickstart",
+    role="member",
+    name="quickstart",
 )
-print(f"API key (shown once): {key.raw}", flush=True)
-
-serve(config, backend, control, host="127.0.0.1", port=4319)
+print(key.raw)
 ```
 
 ```console
-$ export HFAO_PROJECT=demo HFAO_DUCKDB_PATH=./hfao.duckdb HFAO_CONTROL_PLANE_DSN=sqlite:///hfao-control.db
-$ uv run python serve_mcp.py
-API key (shown once): hfao_pat_…
+$ export HFAO_API_KEY=$(uv run python issue_key.py)
 ```
 
-Every run of this script issues another key; in a real deployment issue keys
-once and keep them ([Auth & RBAC](auth.md#api-keys)). The script opens the
-DuckDB file itself, so do not run it against a file another process is writing.
+Run it with the `HFAO_CONTROL_PLANE_DSN` of the server. The key is shown once,
+and every run issues another. Pick the role by what the client may do
+([Auth & RBAC](auth.md#roles-and-permissions)).
 
-Other entry points in `hfao.mcp_server`: `build_server(config, backend,
-control)` returns the FastMCP object, and `build_asgi_app(...)` returns an ASGI
-app you can mount in your own server.
+The first key also makes [ingest require one](ingest.md#authentication).
 
 ## Calling it
 
@@ -110,20 +106,28 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Run against a project holding seeded demo traces, with `HFAO_API_KEY` set to
-the key printed above, this printed `15 tools`, two trace rows, and:
+Run against a project holding seeded demo traces, with `HFAO_API_KEY` set as
+above, this printed `15 tools`, two trace rows, and:
 
 ```text
 These are ranked hypotheses produced by static analysis and/or an LLM judge, not verdicts. Weigh each by its confidence, method, and evidence.
 0 hypotheses
 ```
 
-(Zero hypotheses, because nothing had run the
-[causal pipeline](causal/index.md#running-the-pipeline) on that trace.)
+(Zero hypotheses, because nothing had attributed that trace yet. Failing traces get them
+[automatically](causal/index.md#automatic-attribution), about two minutes after
+they arrive.)
 
-Any MCP client that supports Streamable HTTP and lets you set an
-`Authorization` header should be able to connect to the same URL; none was
-tested for these docs.
+Claude Code connects like this:
+
+```console
+$ claude mcp add --transport http hfao http://localhost:4319/mcp --header "Authorization: Bearer $HFAO_API_KEY"
+$ claude mcp list
+hfao: http://localhost:4319/mcp (HTTP) - √ Connected
+```
+
+Any other MCP client that supports Streamable HTTP and lets you set an
+`Authorization` header should be able to use the same URL; none was tested.
 
 ## Tools
 
@@ -156,12 +160,25 @@ Notes on specific tools:
   literals, `events_current` columns other than `project_id`, comparison and
   boolean operators, `lower` / `upper` / `coalesce`, and balanced
   parentheses — no subqueries or other functions. It is then applied inside
-  the project-scoped, read-only query path.
-- `get_cost_by` reads the daily rollup, which on DuckDB is empty until
-  something [refreshes it](cost.md#the-daily-rollup).
-- There is no free-form SQL tool. From a shell, `hfao query` runs read-only
-  SQL against the hot tier.
-- `create_subscription` requires `channels` (pass `[]` for none).
+  the project-scoped, read-only query path. It selects the traces in which at
+  least one observation matches; each summary covers the whole trace.
+- `search_traces` looks for the query as literal text, ignoring case. There is
+  no semantic search in v1 (SPEC §16 Q-36).
+- `get_trace` and the trace resource include
+  [offloaded bodies](storage.md#body-offload), up to 1 MiB per trace. An
+  observation with a body that was cut or cannot be read has the keys `input_note`
+  and `output_note`, which say so. They are HFAO's words, not trace content.
+- `search_traces` and the `where` of `list_traces` do not look inside offloaded
+  bodies.
+- `run_eval` with a `runtime_url` makes the HFAO server send each dataset item's
+  input and metadata to that address. Addresses are not restricted, so whoever
+  holds a `member` key can reach hosts that only the server can reach.
+- `get_cost_by` reads the [daily rollup](cost.md#the-daily-rollup), which on
+  DuckDB is up to a minute old. It does not say how many calls are unpriced.
+- There is no free-form SQL tool. From Python, use
+  [`execute_readonly_sql`](storage.md#read-only-sql).
+- `create_subscription` requires `channels` (pass `[]` for none), which must be
+  [allowed webhook URLs](monitors.md#channels).
 
 ## Authentication and authorization
 
@@ -186,7 +203,7 @@ unauthenticated client.
 
 SPEC §9.3 also describes exchanging a Hugging Face OAuth token for an HFAO
 session on Spaces deployments. The server has no such flow; API keys are the
-only credential it accepts.
+only credential it accepts (deferred to after v1.0.0, SPEC §16 Q-35).
 
 ## Read-only mode
 
@@ -208,5 +225,5 @@ entry (actor = the API key id) to the workspace's audit log. *(read)* See [Auth 
 
 Gradio can expose a Blocks app's handlers as MCP tools, and `hfao up` enables
 that by default at `/gradio_api/mcp/` on the cockpit's port. That endpoint is
-generated by Gradio from the UI, has no authentication, and is not the server
-described on this page. See [Cockpit](cockpit.md#gradio-mcp-export).
+generated by Gradio from the UI, uses the cockpit's login instead of API keys,
+and is not the server described on this page. See [Cockpit](cockpit.md#gradio-mcp-export).
